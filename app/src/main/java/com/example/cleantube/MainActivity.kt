@@ -4,11 +4,14 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.JavascriptInterface
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -23,9 +26,19 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import java.io.ByteArrayInputStream
 
-private class BackgroundWebView(context: android.content.Context) : WebView(context) {
+private class BackgroundWebView(
+    context: android.content.Context,
+    private val isActivityActive: () -> Boolean
+) : WebView(context) {
     override fun onWindowVisibilityChanged(visibility: Int) {
-        super.onWindowVisibilityChanged(if (visibility != View.GONE) View.VISIBLE else visibility)
+        super.onWindowVisibilityChanged(View.VISIBLE)
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(
+            changedView,
+            if (isActivityActive()) View.VISIBLE else visibility
+        )
     }
 }
 
@@ -34,6 +47,8 @@ class MainActivity : AppCompatActivity() {
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private lateinit var fullscreenContainer: FrameLayout
+    @Volatile
+    private var isVideoPlaying = false
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -45,7 +60,7 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.BLACK)
             visibility = View.GONE
         }
-        webView = BackgroundWebView(this)
+        webView = BackgroundWebView(this) { !isFinishing && !isDestroyed }
         val root = FrameLayout(this).apply {
             addView(
                 webView,
@@ -70,6 +85,7 @@ class MainActivity : AppCompatActivity() {
             mediaPlaybackRequiresUserGesture = false
             cacheMode = WebSettings.LOAD_DEFAULT
         }
+        webView.addJavascriptInterface(CleanTubeBridge(), "CleanTubeBridge")
         CookieManager.getInstance().setAcceptCookie(true)
         webView.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
@@ -164,7 +180,36 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
-        stopService(Intent(this, AudioKeepAliveService::class.java))
+        if (!isFinishing) {
+            ContextCompat.startForegroundService(
+                this,
+                Intent(this, AudioKeepAliveService::class.java)
+            )
+        } else {
+            stopService(Intent(this, AudioKeepAliveService::class.java))
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (isVideoPlaying && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            enterPictureInPictureMode(
+                android.app.PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(16, 9))
+                    .build()
+            )
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        webView.evaluateJavascript(
+            "window.__setPipMode && window.__setPipMode($isInPictureInPictureMode);",
+            null
+        )
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -197,6 +242,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private inner class CleanTubeBridge {
+        @JavascriptInterface
+        fun onPlaybackStateChanged(playing: Boolean) {
+            isVideoPlaying = playing
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runOnUiThread {
+                    setPictureInPictureParams(
+                        android.app.PictureInPictureParams.Builder()
+                            .setAutoEnterEnabled(playing)
+                            .build()
+                    )
+                }
+            }
+        }
+    }
+
     companion object {
         private val CLEANUP_SCRIPT = """
             (() => {
@@ -205,11 +266,53 @@ class MainActivity : AppCompatActivity() {
               try {
                 Object.defineProperty(document, 'hidden', {get: () => false, configurable: true});
                 Object.defineProperty(document, 'visibilityState', {get: () => 'visible', configurable: true});
+                document.hasFocus = () => true;
+                let lastFocusLoss = 0;
+                const noteFocusLoss = () => { lastFocusLoss = Date.now(); };
+                const blockFocusLoss = event => event.stopImmediatePropagation();
+                ['blur', 'pagehide', 'freeze'].forEach(eventName => {
+                  window.addEventListener(eventName, noteFocusLoss, true);
+                  window.addEventListener(eventName, blockFocusLoss, true);
+                  document.addEventListener(eventName, noteFocusLoss, true);
+                  document.addEventListener(eventName, blockFocusLoss, true);
+                });
                 document.addEventListener('visibilitychange', e => e.stopImmediatePropagation(), true);
               } catch (_) {}
               const style = document.createElement('style');
-              style.textContent = 'ytm-promoted-sparkles-web-renderer, ytm-companion-ad-renderer, .ad-container { display:none !important; }';
+              style.textContent = 'ytm-promoted-sparkles-web-renderer, ytm-companion-ad-renderer, .ad-container { display:none !important; }' +
+                '.cleantube-pip .html5-video-player, .cleantube-pip video { position:fixed !important; inset:0 !important; width:100vw !important; height:100vh !important; z-index:2147483647 !important; background:#000 !important; object-fit:contain !important; }' +
+                '.cleantube-pip ytm-mobile-topbar, .cleantube-pip ytm-mobile-bottom-navigation, .cleantube-pip nav, .cleantube-pip header { display:none !important; }';
               (document.head || document.documentElement).appendChild(style);
+              let lastUserTap = 0;
+              const recordUserTap = () => { lastUserTap = Date.now(); };
+              window.addEventListener('pointerdown', recordUserTap, true);
+              window.addEventListener('touchstart', recordUserTap, true);
+              const reportPlaybackState = video => {
+                window.CleanTubeBridge?.onPlaybackStateChanged(!video.paused && !video.ended);
+              };
+              const attachVideo = video => {
+                if (video.__cleanTubePlaybackAttached) return;
+                video.__cleanTubePlaybackAttached = true;
+                ['play', 'playing', 'pause', 'ended'].forEach(eventName => {
+                  video.addEventListener(eventName, () => {
+                    reportPlaybackState(video);
+                    if (
+                      eventName === 'pause' &&
+                      Date.now() - lastUserTap > 1000 &&
+                      Date.now() - lastFocusLoss < 1500
+                    ) {
+                      video.play().catch(() => {});
+                    }
+                  });
+                });
+                reportPlaybackState(video);
+              };
+              const attachVideos = () => document.querySelectorAll('video').forEach(attachVideo);
+              new MutationObserver(attachVideos).observe(document.documentElement, {childList:true, subtree:true});
+              attachVideos();
+              window.__setPipMode = function(active) {
+                document.documentElement.classList.toggle('cleantube-pip', active);
+              };
               const clean = value => {
                 if (!value || typeof value !== 'object') return value;
                 ['adPlacements', 'playerAds', 'adSlots'].forEach(key => delete value[key]);
