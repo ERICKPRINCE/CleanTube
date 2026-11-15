@@ -192,13 +192,19 @@ class MainActivity : AppCompatActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (isVideoPlaying && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            enterPictureInPictureMode(
-                android.app.PictureInPictureParams.Builder()
-                    .setAspectRatio(Rational(16, 9))
-                    .build()
-            )
+        if (isVideoPlaying && Build.VERSION.SDK_INT in Build.VERSION_CODES.O..Build.VERSION_CODES.R) {
+            enterPictureInPictureMode(buildPictureInPictureParams(isVideoPlaying))
         }
+    }
+
+    private fun buildPictureInPictureParams(playing: Boolean): android.app.PictureInPictureParams {
+        val builder = android.app.PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(16, 9))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(playing)
+            builder.setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
     }
 
     override fun onPictureInPictureModeChanged(
@@ -248,11 +254,7 @@ class MainActivity : AppCompatActivity() {
             isVideoPlaying = playing
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 runOnUiThread {
-                    setPictureInPictureParams(
-                        android.app.PictureInPictureParams.Builder()
-                            .setAutoEnterEnabled(playing)
-                            .build()
-                    )
+                    setPictureInPictureParams(buildPictureInPictureParams(playing))
                 }
             }
         }
@@ -284,6 +286,7 @@ class MainActivity : AppCompatActivity() {
                 '.cleantube-pip ytm-mobile-topbar, .cleantube-pip ytm-mobile-bottom-navigation, .cleantube-pip nav, .cleantube-pip header { display:none !important; }';
               (document.head || document.documentElement).appendChild(style);
               let lastUserTap = 0;
+              let transitionAudio = new WeakMap();
               const recordUserTap = () => { lastUserTap = Date.now(); };
               window.addEventListener('pointerdown', recordUserTap, true);
               window.addEventListener('touchstart', recordUserTap, true);
@@ -296,11 +299,19 @@ class MainActivity : AppCompatActivity() {
                 ['play', 'playing', 'pause', 'ended'].forEach(eventName => {
                   video.addEventListener(eventName, () => {
                     reportPlaybackState(video);
+                    if (eventName === 'playing') {
+                      transitionAudio.set(video, { muted: video.muted, volume: video.volume });
+                    }
                     if (
                       eventName === 'pause' &&
                       Date.now() - lastUserTap > 1000 &&
                       Date.now() - lastFocusLoss < 1500
                     ) {
+                      const audio = transitionAudio.get(video);
+                      if (audio && !audio.muted) {
+                        video.muted = false;
+                        video.volume = audio.volume;
+                      }
                       video.play().catch(() => {});
                     }
                   });
@@ -312,6 +323,20 @@ class MainActivity : AppCompatActivity() {
               attachVideos();
               window.__setPipMode = function(active) {
                 document.documentElement.classList.toggle('cleantube-pip', active);
+                if (active) {
+                  requestAnimationFrame(() => {
+                    document.querySelectorAll('video').forEach(video => {
+                      if (!video.paused && !video.ended) {
+                        const audio = transitionAudio.get(video);
+                        if (audio && !audio.muted) {
+                          video.muted = false;
+                          video.volume = audio.volume;
+                        }
+                        video.play().catch(() => {});
+                      }
+                    });
+                  });
+                }
               };
               const clean = value => {
                 if (!value || typeof value !== 'object') return value;
