@@ -38,6 +38,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.json.JSONArray
+import org.json.JSONTokener
 import kotlin.coroutines.resume
 import java.io.ByteArrayInputStream
 
@@ -110,6 +111,7 @@ class MainActivity : AppCompatActivity() {
             cacheMode = WebSettings.LOAD_DEFAULT
         }
         OkHttpDownloader.webViewUserAgent = webView.settings.userAgentString
+        OkHttpDownloader.appContext = applicationContext
         webView.addJavascriptInterface(CleanTubeBridge(), "CleanTubeBridge")
         CookieManager.getInstance().setAcceptCookie(true)
         webView.webViewClient = object : WebViewClient() {
@@ -136,6 +138,10 @@ class MainActivity : AppCompatActivity() {
                 error: android.webkit.WebResourceError
             ) {
                 super.onReceivedError(view, request, error)
+                DiagnosticLog.error(
+                    this@MainActivity,
+                    "WebView error ${error.errorCode}: ${error.description} url=${request.url}"
+                )
                 if (request.isForMainFrame && !isOnline()) showOfflineLibrary()
             }
 
@@ -309,6 +315,43 @@ class MainActivity : AppCompatActivity() {
                 setMargins(0, 0, 16, 72)
             }
         )
+        val logsButton = Button(this).apply {
+            text = "Logs"
+            setOnClickListener { showDiagnostics() }
+        }
+        rootContainer.addView(
+            logsButton,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.BOTTOM or android.view.Gravity.START
+            ).apply {
+                setMargins(16, 0, 0, 16)
+            }
+        )
+    }
+
+    private fun showDiagnostics() {
+        val content = android.widget.TextView(this).apply {
+            text = DiagnosticLog.read(this@MainActivity).ifBlank { "No diagnostics recorded yet." }
+            setTextIsSelectable(true)
+            setPadding(24, 16, 24, 16)
+            typeface = android.graphics.Typeface.MONOSPACE
+            textSize = 12f
+        }
+        val scroll = android.widget.ScrollView(this).apply { addView(content) }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("CleanTube diagnostics")
+            .setView(scroll)
+            .setPositiveButton("Close", null)
+            .setNeutralButton("Copy") { _, _ ->
+                val clipboard = getSystemService(android.content.ClipboardManager::class.java)
+                clipboard.setPrimaryClip(
+                    android.content.ClipData.newPlainText("CleanTube diagnostics", content.text)
+                )
+                Toast.makeText(this, "Diagnostics copied", Toast.LENGTH_SHORT).show()
+            }
+            .show()
     }
 
     private fun updateCurrentPage(url: String) {
@@ -319,7 +362,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun startDownloadFlow(rawUrl: String) {
         val targetUrl = offlineRepository.normalizeYoutubeUrl(rawUrl.ifBlank { currentPageUrl })
+        DiagnosticLog.info(this, "Download requested for $targetUrl")
         if (targetUrl.isBlank()) {
+            DiagnosticLog.error(this, "Download rejected because target URL is blank")
             Toast.makeText(this, "No video page is open", Toast.LENGTH_SHORT).show()
             return
         }
@@ -333,14 +378,25 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             try {
                 val extracted = runCatching {
+                    DiagnosticLog.info(this@MainActivity, "Trying NewPipe extraction")
                     offlineRepository.fetchStreamOptions(targetUrl)
                 }.getOrElse {
+                    DiagnosticLog.error(
+                        this@MainActivity,
+                        "NewPipe extraction failed; trying WebView fallback",
+                        it
+                    )
                     extractStreamsFromWebViewFallback()
                 }
                 val (title, channel, options) = extracted
+                DiagnosticLog.info(
+                    this@MainActivity,
+                    "Extraction returned ${options.size} stream(s)"
+                )
                 runOnUiThread {
                     loading.dismiss()
                     if (options.isEmpty()) {
+                        DiagnosticLog.error(this@MainActivity, "Both extraction paths returned zero streams")
                         android.app.AlertDialog.Builder(this@MainActivity)
                             .setTitle("Nothing to download")
                             .setMessage("No downloadable streams found")
@@ -363,6 +419,7 @@ class MainActivity : AppCompatActivity() {
                         .show()
                 }
             } catch (error: Exception) {
+                DiagnosticLog.error(this@MainActivity, "Download extraction failed", error)
                 runOnUiThread {
                     loading.dismiss()
                     android.app.AlertDialog.Builder(this@MainActivity)
@@ -377,10 +434,15 @@ class MainActivity : AppCompatActivity() {
 
     private suspend fun extractStreamsFromWebViewFallback(): Triple<String, String, List<StreamOption>> =
             suspendCancellableCoroutine { continuation ->
+                DiagnosticLog.info(this, "Evaluating WebView player-response fallback")
                 runOnUiThread {
                     val script = """
                         (() => {
-                          const player = window.ytInitialPlayerResponse || {};
+                          const currentVideo = document.querySelector('video');
+                          const currentSrc = currentVideo && currentVideo.currentSrc
+                            ? currentVideo.currentSrc : '';
+                          const player = window.__cleanTubePlayerSnapshot ||
+                            window.ytInitialPlayerResponse || {};
                           const details = player.videoDetails || {};
                           const streaming = player.streamingData || {};
                           const adaptive = streaming.adaptiveFormats || [];
@@ -388,16 +450,31 @@ class MainActivity : AppCompatActivity() {
                           return JSON.stringify({
                             title: details.title || document.title || '',
                             author: details.author || 'YouTube',
+                            currentSrc: currentSrc,
                             formats: progressive.concat(adaptive)
                           });
                         })();
                     """.trimIndent()
                     webView.evaluateJavascript(script) { result ->
                         runCatching {
-                            val root = JSONObject(result.trim('"').replace("\\\"", "\""))
+                            val encoded = result.trim()
+                            val payload = JSONTokener(encoded).nextValue() as? String
+                                ?: encoded
+                            val root = JSONObject(payload)
                             val title = root.optString("title", "YouTube video")
                             val author = root.optString("author", "YouTube")
                             val options = buildList {
+                                val currentSrc = root.optString("currentSrc")
+                                if (currentSrc.startsWith("http")) {
+                                    add(
+                                        StreamOption(
+                                            "Current video quality MP4",
+                                            currentSrc,
+                                            "mp4",
+                                            false
+                                        )
+                                    )
+                                }
                                 val formats = root.optJSONArray("formats") ?: JSONArray()
                                 for (index in 0 until formats.length()) {
                                     val format = formats.optJSONObject(index) ?: continue
@@ -421,8 +498,13 @@ class MainActivity : AppCompatActivity() {
                             }.distinctBy { it.url }
                             if (options.isEmpty()) error("No downloadable streams found")
                             Triple(title, author, options)
-                        }.onSuccess { continuation.resume(it) }
-                            .onFailure { continuation.resumeWith(Result.failure(it)) }
+                        }.onSuccess {
+                            DiagnosticLog.info(this@MainActivity, "WebView fallback parsed ${it.third.size} stream(s)")
+                            continuation.resume(it)
+                        }.onFailure {
+                            DiagnosticLog.error(this@MainActivity, "WebView fallback parsing failed", it)
+                            continuation.resumeWith(Result.failure(it))
+                        }
                     }
                 }
             }
@@ -637,6 +719,9 @@ class MainActivity : AppCompatActivity() {
               const clean = value => {
                 if (!value || typeof value !== 'object') return value;
                 ['adPlacements', 'playerAds', 'adSlots'].forEach(key => delete value[key]);
+                if (value.streamingData && value.videoDetails) {
+                  window.__cleanTubePlayerSnapshot = value;
+                }
                 return value;
               };
               const originalParse = JSON.parse;

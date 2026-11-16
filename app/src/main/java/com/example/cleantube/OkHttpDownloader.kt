@@ -11,9 +11,14 @@ import java.util.concurrent.TimeUnit
 
 class OkHttpDownloader private constructor(
     private val client: OkHttpClient,
-    private val webViewUserAgent: String
+    private val webViewUserAgent: String,
+    private val appContext: android.content.Context
 ) : Downloader() {
     override fun execute(request: Request): Response {
+        DiagnosticLog.info(
+            appContext,
+            "HTTP ${request.httpMethod()} ${request.url()}"
+        )
         val builder = OkHttpRequest.Builder().url(request.url())
         request.headers().forEach { (name, values) ->
             values.forEach { builder.addHeader(name, it) }
@@ -35,20 +40,32 @@ class OkHttpDownloader private constructor(
         } else {
             builder.get()
         }
-        client.newCall(builder.build()).execute().use { response ->
-            return Response(
-                response.code,
-                response.message,
-                response.headers.toMultimap(),
-                response.body?.string().orEmpty(),
-                response.request.url.toString()
-            )
+        return try {
+            client.newCall(builder.build()).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                DiagnosticLog.info(
+                    appContext,
+                    "HTTP response ${response.code} ${response.message}; body=${body.length} chars"
+                )
+                Response(
+                    response.code,
+                    response.message,
+                    response.headers.toMultimap(),
+                    body,
+                    response.request.url.toString()
+                )
+            }
+        } catch (error: Exception) {
+            DiagnosticLog.error(appContext, "HTTP request failed: ${request.url()}", error)
+            throw error
         }
     }
 
     companion object {
         @Volatile
         var webViewUserAgent: String = ""
+        @Volatile
+        var appContext: android.content.Context? = null
 
         fun initExtractor() {
             val client = OkHttpClient.Builder()
@@ -56,7 +73,8 @@ class OkHttpDownloader private constructor(
                 .followRedirects(true)
                 .followSslRedirects(true)
                 .build()
-            NewPipe.init(OkHttpDownloader(client, webViewUserAgent))
+            val context = appContext ?: return
+            NewPipe.init(OkHttpDownloader(client, webViewUserAgent, context))
         }
     }
 }

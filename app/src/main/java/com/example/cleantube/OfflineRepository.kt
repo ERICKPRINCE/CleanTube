@@ -40,6 +40,7 @@ class OfflineRepository(private val context: Context) {
     suspend fun fetchStreamOptions(videoUrl: String): Triple<String, String, List<StreamOption>> =
         withContext(Dispatchers.IO) {
             val cleanUrl = normalizeYoutubeUrl(videoUrl)
+            DiagnosticLog.info(context, "Fetching streams for normalized URL $cleanUrl")
             OkHttpDownloader.initExtractor()
             val extractor = ServiceList.YouTube.getStreamExtractor(cleanUrl)
             extractor.fetchPage()
@@ -58,6 +59,10 @@ class OfflineRepository(private val context: Context) {
                 .filter { !it.url.isNullOrBlank() }
                 .maxByOrNull { it.averageBitrate }
                 ?.let { StreamOption("Audio M4A", it.url.orEmpty(), "m4a", true) }
+            DiagnosticLog.info(
+                context,
+                "NewPipe extracted ${streams.size} video stream(s) and ${if (audio == null) 0 else 1} audio stream(s)"
+            )
             Triple(
                 extractor.name.orEmpty(),
                 extractor.uploaderName.orEmpty(),
@@ -85,6 +90,7 @@ class OfflineRepository(private val context: Context) {
     }
 
     fun enqueueDownload(title: String, channel: String, option: StreamOption): Long {
+        DiagnosticLog.info(context, "Enqueueing ${option.label} download for '$title'")
         val safeName = title.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80)
         val fileName = "$safeName.${option.extension}"
         val request = DownloadManager.Request(Uri.parse(option.url))
@@ -97,6 +103,7 @@ class OfflineRepository(private val context: Context) {
                 fileName
             )
         val downloadId = downloadManager.enqueue(request)
+        DiagnosticLog.info(context, "DownloadManager accepted download id=$downloadId")
         val items = items().toMutableList()
         items += OfflineItem(
             id = System.currentTimeMillis(),

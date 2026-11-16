@@ -7,9 +7,9 @@ import android.content.Intent
 class OfflineDownloadReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == "android.intent.action.DOWNLOAD_COMPLETE") {
-            intent.getLongExtra("extra_download_id", -1L)
-                .takeIf { it >= 0 }
-                ?.let { OfflineRepository(context).markCompleted(it) }
+            val id = intent.getLongExtra("extra_download_id", -1L)
+            DiagnosticLog.info(context, "DownloadManager completed broadcast id=$id")
+            id.takeIf { it >= 0 }?.let { OfflineRepository(context).markCompleted(it) }
         }
     }
 }
