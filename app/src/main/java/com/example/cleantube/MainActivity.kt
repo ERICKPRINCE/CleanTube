@@ -34,7 +34,11 @@ import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.launch
+import org.json.JSONObject
+import org.json.JSONArray
+import kotlin.coroutines.resume
 import java.io.ByteArrayInputStream
 
 private class BackgroundWebView(
@@ -105,6 +109,7 @@ class MainActivity : AppCompatActivity() {
             mediaPlaybackRequiresUserGesture = false
             cacheMode = WebSettings.LOAD_DEFAULT
         }
+        OkHttpDownloader.webViewUserAgent = webView.settings.userAgentString
         webView.addJavascriptInterface(CleanTubeBridge(), "CleanTubeBridge")
         CookieManager.getInstance().setAcceptCookie(true)
         webView.webViewClient = object : WebViewClient() {
@@ -313,7 +318,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startDownloadFlow(rawUrl: String) {
-        val targetUrl = rawUrl.ifBlank { currentPageUrl }
+        val targetUrl = offlineRepository.normalizeYoutubeUrl(rawUrl.ifBlank { currentPageUrl })
         if (targetUrl.isBlank()) {
             Toast.makeText(this, "No video page is open", Toast.LENGTH_SHORT).show()
             return
@@ -327,7 +332,12 @@ class MainActivity : AppCompatActivity() {
         loading.show()
         lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             try {
-                val (title, channel, options) = offlineRepository.fetchStreamOptions(targetUrl)
+                val extracted = runCatching {
+                    offlineRepository.fetchStreamOptions(targetUrl)
+                }.getOrElse {
+                    extractStreamsFromWebViewFallback()
+                }
+                val (title, channel, options) = extracted
                 runOnUiThread {
                     loading.dismiss()
                     if (options.isEmpty()) {
@@ -364,6 +374,58 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
+
+    private suspend fun extractStreamsFromWebViewFallback(): Triple<String, String, List<StreamOption>> =
+            suspendCancellableCoroutine { continuation ->
+                runOnUiThread {
+                    val script = """
+                        (() => {
+                          const player = window.ytInitialPlayerResponse || {};
+                          const details = player.videoDetails || {};
+                          const streaming = player.streamingData || {};
+                          const adaptive = streaming.adaptiveFormats || [];
+                          const progressive = streaming.formats || [];
+                          return JSON.stringify({
+                            title: details.title || document.title || '',
+                            author: details.author || 'YouTube',
+                            formats: progressive.concat(adaptive)
+                          });
+                        })();
+                    """.trimIndent()
+                    webView.evaluateJavascript(script) { result ->
+                        runCatching {
+                            val root = JSONObject(result.trim('"').replace("\\\"", "\""))
+                            val title = root.optString("title", "YouTube video")
+                            val author = root.optString("author", "YouTube")
+                            val options = buildList {
+                                val formats = root.optJSONArray("formats") ?: JSONArray()
+                                for (index in 0 until formats.length()) {
+                                    val format = formats.optJSONObject(index) ?: continue
+                                    val url = format.optString("url")
+                                    if (url.isBlank()) continue
+                                    val mime = format.optString("mimeType")
+                                    val audioOnly = mime.startsWith("audio/")
+                                    val videoOnly = mime.startsWith("video/") &&
+                                        format.optString("qualityLabel").isNotBlank()
+                                    if (!audioOnly && !videoOnly) continue
+                                    add(
+                                        StreamOption(
+                                            if (audioOnly) "Audio M4A" else
+                                                "${format.optString("qualityLabel", "Video")} MP4",
+                                            url,
+                                            if (audioOnly) "m4a" else "mp4",
+                                            audioOnly
+                                        )
+                                    )
+                                }
+                            }.distinctBy { it.url }
+                            if (options.isEmpty()) error("No downloadable streams found")
+                            Triple(title, author, options)
+                        }.onSuccess { continuation.resume(it) }
+                            .onFailure { continuation.resumeWith(Result.failure(it)) }
+                    }
+                }
+            }
 
     private fun showOfflineLibrary() {
         if (!::offlineLibraryView.isInitialized) {

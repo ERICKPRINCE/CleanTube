@@ -39,8 +39,9 @@ class OfflineRepository(private val context: Context) {
 
     suspend fun fetchStreamOptions(videoUrl: String): Triple<String, String, List<StreamOption>> =
         withContext(Dispatchers.IO) {
+            val cleanUrl = normalizeYoutubeUrl(videoUrl)
             OkHttpDownloader.initExtractor()
-            val extractor = ServiceList.YouTube.getStreamExtractor(videoUrl)
+            val extractor = ServiceList.YouTube.getStreamExtractor(cleanUrl)
             extractor.fetchPage()
             val streams = extractor.videoStreams
                 .filter { !it.url.isNullOrBlank() && it.format?.mimeType?.contains("mp4") == true }
@@ -63,6 +64,25 @@ class OfflineRepository(private val context: Context) {
                 (streams + listOfNotNull(audio))
             )
         }
+
+    fun normalizeYoutubeUrl(rawUrl: String): String {
+        val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return rawUrl
+        val host = uri.host.orEmpty().lowercase()
+        val videoId = when {
+            host.contains("youtu.be") -> uri.pathSegments.lastOrNull()
+            uri.getQueryParameter("v").orEmpty().isNotBlank() -> uri.getQueryParameter("v")
+            host.contains("youtube.com") && uri.pathSegments.firstOrNull() == "shorts" ->
+                uri.pathSegments.getOrNull(1)
+            host.contains("youtube.com") && uri.pathSegments.firstOrNull() == "embed" ->
+                uri.pathSegments.getOrNull(1)
+            else -> null
+        }?.substringBefore("&")?.substringBefore("?")
+        return if (!videoId.isNullOrBlank()) {
+            "https://www.youtube.com/watch?v=${Uri.encode(videoId)}"
+        } else {
+            rawUrl
+        }
+    }
 
     fun enqueueDownload(title: String, channel: String, option: StreamOption): Long {
         val safeName = title.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80)
