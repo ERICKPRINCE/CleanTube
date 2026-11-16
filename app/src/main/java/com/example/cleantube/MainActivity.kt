@@ -5,6 +5,8 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -20,10 +22,18 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import android.widget.Button
+import android.widget.Toast
+import androidx.media3.common.MediaItem
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import java.io.ByteArrayInputStream
 
 private class BackgroundWebView(
@@ -47,6 +57,12 @@ class MainActivity : AppCompatActivity() {
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private lateinit var fullscreenContainer: FrameLayout
+    private lateinit var rootContainer: FrameLayout
+    private lateinit var offlineLibraryView: OfflineLibraryView
+    private val offlineRepository by lazy { OfflineRepository(this) }
+    private var offlinePlayer: ExoPlayer? = null
+    private var offlinePlayerView: PlayerView? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile
     private var isVideoPlaying = false
 
@@ -61,7 +77,7 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
         }
         webView = BackgroundWebView(this) { !isFinishing && !isDestroyed }
-        val root = FrameLayout(this).apply {
+        rootContainer = FrameLayout(this).apply {
             addView(
                 webView,
                 FrameLayout.LayoutParams(
@@ -77,7 +93,8 @@ class MainActivity : AppCompatActivity() {
                 )
             )
         }
-        setContentView(root)
+        setContentView(rootContainer)
+        addOfflineControls()
 
         webView.settings.apply {
             javaScriptEnabled = true
@@ -96,6 +113,15 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView, url: String) {
                 super.onPageFinished(view, url)
                 view.evaluateJavascript(CLEANUP_SCRIPT, null)
+            }
+
+            override fun onReceivedError(
+                view: WebView,
+                request: WebResourceRequest,
+                error: android.webkit.WebResourceError
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request.isForMainFrame && !isOnline()) showOfflineLibrary()
             }
 
             override fun shouldInterceptRequest(
@@ -168,6 +194,7 @@ class MainActivity : AppCompatActivity() {
             webView.restoreState(savedInstanceState)
         }
         requestNotificationPermission()
+        registerNetworkListener()
     }
 
     override fun onStart() {
@@ -197,6 +224,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    @RequiresApi(Build.VERSION_CODES.O)
     private fun buildPictureInPictureParams(playing: Boolean): android.app.PictureInPictureParams {
         val builder = android.app.PictureInPictureParams.Builder()
             .setAspectRatio(Rational(16, 9))
@@ -225,8 +253,101 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         hideCustomView()
+        unregisterNetworkListener()
+        releaseOfflinePlayer()
         webView.destroy()
         super.onDestroy()
+    }
+
+    private fun addOfflineControls() {
+        val offlineButton = Button(this).apply {
+            text = "Offline"
+            setOnClickListener { showOfflineLibrary() }
+        }
+        rootContainer.addView(
+            offlineButton,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.BOTTOM or android.view.Gravity.END
+            ).apply {
+                setMargins(0, 0, 16, 16)
+            }
+        )
+    }
+
+    private fun showOfflineLibrary() {
+        if (!::offlineLibraryView.isInitialized) {
+            offlineLibraryView = OfflineLibraryView(
+                this,
+                offlineRepository,
+                onBack = { hideOfflineLibrary() },
+                onPlay = ::playOffline
+            )
+        } else {
+            offlineLibraryView.refresh()
+        }
+        rootContainer.addView(
+            offlineLibraryView,
+            FrameLayout.LayoutParams(-1, -1)
+        )
+    }
+
+    private fun hideOfflineLibrary() {
+        if (::offlineLibraryView.isInitialized) rootContainer.removeView(offlineLibraryView)
+    }
+
+    private fun playOffline(item: OfflineItem) {
+        val file = offlineRepository.fileFor(item)
+        if (!file.exists()) {
+            Toast.makeText(this, "Offline file is not available", Toast.LENGTH_SHORT).show()
+            return
+        }
+        releaseOfflinePlayer()
+        offlinePlayer = ExoPlayer.Builder(this).build().also { player ->
+            player.setMediaItem(MediaItem.fromUri(file.toURI().toString()))
+            player.prepare()
+            player.playWhenReady = true
+        }
+        offlinePlayerView = PlayerView(this).apply {
+            player = offlinePlayer
+            setBackgroundColor(Color.BLACK)
+        }
+        rootContainer.addView(offlinePlayerView, FrameLayout.LayoutParams(-1, -1))
+        ContextCompat.startForegroundService(this, Intent(this, AudioKeepAliveService::class.java))
+    }
+
+    private fun releaseOfflinePlayer() {
+        offlinePlayerView?.let(rootContainer::removeView)
+        offlinePlayerView = null
+        offlinePlayer?.release()
+        offlinePlayer = null
+    }
+
+    private fun isOnline(): Boolean {
+        val manager = getSystemService(ConnectivityManager::class.java)
+        val network = manager.activeNetwork ?: return false
+        return manager.getNetworkCapabilities(network)
+            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+    }
+
+    private fun registerNetworkListener() {
+        val manager = getSystemService(ConnectivityManager::class.java)
+        networkCallback = object : ConnectivityManager.NetworkCallback() {
+            override fun onLost(network: android.net.Network) {
+                runOnUiThread {
+                    if (!isVideoPlaying) showOfflineLibrary()
+                }
+            }
+        }
+        manager.registerDefaultNetworkCallback(networkCallback!!)
+    }
+
+    private fun unregisterNetworkListener() {
+        networkCallback?.let {
+            getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it)
+        }
+        networkCallback = null
     }
 
     private fun hideCustomView() {
@@ -256,6 +377,39 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     setPictureInPictureParams(buildPictureInPictureParams(playing))
                 }
+
+                @JavascriptInterface
+                fun requestDownload(url: String) {
+                    if (url.isBlank()) return
+                    lifecycleScope.launch {
+                        try {
+                            val (title, channel, options) = offlineRepository.fetchStreamOptions(url)
+                            val labels = options.map { it.label }.toTypedArray()
+                            runOnUiThread {
+                                android.app.AlertDialog.Builder(this@MainActivity)
+                                    .setTitle("Save for offline")
+                                    .setItems(labels) { _, which ->
+                                        offlineRepository.enqueueDownload(title, channel, options[which])
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            "Download started",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                    .setNegativeButton("Cancel", null)
+                                    .show()
+                            }
+                        } catch (error: Exception) {
+                            runOnUiThread {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Could not read video streams: ${error.message}",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -283,8 +437,21 @@ class MainActivity : AppCompatActivity() {
               const style = document.createElement('style');
               style.textContent = 'ytm-promoted-sparkles-web-renderer, ytm-companion-ad-renderer, .ad-container { display:none !important; }' +
                 '.cleantube-pip .html5-video-player, .cleantube-pip video { position:fixed !important; inset:0 !important; width:100vw !important; height:100vh !important; z-index:2147483647 !important; background:#000 !important; object-fit:contain !important; }' +
-                '.cleantube-pip ytm-mobile-topbar, .cleantube-pip ytm-mobile-bottom-navigation, .cleantube-pip nav, .cleantube-pip header { display:none !important; }';
+                '.cleantube-pip ytm-mobile-topbar, .cleantube-pip ytm-mobile-bottom-navigation, .cleantube-pip nav, .cleantube-pip header { display:none !important; }' +
+                '#cleantube-save-button { position:fixed; right:16px; bottom:72px; z-index:2147483646; background:#ff0000; color:#fff; border:0; border-radius:20px; padding:10px 16px; font-weight:bold; }';
               (document.head || document.documentElement).appendChild(style);
+              const addSaveButton = () => {
+                if (!location.pathname.includes('/watch') || document.getElementById('cleantube-save-button')) return;
+                const button = document.createElement('button');
+                button.id = 'cleantube-save-button';
+                button.textContent = 'Save';
+                button.addEventListener('click', () => {
+                  window.CleanTubeBridge?.requestDownload(location.href);
+                });
+                document.body.appendChild(button);
+              };
+              setInterval(addSaveButton, 1000);
+              addSaveButton();
               let lastUserTap = 0;
               let transitionAudio = new WeakMap();
               const recordUserTap = () => { lastUserTap = Date.now(); };
