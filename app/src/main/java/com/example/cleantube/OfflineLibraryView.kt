@@ -55,14 +55,14 @@ class OfflineLibraryView(
                 setTextColor(Color.BLACK)
             })
             card.addView(TextView(context).apply {
-                text = "${item.channel} • ${item.formatLabel} • " +
-                    if (item.isCompleted) "Downloaded" else "Downloading..."
+                text = "${item.formatLabel} • ${item.status}" +
+                    (item.errorReason?.let { "\n$it" } ?: "")
                 setTextColor(Color.DKGRAY)
             })
             val actions = LinearLayout(context)
             actions.addView(Button(context).apply {
                 text = "Play"
-                isEnabled = item.isCompleted
+                isEnabled = item.status == "COMPLETED" && item.isCompleted
                 setOnClickListener { onPlay(item) }
             })
             actions.addView(Button(context).apply {

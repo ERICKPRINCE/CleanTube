@@ -27,14 +27,10 @@ class OfflineDownloadReceiver : BroadcastReceiver() {
                             context,
                             "DownloadManager result id=$id status=$status reason=$reason uri=$uri"
                         )
-                        if (status == DownloadManager.STATUS_SUCCESSFUL) {
-                            OfflineRepository(context).markCompleted(id)
-                        } else {
-                            DiagnosticLog.error(
-                                context,
-                                "DownloadManager failed id=$id status=$status reason=$reason"
-                            )
-                        }
+                        DiagnosticLog.info(
+                            context,
+                            "Legacy DownloadManager broadcast ignored; yt-dlp owns offline downloads"
+                        )
                     }
                 }
             }

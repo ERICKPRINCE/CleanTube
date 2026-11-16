@@ -34,12 +34,7 @@ import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.launch
-import org.json.JSONObject
-import org.json.JSONArray
-import org.json.JSONTokener
-import kotlin.coroutines.resume
 import java.io.ByteArrayInputStream
 
 private class BackgroundWebView(
@@ -110,8 +105,6 @@ class MainActivity : AppCompatActivity() {
             mediaPlaybackRequiresUserGesture = false
             cacheMode = WebSettings.LOAD_DEFAULT
         }
-        OkHttpDownloader.webViewUserAgent = webView.settings.userAgentString
-        OkHttpDownloader.appContext = applicationContext
         webView.addJavascriptInterface(CleanTubeBridge(), "CleanTubeBridge")
         CookieManager.getInstance().setAcceptCookie(true)
         webView.webViewClient = object : WebViewClient() {
@@ -368,146 +361,51 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "No video page is open", Toast.LENGTH_SHORT).show()
             return
         }
-        Toast.makeText(this, "Fetching video formats...", Toast.LENGTH_SHORT).show()
-        val loading = android.app.AlertDialog.Builder(this)
-            .setTitle("Extracting streams...")
-            .setMessage("Please wait")
-            .setCancelable(false)
-            .create()
-        loading.show()
-        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            try {
-                val extracted = runCatching {
-                    DiagnosticLog.info(this@MainActivity, "Trying NewPipe extraction")
-                    offlineRepository.fetchStreamOptions(targetUrl)
-                }.getOrElse {
-                    DiagnosticLog.error(
-                        this@MainActivity,
-                        "NewPipe extraction failed; trying WebView fallback",
-                        it
-                    )
-                    extractStreamsFromWebViewFallback()
-                }
-                val (title, channel, options) = extracted
-                DiagnosticLog.info(
-                    this@MainActivity,
-                    "Extraction returned ${options.size} stream(s)"
-                )
-                runOnUiThread {
-                    loading.dismiss()
-                    if (options.isEmpty()) {
-                        DiagnosticLog.error(this@MainActivity, "Both extraction paths returned zero streams")
-                        android.app.AlertDialog.Builder(this@MainActivity)
-                            .setTitle("Nothing to download")
-                            .setMessage("No downloadable streams found")
-                            .setPositiveButton("OK", null)
-                            .show()
-                        return@runOnUiThread
-                    }
-                    val labels = options.map { it.label }.toTypedArray()
-                    android.app.AlertDialog.Builder(this@MainActivity)
-                        .setTitle("Choose quality")
-                        .setItems(labels) { _, which ->
-                            offlineRepository.enqueueDownload(title, channel, options[which])
-                            Toast.makeText(
-                                this@MainActivity,
-                                "Download started — check notifications or Offline Library",
-                                Toast.LENGTH_LONG
-                            ).show()
+        val labels = QualityPreset.values().map { it.label }.toTypedArray()
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Choose download quality")
+            .setItems(labels) { _, which ->
+                val preset = QualityPreset.values()[which]
+                val loading = android.app.AlertDialog.Builder(this)
+                    .setTitle("Downloading")
+                    .setMessage("Starting yt-dlp...")
+                    .setCancelable(false)
+                    .create()
+                loading.show()
+                lifecycleScope.launch {
+                    try {
+                        offlineRepository.downloadWithYtDlp(
+                            targetUrl,
+                            webView.title.orEmpty().ifBlank { "YouTube video" },
+                            preset
+                        ) {
+                            runOnUiThread {
+                                loading.setMessage(
+                                    offlineRepository.activeProgressMap.values.firstOrNull()?.label
+                                        ?: "Downloading..."
+                                )
+                            }
                         }
-                        .setNegativeButton("Cancel", null)
-                        .show()
-                }
-            } catch (error: Exception) {
-                DiagnosticLog.error(this@MainActivity, "Download extraction failed", error)
-                runOnUiThread {
-                    loading.dismiss()
-                    android.app.AlertDialog.Builder(this@MainActivity)
-                        .setTitle("Download failed")
-                        .setMessage(error.message ?: "Unable to extract streams")
-                        .setPositiveButton("OK", null)
-                        .show()
+                        runOnUiThread {
+                            loading.dismiss()
+                            Toast.makeText(this@MainActivity, "Download completed", Toast.LENGTH_LONG).show()
+                            if (::offlineLibraryView.isInitialized) offlineLibraryView.refresh()
+                        }
+                    } catch (error: Exception) {
+                        runOnUiThread {
+                            loading.dismiss()
+                            android.app.AlertDialog.Builder(this@MainActivity)
+                                .setTitle("Download failed")
+                                .setMessage(error.message ?: "yt-dlp failed")
+                                .setPositiveButton("OK", null)
+                                .show()
+                        }
+                    }
                 }
             }
-        }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
-
-    private suspend fun extractStreamsFromWebViewFallback(): Triple<String, String, List<StreamOption>> =
-            suspendCancellableCoroutine { continuation ->
-                DiagnosticLog.info(this, "Evaluating WebView player-response fallback")
-                runOnUiThread {
-                    val script = """
-                        (() => {
-                          const currentVideo = document.querySelector('video');
-                          const currentSrc = currentVideo && currentVideo.currentSrc
-                            ? currentVideo.currentSrc : '';
-                          const player = window.__cleanTubePlayerSnapshot ||
-                            window.ytInitialPlayerResponse || {};
-                          const details = player.videoDetails || {};
-                          const streaming = player.streamingData || {};
-                          const adaptive = streaming.adaptiveFormats || [];
-                          const progressive = streaming.formats || [];
-                          return JSON.stringify({
-                            title: details.title || document.title || '',
-                            author: details.author || 'YouTube',
-                            currentSrc: currentSrc,
-                            formats: progressive.concat(adaptive)
-                          });
-                        })();
-                    """.trimIndent()
-                    webView.evaluateJavascript(script) { result ->
-                        runCatching {
-                            val encoded = result.trim()
-                            val payload = JSONTokener(encoded).nextValue() as? String
-                                ?: encoded
-                            val root = JSONObject(payload)
-                            val title = root.optString("title", "YouTube video")
-                            val author = root.optString("author", "YouTube")
-                            val options = buildList {
-                                val currentSrc = root.optString("currentSrc")
-                                if (currentSrc.startsWith("http")) {
-                                    add(
-                                        StreamOption(
-                                            "Current video quality MP4",
-                                            currentSrc,
-                                            "mp4",
-                                            false
-                                        )
-                                    )
-                                }
-                                val formats = root.optJSONArray("formats") ?: JSONArray()
-                                for (index in 0 until formats.length()) {
-                                    val format = formats.optJSONObject(index) ?: continue
-                                    val url = format.optString("url")
-                                    if (url.isBlank()) continue
-                                    val mime = format.optString("mimeType")
-                                    val audioOnly = mime.startsWith("audio/")
-                                    val videoOnly = mime.startsWith("video/") &&
-                                        format.optString("qualityLabel").isNotBlank()
-                                    if (!audioOnly && !videoOnly) continue
-                                    add(
-                                        StreamOption(
-                                            if (audioOnly) "Audio M4A" else
-                                                "${format.optString("qualityLabel", "Video")} MP4",
-                                            url,
-                                            if (audioOnly) "m4a" else "mp4",
-                                            audioOnly
-                                        )
-                                    )
-                                }
-                            }.distinctBy { it.url }
-                            if (options.isEmpty()) error("No downloadable streams found")
-                            Triple(title, author, options)
-                        }.onSuccess {
-                            DiagnosticLog.info(this@MainActivity, "WebView fallback parsed ${it.third.size} stream(s)")
-                            continuation.resume(it)
-                        }.onFailure {
-                            DiagnosticLog.error(this@MainActivity, "WebView fallback parsing failed", it)
-                            continuation.resumeWith(Result.failure(it))
-                        }
-                    }
-                }
-            }
 
     private fun showOfflineLibrary() {
         if (!::offlineLibraryView.isInitialized) {

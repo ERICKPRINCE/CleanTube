@@ -1,130 +1,114 @@
 package com.example.cleantube
 
-import android.app.DownloadManager
 import android.content.Context
 import android.net.Uri
 import android.os.Environment
-import android.webkit.CookieManager
+import com.yausername.ffmpeg.FFmpeg
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import org.schabi.newpipe.extractor.NewPipe
-import org.schabi.newpipe.extractor.ServiceList
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+
+enum class QualityPreset(
+    val label: String,
+    val formatSelector: String,
+    val isAudioOnly: Boolean
+) {
+    HD_1080("1080p Full HD (MP4)", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]", false),
+    HD_720("720p HD (MP4)", "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]", false),
+    SD_360("360p Data Saver (MP4)", "bestvideo[height<=360][ext=mp4]+bestaudio[ext=m4a]/best[height<=360][ext=mp4]", false),
+    AUDIO("Audio Only (M4A)", "bestaudio[ext=m4a]/bestaudio", true)
+}
 
 data class OfflineItem(
-    val id: Long,
-    val title: String,
-    val channel: String,
-    val formatLabel: String,
-    val fileName: String,
-    val downloadId: Long,
-    val isAudioOnly: Boolean,
-    var isCompleted: Boolean
+    val id: String,
+    var title: String,
+    var channel: String,
+    var sourceUrl: String,
+    var formatLabel: String,
+    var presetName: String,
+    var fileName: String,
+    var isAudioOnly: Boolean,
+    var isCompleted: Boolean,
+    var status: String,
+    var errorReason: String? = null
 )
 
-data class StreamOption(
-    val label: String,
-    val url: String,
-    val extension: String,
-    val isAudioOnly: Boolean
-)
+data class DownloadProgress(val percent: Int, val label: String)
 
 class OfflineRepository(private val context: Context) {
-    private val metadataFile = File(
-        context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
-        "offline-items.json"
+    private val directory = File(
+        context.getExternalFilesDir(Environment.DIRECTORY_MOVIES),
+        "CleanTubeDownloads"
     )
-    private val downloadManager = context.getSystemService(DownloadManager::class.java)
+    private val metadataFile = File(directory, "offline-items.json")
+    val activeProgressMap = ConcurrentHashMap<String, DownloadProgress>()
 
-    suspend fun fetchStreamOptions(videoUrl: String): Triple<String, String, List<StreamOption>> =
-        withContext(Dispatchers.IO) {
-            val cleanUrl = normalizeYoutubeUrl(videoUrl)
-            DiagnosticLog.info(context, "Fetching streams for normalized URL $cleanUrl")
-            OkHttpDownloader.initExtractor()
-            val extractor = ServiceList.YouTube.getStreamExtractor(cleanUrl)
-            extractor.fetchPage()
-            val streams = extractor.videoStreams
-                .filter { !it.url.isNullOrBlank() && it.format?.mimeType?.contains("mp4") == true }
-                .map {
-                    StreamOption(
-                        "${it.resolution} MP4",
-                        it.url.orEmpty(),
-                        "mp4",
-                        false
-                    )
-                }
-                .sortedByDescending { it.label.filter(Char::isDigit).toIntOrNull() ?: 0 }
-            val audio = extractor.audioStreams
-                .filter { !it.url.isNullOrBlank() }
-                .maxByOrNull { it.averageBitrate }
-                ?.let { StreamOption("Audio M4A", it.url.orEmpty(), "m4a", true) }
-            DiagnosticLog.info(
-                context,
-                "NewPipe extracted ${streams.size} video stream(s) and ${if (audio == null) 0 else 1} audio stream(s)"
-            )
-            Triple(
-                extractor.name.orEmpty(),
-                extractor.uploaderName.orEmpty(),
-                (streams + listOfNotNull(audio))
-            )
-        }
-
-    fun normalizeYoutubeUrl(rawUrl: String): String {
-        val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return rawUrl
-        val host = uri.host.orEmpty().lowercase()
-        val videoId = when {
-            host.contains("youtu.be") -> uri.pathSegments.lastOrNull()
-            uri.getQueryParameter("v").orEmpty().isNotBlank() -> uri.getQueryParameter("v")
-            host.contains("youtube.com") && uri.pathSegments.firstOrNull() == "shorts" ->
-                uri.pathSegments.getOrNull(1)
-            host.contains("youtube.com") && uri.pathSegments.firstOrNull() == "embed" ->
-                uri.pathSegments.getOrNull(1)
-            else -> null
-        }?.substringBefore("&")?.substringBefore("?")
-        return if (!videoId.isNullOrBlank()) {
-            "https://www.youtube.com/watch?v=${Uri.encode(videoId)}"
-        } else {
-            rawUrl
-        }
+    suspend fun initialize() = withContext(Dispatchers.IO) {
+        directory.mkdirs()
+        YoutubeDL.getInstance().init(context.applicationContext)
+        FFmpeg.getInstance().init(context.applicationContext)
     }
 
-    fun enqueueDownload(title: String, channel: String, option: StreamOption): Long {
-        DiagnosticLog.info(context, "Enqueueing ${option.label} download for '$title'")
-        val safeName = title.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80)
-        val fileName = "$safeName.${option.extension}"
-        val request = DownloadManager.Request(Uri.parse(option.url))
-            .setTitle(title)
-            .setDescription(option.label)
-            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            .setDestinationInExternalFilesDir(
-                context,
-                Environment.DIRECTORY_DOWNLOADS,
-                fileName
-            )
-        CookieManager.getInstance().getCookie(option.url)
-            ?.takeIf { it.isNotBlank() }
-            ?.let { request.addRequestHeader("Cookie", it) }
-        OkHttpDownloader.webViewUserAgent
-            .takeIf { it.isNotBlank() }
-            ?.let { request.addRequestHeader("User-Agent", it) }
-        request.addRequestHeader("Referer", "https://www.youtube.com/")
-        val downloadId = downloadManager.enqueue(request)
-        DiagnosticLog.info(context, "DownloadManager accepted download id=$downloadId")
-        val items = items().toMutableList()
-        items += OfflineItem(
-            id = System.currentTimeMillis(),
-            title = title,
-            channel = channel,
-            formatLabel = option.label,
-            fileName = fileName,
-            downloadId = downloadId,
-            isAudioOnly = option.isAudioOnly,
-            isCompleted = false
+    suspend fun downloadWithYtDlp(
+        rawUrl: String,
+        pageTitle: String,
+        preset: QualityPreset,
+        onStateChanged: () -> Unit
+    ) = withContext(Dispatchers.IO) {
+        val cleanUrl = normalizeYoutubeUrl(rawUrl)
+        initialize()
+        val id = System.currentTimeMillis().toString()
+        val extension = if (preset.isAudioOnly) "m4a" else "mp4"
+        val fileName = "$id.$extension"
+        val item = OfflineItem(
+            id, pageTitle, "", cleanUrl, preset.label, preset.name, fileName,
+            preset.isAudioOnly, false, "DOWNLOADING"
         )
-        save(items)
-        return downloadId
+        save(items() + item)
+        activeProgressMap[id] = DownloadProgress(0, "Starting...")
+        onStateChanged()
+        try {
+            val request = YoutubeDLRequest(cleanUrl).apply {
+                addOption("--no-playlist")
+                addOption("-o", File(directory, "$id.%(ext)s").absolutePath)
+                addOption("-f", preset.formatSelector)
+                if (preset.isAudioOnly) {
+                    addOption("--audio-format", "m4a")
+                } else {
+                    addOption("--merge-output-format", "mp4")
+                }
+            }
+            DiagnosticLog.info(context, "yt-dlp starting id=$id preset=${preset.name} url=$cleanUrl")
+            YoutubeDL.getInstance().execute(request) { progress, _, line ->
+                val percent = progress.toInt().coerceIn(0, 100)
+                activeProgressMap[id] = DownloadProgress(percent, line ?: "$percent%")
+                onStateChanged()
+            }
+            val output = directory.listFiles()
+                ?.filter { it.name.startsWith("$id.") && it.extension != "json" }
+                ?.maxByOrNull { it.lastModified() }
+                ?: error("yt-dlp completed without producing a media file")
+            item.fileName = output.name
+            item.status = "COMPLETED"
+            item.isCompleted = true
+            item.errorReason = null
+            save(items().map { if (it.id == id) item else it })
+            DiagnosticLog.info(context, "yt-dlp completed id=$id file=${output.name}")
+        } catch (error: Exception) {
+            item.status = "FAILED"
+            item.errorReason = error.message?.take(140) ?: "Download failed"
+            save(items().map { if (it.id == id) item else it })
+            DiagnosticLog.error(context, "yt-dlp failed id=$id", error)
+            throw error
+        } finally {
+            activeProgressMap.remove(id)
+            onStateChanged()
+        }
     }
 
     fun items(): List<OfflineItem> {
@@ -135,55 +119,60 @@ class OfflineRepository(private val context: Context) {
                 val value = array.getJSONObject(i)
                 add(
                     OfflineItem(
-                        value.getLong("id"),
-                        value.getString("title"),
-                        value.getString("channel"),
-                        value.getString("formatLabel"),
+                        value.getString("id"),
+                        value.optString("title", "Untitled"),
+                        value.optString("channel"),
+                        value.optString("sourceUrl"),
+                        value.optString("formatLabel"),
+                        value.optString("presetName"),
                         value.getString("fileName"),
-                        value.getLong("downloadId"),
-                        value.getBoolean("isAudioOnly"),
-                        value.getBoolean("isCompleted")
+                        value.optBoolean("isAudioOnly"),
+                        value.optBoolean("isCompleted"),
+                        value.optString("status", if (value.optBoolean("isCompleted")) "COMPLETED" else "FAILED"),
+                        value.optString("errorReason").ifBlank { null }
                     )
                 )
             }
         }
     }
 
-    fun markCompleted(downloadId: Long) {
-        val updated = items().map {
-            if (it.downloadId == downloadId) it.copy(isCompleted = true) else it
-        }
-        save(updated)
-    }
-
     fun delete(item: OfflineItem) {
-        downloadManager.remove(item.downloadId)
-        File(
-            context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
-            item.fileName
-        ).delete()
+        File(directory, item.fileName).delete()
         save(items().filterNot { it.id == item.id })
     }
 
-    fun fileFor(item: OfflineItem): File =
-        File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), item.fileName)
+    fun fileFor(item: OfflineItem): File = File(directory, item.fileName)
 
-    private fun save(items: List<OfflineItem>) {
-        metadataFile.parentFile?.mkdirs()
+    fun normalizeYoutubeUrl(rawUrl: String): String {
+        val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return rawUrl
+        val host = uri.host.orEmpty().lowercase()
+        val id = when {
+            host.contains("youtu.be") -> uri.pathSegments.lastOrNull()
+            uri.getQueryParameter("v").orEmpty().isNotBlank() -> uri.getQueryParameter("v")
+            uri.pathSegments.firstOrNull() in listOf("shorts", "embed") ->
+                uri.pathSegments.getOrNull(1)
+            else -> null
+        }
+        return if (!id.isNullOrBlank()) "https://www.youtube.com/watch?v=${Uri.encode(id)}" else rawUrl
+    }
+
+    private fun save(values: List<OfflineItem>) {
+        directory.mkdirs()
         val array = JSONArray()
-        items.forEach {
-            array.put(
-                JSONObject().apply {
-                    put("id", it.id)
-                    put("title", it.title)
-                    put("channel", it.channel)
-                    put("formatLabel", it.formatLabel)
-                    put("fileName", it.fileName)
-                    put("downloadId", it.downloadId)
-                    put("isAudioOnly", it.isAudioOnly)
-                    put("isCompleted", it.isCompleted)
-                }
-            )
+        values.forEach { item ->
+            array.put(JSONObject().apply {
+                put("id", item.id)
+                put("title", item.title)
+                put("channel", item.channel)
+                put("sourceUrl", item.sourceUrl)
+                put("formatLabel", item.formatLabel)
+                put("presetName", item.presetName)
+                put("fileName", item.fileName)
+                put("isAudioOnly", item.isAudioOnly)
+                put("isCompleted", item.isCompleted)
+                put("status", item.status)
+                put("errorReason", item.errorReason)
+            })
         }
         metadataFile.writeText(array.toString())
     }
