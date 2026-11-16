@@ -4,6 +4,7 @@ import android.app.DownloadManager
 import android.content.Context
 import android.net.Uri
 import android.os.Environment
+import android.webkit.CookieManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -102,6 +103,13 @@ class OfflineRepository(private val context: Context) {
                 Environment.DIRECTORY_DOWNLOADS,
                 fileName
             )
+        CookieManager.getInstance().getCookie(option.url)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { request.addRequestHeader("Cookie", it) }
+        OkHttpDownloader.webViewUserAgent
+            .takeIf { it.isNotBlank() }
+            ?.let { request.addRequestHeader("User-Agent", it) }
+        request.addRequestHeader("Referer", "https://www.youtube.com/")
         val downloadId = downloadManager.enqueue(request)
         DiagnosticLog.info(context, "DownloadManager accepted download id=$downloadId")
         val items = items().toMutableList()
