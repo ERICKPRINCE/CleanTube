@@ -24,6 +24,7 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.Button
 import android.widget.Toast
+import androidx.annotation.Keep
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
@@ -58,11 +59,13 @@ class MainActivity : AppCompatActivity() {
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private lateinit var fullscreenContainer: FrameLayout
     private lateinit var rootContainer: FrameLayout
+    private lateinit var saveButton: Button
     private lateinit var offlineLibraryView: OfflineLibraryView
     private val offlineRepository by lazy { OfflineRepository(this) }
     private var offlinePlayer: ExoPlayer? = null
     private var offlinePlayerView: PlayerView? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var currentPageUrl = ""
     @Volatile
     private var isVideoPlaying = false
 
@@ -107,12 +110,19 @@ class MainActivity : AppCompatActivity() {
         webView.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                updateCurrentPage(url)
                 view.evaluateJavascript(CLEANUP_SCRIPT, null)
             }
 
             override fun onPageFinished(view: WebView, url: String) {
                 super.onPageFinished(view, url)
+                updateCurrentPage(url)
                 view.evaluateJavascript(CLEANUP_SCRIPT, null)
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                updateCurrentPage(url.orEmpty())
             }
 
             override fun onReceivedError(
@@ -274,6 +284,85 @@ class MainActivity : AppCompatActivity() {
                 setMargins(0, 0, 16, 16)
             }
         )
+        saveButton = Button(this).apply {
+            text = "↓ Save"
+            setTextColor(Color.WHITE)
+            setTextSize(14f)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setBackgroundColor(Color.rgb(229, 57, 53))
+            elevation = 12f
+            visibility = View.GONE
+            setOnClickListener { startDownloadFlow(currentPageUrl) }
+        }
+        rootContainer.addView(
+            saveButton,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.BOTTOM or android.view.Gravity.END
+            ).apply {
+                setMargins(0, 0, 16, 72)
+            }
+        )
+    }
+
+    private fun updateCurrentPage(url: String) {
+        currentPageUrl = url
+        val show = url.contains("/watch") || url.contains("/shorts/")
+        saveButton.visibility = if (show) View.VISIBLE else View.GONE
+    }
+
+    private fun startDownloadFlow(rawUrl: String) {
+        val targetUrl = rawUrl.ifBlank { currentPageUrl }
+        if (targetUrl.isBlank()) {
+            Toast.makeText(this, "No video page is open", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, "Fetching video formats...", Toast.LENGTH_SHORT).show()
+        val loading = android.app.AlertDialog.Builder(this)
+            .setTitle("Extracting streams...")
+            .setMessage("Please wait")
+            .setCancelable(false)
+            .create()
+        loading.show()
+        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val (title, channel, options) = offlineRepository.fetchStreamOptions(targetUrl)
+                runOnUiThread {
+                    loading.dismiss()
+                    if (options.isEmpty()) {
+                        android.app.AlertDialog.Builder(this@MainActivity)
+                            .setTitle("Nothing to download")
+                            .setMessage("No downloadable streams found")
+                            .setPositiveButton("OK", null)
+                            .show()
+                        return@runOnUiThread
+                    }
+                    val labels = options.map { it.label }.toTypedArray()
+                    android.app.AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Choose quality")
+                        .setItems(labels) { _, which ->
+                            offlineRepository.enqueueDownload(title, channel, options[which])
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Download started — check notifications or Offline Library",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        .setNegativeButton("Cancel", null)
+                        .show()
+                }
+            } catch (error: Exception) {
+                runOnUiThread {
+                    loading.dismiss()
+                    android.app.AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Download failed")
+                        .setMessage(error.message ?: "Unable to extract streams")
+                        .setPositiveButton("OK", null)
+                        .show()
+                }
+            }
+        }
     }
 
     private fun showOfflineLibrary() {
@@ -371,46 +460,26 @@ class MainActivity : AppCompatActivity() {
 
     private inner class CleanTubeBridge {
         @JavascriptInterface
+        @Keep
         fun onPlaybackStateChanged(playing: Boolean) {
             isVideoPlaying = playing
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 runOnUiThread {
                     setPictureInPictureParams(buildPictureInPictureParams(playing))
                 }
-
-                @JavascriptInterface
-                fun requestDownload(url: String) {
-                    if (url.isBlank()) return
-                    lifecycleScope.launch {
-                        try {
-                            val (title, channel, options) = offlineRepository.fetchStreamOptions(url)
-                            val labels = options.map { it.label }.toTypedArray()
-                            runOnUiThread {
-                                android.app.AlertDialog.Builder(this@MainActivity)
-                                    .setTitle("Save for offline")
-                                    .setItems(labels) { _, which ->
-                                        offlineRepository.enqueueDownload(title, channel, options[which])
-                                        Toast.makeText(
-                                            this@MainActivity,
-                                            "Download started",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
-                                    }
-                                    .setNegativeButton("Cancel", null)
-                                    .show()
-                            }
-                        } catch (error: Exception) {
-                            runOnUiThread {
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    "Could not read video streams: ${error.message}",
-                                    Toast.LENGTH_LONG
-                                ).show()
-                            }
-                        }
-                    }
-                }
             }
+        }
+
+        @JavascriptInterface
+        @Keep
+        fun requestDownload(url: String) {
+            runOnUiThread { startDownloadFlow(url) }
+        }
+
+        @JavascriptInterface
+        @Keep
+        fun onUrlChanged(url: String) {
+            runOnUiThread { updateCurrentPage(url) }
         }
     }
 
@@ -437,21 +506,19 @@ class MainActivity : AppCompatActivity() {
               const style = document.createElement('style');
               style.textContent = 'ytm-promoted-sparkles-web-renderer, ytm-companion-ad-renderer, .ad-container { display:none !important; }' +
                 '.cleantube-pip .html5-video-player, .cleantube-pip video { position:fixed !important; inset:0 !important; width:100vw !important; height:100vh !important; z-index:2147483647 !important; background:#000 !important; object-fit:contain !important; }' +
-                '.cleantube-pip ytm-mobile-topbar, .cleantube-pip ytm-mobile-bottom-navigation, .cleantube-pip nav, .cleantube-pip header { display:none !important; }' +
-                '#cleantube-save-button { position:fixed; right:16px; bottom:72px; z-index:2147483646; background:#ff0000; color:#fff; border:0; border-radius:20px; padding:10px 16px; font-weight:bold; }';
+                '.cleantube-pip ytm-mobile-topbar, .cleantube-pip ytm-mobile-bottom-navigation, .cleantube-pip nav, .cleantube-pip header { display:none !important; }';
               (document.head || document.documentElement).appendChild(style);
-              const addSaveButton = () => {
-                if (!location.pathname.includes('/watch') || document.getElementById('cleantube-save-button')) return;
-                const button = document.createElement('button');
-                button.id = 'cleantube-save-button';
-                button.textContent = 'Save';
-                button.addEventListener('click', () => {
-                  window.CleanTubeBridge?.requestDownload(location.href);
-                });
-                document.body.appendChild(button);
-              };
-              setInterval(addSaveButton, 1000);
-              addSaveButton();
+              const notifyUrl = () => window.CleanTubeBridge?.onUrlChanged(location.href);
+              ['pushState', 'replaceState'].forEach(method => {
+                const original = history[method];
+                history[method] = function() {
+                  const result = original.apply(this, arguments);
+                  notifyUrl();
+                  return result;
+                };
+              });
+              window.addEventListener('popstate', notifyUrl);
+              notifyUrl();
               let lastUserTap = 0;
               let transitionAudio = new WeakMap();
               const recordUserTap = () => { lastUserTap = Date.now(); };
