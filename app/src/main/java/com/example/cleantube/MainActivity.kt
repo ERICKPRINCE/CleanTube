@@ -105,6 +105,11 @@ class MainActivity : AppCompatActivity() {
             mediaPlaybackRequiresUserGesture = false
             cacheMode = WebSettings.LOAD_DEFAULT
         }
+        offlineRepository.webViewUserAgent = webView.settings.userAgentString
+        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { offlineRepository.initialize() }
+                .onFailure { DiagnosticLog.error(this@MainActivity, "yt-dlp initialization failed", it) }
+        }
         webView.addJavascriptInterface(CleanTubeBridge(), "CleanTubeBridge")
         CookieManager.getInstance().setAcceptCookie(true)
         webView.webViewClient = object : WebViewClient() {

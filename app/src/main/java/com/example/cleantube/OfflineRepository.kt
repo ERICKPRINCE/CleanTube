@@ -3,10 +3,14 @@ package com.example.cleantube
 import android.content.Context
 import android.net.Uri
 import android.os.Environment
+import android.webkit.CookieManager
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import com.yausername.youtubedl_android.YoutubeDL.UpdateChannel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -47,11 +51,30 @@ class OfflineRepository(private val context: Context) {
     )
     private val metadataFile = File(directory, "offline-items.json")
     val activeProgressMap = ConcurrentHashMap<String, DownloadProgress>()
+    @Volatile
+    var webViewUserAgent: String = ""
+    private val initMutex = Mutex()
+    @Volatile
+    private var initialized = false
 
     suspend fun initialize() = withContext(Dispatchers.IO) {
-        directory.mkdirs()
-        YoutubeDL.getInstance().init(context.applicationContext)
-        FFmpeg.getInstance().init(context.applicationContext)
+        initMutex.withLock {
+            if (initialized) return@withLock
+            directory.mkdirs()
+            YoutubeDL.getInstance().init(context.applicationContext)
+            FFmpeg.getInstance().init(context.applicationContext)
+            runCatching {
+                YoutubeDL.getInstance().updateYoutubeDL(
+                    context.applicationContext,
+                    UpdateChannel._NIGHTLY
+                )
+            }.onSuccess {
+                DiagnosticLog.info(context, "yt-dlp update completed: $it")
+            }.onFailure {
+                DiagnosticLog.error(context, "yt-dlp update failed; using bundled binary", it)
+            }
+            initialized = true
+        }
     }
 
     suspend fun downloadWithYtDlp(
@@ -73,10 +96,18 @@ class OfflineRepository(private val context: Context) {
         activeProgressMap[id] = DownloadProgress(0, "Starting...")
         onStateChanged()
         try {
+            val cookieFile = exportWebViewCookies()
             val request = YoutubeDLRequest(cleanUrl).apply {
                 addOption("--no-playlist")
                 addOption("-o", File(directory, "$id.%(ext)s").absolutePath)
                 addOption("-f", preset.formatSelector)
+                addOption("--no-check-certificates")
+                cookieFile?.takeIf(File::exists)?.let {
+                    addOption("--cookies", it.absolutePath)
+                }
+                webViewUserAgent.takeIf { it.isNotBlank() }?.let {
+                    addOption("--user-agent", it)
+                }
                 if (preset.isAudioOnly) {
                     addOption("--audio-format", "m4a")
                 } else {
@@ -84,10 +115,14 @@ class OfflineRepository(private val context: Context) {
                 }
             }
             DiagnosticLog.info(context, "yt-dlp starting id=$id preset=${preset.name} url=$cleanUrl")
-            YoutubeDL.getInstance().execute(request) { progress, _, line ->
-                val percent = progress.toInt().coerceIn(0, 100)
-                activeProgressMap[id] = DownloadProgress(percent, line ?: "$percent%")
-                onStateChanged()
+            try {
+                YoutubeDL.getInstance().execute(request) { progress, _, line ->
+                    val percent = progress.toInt().coerceIn(0, 100)
+                    activeProgressMap[id] = DownloadProgress(percent, line ?: "$percent%")
+                    onStateChanged()
+                }
+            } finally {
+                cookieFile?.delete()
             }
             val output = directory.listFiles()
                 ?.filter { it.name.startsWith("$id.") && it.extension != "json" }
@@ -142,6 +177,22 @@ class OfflineRepository(private val context: Context) {
     }
 
     fun fileFor(item: OfflineItem): File = File(directory, item.fileName)
+
+    private fun exportWebViewCookies(): File? {
+        val raw = CookieManager.getInstance().getCookie("https://www.youtube.com")
+            ?: return null
+        val file = File(context.cacheDir, "yt-session-cookies.txt")
+        file.bufferedWriter().use { writer ->
+            writer.appendLine("# Netscape HTTP Cookie File")
+            raw.split(';').map(String::trim).filter { it.contains('=') }.forEach { pair ->
+                val separator = pair.indexOf('=')
+                val name = pair.substring(0, separator)
+                val value = pair.substring(separator + 1)
+                writer.appendLine(".youtube.com	TRUE	/	TRUE	2147483647	$name	$value")
+            }
+        }
+        return file
+    }
 
     fun normalizeYoutubeUrl(rawUrl: String): String {
         val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return rawUrl
