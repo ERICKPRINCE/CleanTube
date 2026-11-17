@@ -1,6 +1,7 @@
 package com.example.cleantube
 
 import android.content.Context
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Environment
 import android.webkit.CookieManager
@@ -20,12 +21,13 @@ import java.util.concurrent.ConcurrentHashMap
 enum class QualityPreset(
     val label: String,
     val formatSelector: String,
+    val sortOrder: String,
     val isAudioOnly: Boolean
 ) {
-    HD_1080("1080p Full HD (MP4)", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]", false),
-    HD_720("720p HD (MP4)", "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]", false),
-    SD_360("360p Data Saver (MP4)", "bestvideo[height<=360][ext=mp4]+bestaudio[ext=m4a]/best[height<=360][ext=mp4]", false),
-    AUDIO("Audio Only (M4A)", "bestaudio[ext=m4a]/bestaudio", true)
+    HD_1080("1080p Full HD (MP4)", "bv*[height<=1080]+ba[ext=m4a]/b[height<=1080]", "res:1080,vcodec:h264,acodec:m4a", false),
+    HD_720("720p HD (MP4)", "bv*[height<=720]+ba[ext=m4a]/b[height<=720]", "res:720,vcodec:h264,acodec:m4a", false),
+    SD_360("360p Data Saver (MP4)", "bv*[height<=360]+ba[ext=m4a]/b[height<=360]", "res:360,vcodec:h264,acodec:m4a", false),
+    AUDIO("Audio Only (M4A)", "ba[ext=m4a]/ba", "abr,acodec:m4a", true)
 }
 
 data class OfflineItem(
@@ -39,7 +41,9 @@ data class OfflineItem(
     var isAudioOnly: Boolean,
     var isCompleted: Boolean,
     var status: String,
-    var errorReason: String? = null
+    var errorReason: String? = null,
+    var actualResolution: String? = null,
+    var actualSizeMb: String? = null
 )
 
 data class DownloadProgress(val percent: Int, val label: String)
@@ -90,30 +94,14 @@ class OfflineRepository(private val context: Context) {
         val fileName = "$id.$extension"
         val item = OfflineItem(
             id, pageTitle, "", cleanUrl, preset.label, preset.name, fileName,
-            preset.isAudioOnly, false, "DOWNLOADING"
+            preset.isAudioOnly, false, "DOWNLOADING", null, null, null
         )
         save(items() + item)
         activeProgressMap[id] = DownloadProgress(0, "Starting...")
         onStateChanged()
         try {
             val cookieFile = exportWebViewCookies()
-            val request = YoutubeDLRequest(cleanUrl).apply {
-                addOption("--no-playlist")
-                addOption("-o", File(directory, "$id.%(ext)s").absolutePath)
-                addOption("-f", preset.formatSelector)
-                addOption("--no-check-certificates")
-                cookieFile?.takeIf(File::exists)?.let {
-                    addOption("--cookies", it.absolutePath)
-                }
-                webViewUserAgent.takeIf { it.isNotBlank() }?.let {
-                    addOption("--user-agent", it)
-                }
-                if (preset.isAudioOnly) {
-                    addOption("--audio-format", "m4a")
-                } else {
-                    addOption("--merge-output-format", "mp4")
-                }
-            }
+            val request = buildRequest(cleanUrl, File(directory, "$id.%(ext)s").absolutePath, preset, cookieFile)
             DiagnosticLog.info(context, "yt-dlp starting id=$id preset=${preset.name} url=$cleanUrl")
             try {
                 YoutubeDL.getInstance().execute(request) { progress, _, line ->
@@ -129,6 +117,9 @@ class OfflineRepository(private val context: Context) {
                 ?.maxByOrNull { it.lastModified() }
                 ?: error("yt-dlp completed without producing a media file")
             item.fileName = output.name
+            val mediaInfo = readMediaInfo(output, preset)
+            item.actualResolution = mediaInfo.first
+            item.actualSizeMb = mediaInfo.second
             item.status = "COMPLETED"
             item.isCompleted = true
             item.errorReason = null
@@ -164,7 +155,9 @@ class OfflineRepository(private val context: Context) {
                         value.optBoolean("isAudioOnly"),
                         value.optBoolean("isCompleted"),
                         value.optString("status", if (value.optBoolean("isCompleted")) "COMPLETED" else "FAILED"),
-                        value.optString("errorReason").ifBlank { null }
+                        value.optString("errorReason").ifBlank { null },
+                        value.optString("actualResolution").ifBlank { null },
+                        value.optString("actualSizeMb").ifBlank { null }
                     )
                 )
             }
@@ -177,6 +170,38 @@ class OfflineRepository(private val context: Context) {
     }
 
     fun fileFor(item: OfflineItem): File = File(directory, item.fileName)
+
+    private fun buildRequest(
+        cleanUrl: String,
+        outputTemplate: String,
+        preset: QualityPreset,
+        cookieFile: File?
+    ) = YoutubeDLRequest(cleanUrl).apply {
+        addOption("--no-playlist")
+        addOption("--no-check-certificates")
+        addOption("-o", outputTemplate)
+        addOption("-f", preset.formatSelector)
+        addOption("-S", preset.sortOrder)
+        if (preset.isAudioOnly) addOption("-x").addOption("--audio-format", "m4a")
+        else addOption("--merge-output-format", "mp4")
+        cookieFile?.takeIf(File::exists)?.let { addOption("--cookies", it.absolutePath) }
+        webViewUserAgent.takeIf { it.isNotBlank() }?.let { addOption("--user-agent", it) }
+    }
+
+    private fun readMediaInfo(file: File, preset: QualityPreset): Pair<String, String> {
+        val sizeMb = String.format(java.util.Locale.US, "%.1f MB", file.length() / (1024.0 * 1024.0))
+        if (preset.isAudioOnly) return "Audio (M4A)" to sizeMb
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+            val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+            if (width.isNullOrBlank() || height.isNullOrBlank()) "Unknown" to sizeMb
+            else "$width x $height" to sizeMb
+        } finally {
+            retriever.release()
+        }
+    }
 
     private fun exportWebViewCookies(): File? {
         val raw = CookieManager.getInstance().getCookie("https://www.youtube.com")
@@ -223,6 +248,8 @@ class OfflineRepository(private val context: Context) {
                 put("isCompleted", item.isCompleted)
                 put("status", item.status)
                 put("errorReason", item.errorReason)
+                put("actualResolution", item.actualResolution)
+                put("actualSizeMb", item.actualSizeMb)
             })
         }
         metadataFile.writeText(array.toString())

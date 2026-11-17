@@ -55,7 +55,8 @@ class OfflineLibraryView(
                 setTextColor(Color.BLACK)
             })
             card.addView(TextView(context).apply {
-                text = "${item.formatLabel} • ${item.status}" +
+                text = "${item.actualResolution ?: item.formatLabel} • " +
+                    "${item.actualSizeMb ?: "Size unavailable"} • ${item.status}" +
                     (item.errorReason?.let { "\n$it" } ?: "")
                 setTextColor(Color.DKGRAY)
             })

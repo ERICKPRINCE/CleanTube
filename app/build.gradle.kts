@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.cleantube"
         minSdk = 24
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.6"
+        versionCode = 7
+        versionName = "1.8"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
