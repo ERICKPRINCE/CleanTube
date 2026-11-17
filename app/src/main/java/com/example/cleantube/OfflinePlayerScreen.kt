@@ -22,6 +22,7 @@ class OfflinePlayerScreen(
     private val titleView: TextView
     private val backButton: TextView
     private val isAudioOnly: Boolean
+    var onVideoBoundsChanged: (() -> Unit)? = null
 
     init {
         LayoutInflater.from(context).inflate(R.layout.offline_player_screen, this, true)
@@ -44,6 +45,7 @@ class OfflinePlayerScreen(
                 if (isZoomed) R.string.player_zoom_reset_description
                 else R.string.player_zoom_in_description
             )
+            onVideoBoundsChanged?.invoke()
         }
     }
 
@@ -67,6 +69,7 @@ class OfflinePlayerScreen(
     }
 
     fun setInPictureInPicture(inPictureInPicture: Boolean) {
+        playerView.useController = !inPictureInPicture
         findViewById<View>(R.id.offline_player_toolbar).visibility =
             if (inPictureInPicture) View.GONE else View.VISIBLE
     }

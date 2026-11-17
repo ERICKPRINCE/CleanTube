@@ -2,11 +2,14 @@ package com.example.cleantube
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.PictureInPictureParams
+import android.app.PictureInPictureUiState
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Rect
+import android.graphics.RectF
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.graphics.Color
@@ -78,11 +81,15 @@ class MainActivity : AppCompatActivity() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var currentPageUrl = ""
     private var currentOfflineItemId: String? = null
-    private var offlineAudioOnly = false
     private var isFullscreen = false
     private var fullscreenRequestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-    @Volatile
-    private var isVideoPlaying = false
+    private val playbackState = VideoPlaybackState()
+    private val isVideoPlaying: Boolean
+        get() = playbackState.isVideoPlaying(navigationState.destination)
+    private var pipUiActive = false
+    private var pipSourceRect: Rect? = null
+    private var webVideoBounds: RectF? = null
+    private var webVideoAspectRatio = 16f / 9f
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -118,8 +125,12 @@ class MainActivity : AppCompatActivity() {
                     WindowInsetsCompat.Type.displayCutout() or
                     WindowInsetsCompat.Type.ime()
             )
-            view.setPadding(safeInsets.left, safeInsets.top, safeInsets.right, safeInsets.bottom)
+            if (isInPictureInPictureMode) view.setPadding(0, 0, 0, 0)
+            else view.setPadding(safeInsets.left, safeInsets.top, safeInsets.right, safeInsets.bottom)
             windowInsets
+        }
+        rootContainer.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            updatePictureInPictureParams()
         }
         setContentView(rootContainer)
         ViewCompat.requestApplyInsets(rootContainer)
@@ -141,6 +152,10 @@ class MainActivity : AppCompatActivity() {
         webView.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                playbackState.browserPlaying = false
+                webVideoBounds = null
+                webVideoAspectRatio = 16f / 9f
+                updatePictureInPictureParams()
                 updateCurrentPage(url)
                 view.evaluateJavascript(CLEANUP_SCRIPT, null)
             }
@@ -171,7 +186,8 @@ class MainActivity : AppCompatActivity() {
                     AppNavigationState.shouldOpenOfflineLibraryOnNetworkLoss(
                         navigationState.destination,
                         isVideoPlaying,
-                        isFullscreen
+                        isFullscreen,
+                        pipUiActive || isInPictureInPictureMode
                     )
                 ) showOfflineLibrary()
             }
@@ -232,15 +248,7 @@ class MainActivity : AppCompatActivity() {
         }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                when (navigationState.backAction(isFullscreen, webView.canGoBack())) {
-                    BackAction.EXIT_FULLSCREEN -> {
-                        if (customView != null) hideCustomView() else exitFullscreen()
-                    }
-                    BackAction.CLOSE_OFFLINE_PLAYER -> showOfflineLibrary()
-                    BackAction.SHOW_BROWSER -> showDestination(AppDestination.BROWSER)
-                    BackAction.WEB_HISTORY -> webView.goBack()
-                    BackAction.FINISH -> finish()
-                }
+                handleAppBack()
             }
         })
         if (savedInstanceState == null) {
@@ -263,6 +271,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
+        if (pipUiActive && !isChangingConfigurations) {
+            offlinePlayer?.pause()
+            pauseWebPlayback()
+            setPipPresentation(false)
+        }
         if (!isFinishing) {
             ContextCompat.startForegroundService(
                 this,
@@ -275,27 +288,157 @@ class MainActivity : AppCompatActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (isVideoPlaying && Build.VERSION.SDK_INT in Build.VERSION_CODES.O..Build.VERSION_CODES.R) {
-            offlinePlayerScreen?.resetZoom()
-            enterPictureInPictureMode(buildPictureInPictureParams(isVideoPlaying))
+        if (!canEnterPictureInPicture()) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            preparePictureInPicture()
+        } else {
+            requestPictureInPicture()
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (!isInPictureInPictureMode) setPipPresentation(false)
+        updatePictureInPictureParams()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (!pipUiActive && !isInPictureInPictureMode &&
+            newConfig.orientation != Configuration.ORIENTATION_LANDSCAPE
+        ) {
+            offlinePlayerScreen?.resetZoom()
+        }
+        ViewCompat.requestApplyInsets(rootContainer)
+        rootContainer.post { updatePictureInPictureParams() }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    override fun onPictureInPictureRequested(): Boolean = requestPictureInPicture()
+
+    @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
+    override fun onPictureInPictureUiStateChanged(pipState: PictureInPictureUiState) {
+        super.onPictureInPictureUiStateChanged(pipState)
+        if (pipState.isTransitioningToPip) preparePictureInPicture()
+    }
+
+    private fun handleAppBack() {
+        when (navigationState.backAction(isFullscreen, webView.canGoBack(), canEnterPictureInPicture())) {
+            BackAction.ENTER_PICTURE_IN_PICTURE -> {
+                if (!requestPictureInPicture()) {
+                    Toast.makeText(this, R.string.player_pip_unavailable, Toast.LENGTH_SHORT).show()
+                }
+            }
+            BackAction.EXIT_FULLSCREEN -> {
+                if (customView != null) hideCustomView() else exitFullscreen()
+            }
+            BackAction.CLOSE_OFFLINE_PLAYER -> showOfflineLibrary()
+            BackAction.SHOW_BROWSER -> showDestination(AppDestination.BROWSER)
+            BackAction.WEB_HISTORY -> webView.goBack()
+            BackAction.FINISH -> finish()
+        }
+    }
+
+    private fun supportsPictureInPicture(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+
+    private fun canEnterPictureInPicture(): Boolean =
+        supportsPictureInPicture() && isVideoPlaying && !isFinishing && !isDestroyed
+
+    private fun requestPictureInPicture(): Boolean {
+        if (isInPictureInPictureMode || pipUiActive) return true
+        if (!canEnterPictureInPicture() || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        preparePictureInPicture()
+        val entered = runCatching { enterPictureInPictureMode(buildPictureInPictureParams()) }
+            .onFailure { DiagnosticLog.error(this, "Picture-in-picture entry failed", it) }
+            .getOrDefault(false)
+        if (!entered) setPipPresentation(false)
+        return entered
+    }
+
+    private fun preparePictureInPicture() {
+        if (pipUiActive) return
+        updatePictureInPictureParams()
+        setPipPresentation(true)
+    }
+
+    private fun setPipPresentation(active: Boolean) {
+        pipUiActive = active
+        offlinePlayerScreen?.setInPictureInPicture(active)
+        updateNavigationBar()
+        webView.evaluateJavascript(
+            "window.__setPipTransition && window.__setPipTransition($active);",
+            null
+        )
+    }
+
+    private fun videoAspectRatio(): Float {
+        if (navigationState.destination == AppDestination.OFFLINE_PLAYER) {
+            offlinePlayer?.videoSize?.let { size ->
+                if (size.width > 0 && size.height > 0) {
+                    return size.width * size.pixelWidthHeightRatio / size.height
+                }
+            }
+            return 16f / 9f
+        }
+        return webVideoAspectRatio
+    }
+
+    private fun currentVideoBounds(): Rect? {
+        val view = when {
+            navigationState.destination == AppDestination.OFFLINE_PLAYER ->
+                offlinePlayerScreen?.findViewById<View>(androidx.media3.ui.R.id.exo_content_frame)
+            customView != null -> customView
+            else -> webView
+        } ?: return null
+        val rect = Rect()
+        if (!view.getGlobalVisibleRect(rect) || rect.isEmpty) return null
+        if (view === webView) {
+            webVideoBounds?.let { bounds ->
+                val location = IntArray(2)
+                webView.getLocationOnScreen(location)
+                val videoRect = Rect(
+                    location[0] + (bounds.left * webView.width).toInt(),
+                    location[1] + (bounds.top * webView.height).toInt(),
+                    location[0] + (bounds.right * webView.width).toInt(),
+                    location[1] + (bounds.bottom * webView.height).toInt()
+                )
+                val fitted = PipGeometry.fitVideo(
+                    VideoRect(videoRect.left, videoRect.top, videoRect.right, videoRect.bottom),
+                    videoAspectRatio()
+                )
+                videoRect.set(fitted.left, fitted.top, fitted.right, fitted.bottom)
+                return if (videoRect.intersect(rect)) videoRect else null
+            }
+        }
+        if (navigationState.destination == AppDestination.BROWSER) {
+            val fitted = PipGeometry.fitVideo(
+                VideoRect(rect.left, rect.top, rect.right, rect.bottom), videoAspectRatio()
+            )
+            return Rect(fitted.left, fitted.top, fitted.right, fitted.bottom)
+        }
+        return rect
+    }
+
+    private fun updatePictureInPictureParams() {
+        if (!supportsPictureInPicture() || isFinishing || isDestroyed ||
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.O
+        ) return
+        if (!pipUiActive && !isInPictureInPictureMode) pipSourceRect = currentVideoBounds()
+        setPictureInPictureParams(buildPictureInPictureParams())
+    }
+
     @RequiresApi(Build.VERSION_CODES.O)
-    private fun buildPictureInPictureParams(playing: Boolean): android.app.PictureInPictureParams {
-        val sourceRect = Rect()
-        val sourceView = if (navigationState.destination == AppDestination.OFFLINE_PLAYER) {
-            offlinePlayerScreen?.playerView
-        } else {
-            webView
-        }
-        val builder = android.app.PictureInPictureParams.Builder()
-            .setAspectRatio(Rational(16, 9))
-        if (sourceView?.getGlobalVisibleRect(sourceRect) == true) {
-            builder.setSourceRectHint(sourceRect)
-        }
+    private fun buildPictureInPictureParams(): PictureInPictureParams {
+        val ratio = PipGeometry.aspectRatio(videoAspectRatio())
+        val aspectRatio = Rational((ratio * 10_000).toInt(), 10_000)
+            .coerceIn(Rational(100, 239), Rational(239, 100))
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(aspectRatio)
+        pipSourceRect?.let { builder.setSourceRectHint(it) }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            builder.setAutoEnterEnabled(playing)
+            builder.setAutoEnterEnabled(canEnterPictureInPicture())
             builder.setSeamlessResizeEnabled(true)
         }
         return builder.build()
@@ -306,15 +449,14 @@ class MainActivity : AppCompatActivity() {
         newConfig: Configuration
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
-        offlinePlayerScreen?.setInPictureInPicture(isInPictureInPictureMode)
-        navigationBar.visibility = if (isInPictureInPictureMode || isFullscreen) View.GONE else View.VISIBLE
+        setPipPresentation(isInPictureInPictureMode)
         updateContentBoundsForFullscreen()
-        if (isInPictureInPictureMode) offlinePlayerScreen?.resetZoom()
-        else updateNavigationBar()
+        ViewCompat.requestApplyInsets(rootContainer)
         webView.evaluateJavascript(
             "window.__setPipMode && window.__setPipMode($isInPictureInPictureMode);",
             null
         )
+        if (!isInPictureInPictureMode) rootContainer.post { updatePictureInPictureParams() }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -498,6 +640,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         updateNavigationBar()
+        updatePictureInPictureParams()
     }
 
     private fun updateNavigationBar() {
@@ -506,7 +649,7 @@ class MainActivity : AppCompatActivity() {
         val showSave = browser &&
             (currentPageUrl.contains("/watch") || currentPageUrl.contains("/shorts/"))
         saveButton.visibility = if (showSave) View.VISIBLE else View.GONE
-        navigationBar.visibility = if (isFullscreen || isInPictureInPictureMode) View.GONE else View.VISIBLE
+        navigationBar.visibility = if (isFullscreen || pipUiActive || isInPictureInPictureMode) View.GONE else View.VISIBLE
         val home = navigationBar.findViewById<TextView>(R.id.navigation_home)
         val offline = navigationBar.findViewById<TextView>(R.id.navigation_offline)
         home.isSelected = navigationState.destination == AppDestination.BROWSER
@@ -544,17 +687,15 @@ class MainActivity : AppCompatActivity() {
         }
         releaseOfflinePlayer()
         currentOfflineItemId = item.id
-        offlineAudioOnly = item.isAudioOnly
+        playbackState.offlineAudioOnly = item.isAudioOnly
         offlinePlayer = ExoPlayer.Builder(this).build().also { player ->
             player.setMediaItem(MediaItem.fromUri(file.toURI().toString()))
             player.addListener(object : Player.Listener {
-                override fun onIsPlayingChanged(isPlaying: Boolean) {
-                    this@MainActivity.isVideoPlaying = isPlaying && !offlineAudioOnly
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        runOnUiThread {
-                            setPictureInPictureParams(buildPictureInPictureParams(this@MainActivity.isVideoPlaying))
-                        }
-                    }
+                override fun onEvents(player: Player, events: Player.Events) {
+                    if (player !== offlinePlayer) return
+                    playbackState.offlinePlaying = player.playWhenReady &&
+                        (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_BUFFERING)
+                    updatePictureInPictureParams()
                 }
             })
             player.prepare()
@@ -565,15 +706,17 @@ class MainActivity : AppCompatActivity() {
             this,
             item.title,
             item.isAudioOnly,
-            onBack = {
-                if (isFullscreen) exitFullscreen()
-                else showOfflineLibrary()
-            },
+            onBack = ::handleAppBack,
             onFullscreen = { if (isFullscreen) exitFullscreen() else enterFullscreen() },
             onZoom = { offlinePlayerScreen?.toggleZoom() }
         ).apply {
+            onVideoBoundsChanged = ::updatePictureInPictureParams
             playerView.player = offlinePlayer
             setFullscreen(isFullscreen)
+            findViewById<View>(androidx.media3.ui.R.id.exo_content_frame)
+                .addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                    updatePictureInPictureParams()
+                }
         }
         contentContainer.addView(offlinePlayerScreen, FrameLayout.LayoutParams(-1, -1))
         showDestination(AppDestination.OFFLINE_PLAYER)
@@ -588,8 +731,9 @@ class MainActivity : AppCompatActivity() {
         offlinePlayer?.release()
         offlinePlayer = null
         currentOfflineItemId = null
-        offlineAudioOnly = false
-        isVideoPlaying = false
+        playbackState.offlinePlaying = false
+        playbackState.offlineAudioOnly = false
+        updatePictureInPictureParams()
     }
 
     private fun pauseWebPlayback() {
@@ -597,7 +741,8 @@ class MainActivity : AppCompatActivity() {
             "document.querySelectorAll('video').forEach(video => video.pause());",
             null
         )
-        isVideoPlaying = false
+        playbackState.browserPlaying = false
+        updatePictureInPictureParams()
     }
 
     private fun enterFullscreen() {
@@ -649,7 +794,8 @@ class MainActivity : AppCompatActivity() {
                         AppNavigationState.shouldOpenOfflineLibraryOnNetworkLoss(
                             navigationState.destination,
                             isVideoPlaying,
-                            isFullscreen
+                            isFullscreen,
+                            pipUiActive || isInPictureInPictureMode
                         )
                     ) showOfflineLibrary()
                 }
@@ -691,11 +837,31 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         @Keep
         fun onPlaybackStateChanged(playing: Boolean) {
-            isVideoPlaying = playing
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                runOnUiThread {
-                    setPictureInPictureParams(buildPictureInPictureParams(playing))
-                }
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                playbackState.browserPlaying = playing
+                updatePictureInPictureParams()
+            }
+        }
+
+        @JavascriptInterface
+        @Keep
+        fun onVideoBoundsChanged(
+            left: Float, top: Float, width: Float, height: Float,
+            viewportWidth: Float, viewportHeight: Float, videoWidth: Float, videoHeight: Float
+        ) {
+            if (listOf(left, top, width, height, viewportWidth, viewportHeight, videoWidth, videoHeight)
+                    .any { !it.isFinite() } || width <= 0 || height <= 0 ||
+                viewportWidth <= 0 || viewportHeight <= 0 || videoWidth <= 0 || videoHeight <= 0
+            ) return
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                webVideoBounds = RectF(
+                    left / viewportWidth, top / viewportHeight,
+                    (left + width) / viewportWidth, (top + height) / viewportHeight
+                )
+                webVideoAspectRatio = videoWidth / videoHeight
+                updatePictureInPictureParams()
             }
         }
 
@@ -721,11 +887,11 @@ class MainActivity : AppCompatActivity() {
             (() => {
               if (window.__cleanTubeInstalled) return;
               window.__cleanTubeInstalled = true;
+              let lastFocusLoss = 0;
               try {
                 Object.defineProperty(document, 'hidden', {get: () => false, configurable: true});
                 Object.defineProperty(document, 'visibilityState', {get: () => 'visible', configurable: true});
                 document.hasFocus = () => true;
-                let lastFocusLoss = 0;
                 const noteFocusLoss = () => { lastFocusLoss = Date.now(); };
                 const blockFocusLoss = event => event.stopImmediatePropagation();
                 ['blur', 'pagehide', 'freeze'].forEach(eventName => {
@@ -739,7 +905,8 @@ class MainActivity : AppCompatActivity() {
               const style = document.createElement('style');
               style.textContent = 'ytm-promoted-sparkles-web-renderer, ytm-companion-ad-renderer, .ad-container { display:none !important; }' +
                 '.cleantube-pip .html5-video-player, .cleantube-pip video { position:fixed !important; inset:0 !important; width:100vw !important; height:100vh !important; z-index:2147483647 !important; background:#000 !important; object-fit:contain !important; }' +
-                '.cleantube-pip ytm-mobile-topbar, .cleantube-pip ytm-mobile-bottom-navigation, .cleantube-pip nav, .cleantube-pip header { display:none !important; }';
+                '.cleantube-pip ytm-mobile-topbar, .cleantube-pip ytm-mobile-bottom-navigation, .cleantube-pip nav, .cleantube-pip header { display:none !important; }' +
+                '.cleantube-pip-transition .ytp-chrome-top, .cleantube-pip-transition .ytp-chrome-bottom, .cleantube-pip-transition .player-controls-content { visibility:hidden !important; }';
               (document.head || document.documentElement).appendChild(style);
               const notifyUrl = () => window.CleanTubeBridge?.onUrlChanged(location.href);
               ['pushState', 'replaceState'].forEach(method => {
@@ -757,13 +924,34 @@ class MainActivity : AppCompatActivity() {
               const recordUserTap = () => { lastUserTap = Date.now(); };
               window.addEventListener('pointerdown', recordUserTap, true);
               window.addEventListener('touchstart', recordUserTap, true);
-              const reportPlaybackState = video => {
-                window.CleanTubeBridge?.onPlaybackStateChanged(!video.paused && !video.ended);
+              const playingVideo = () => Array.from(document.querySelectorAll('video'))
+                .find(video => !video.paused && !video.ended);
+              let lastReportedPlaying;
+              let lastReportedBounds = '';
+              const reportVideoBounds = () => {
+                const video = playingVideo();
+                if (!video || !video.videoWidth || !video.videoHeight) return;
+                const rect = video.getBoundingClientRect();
+                const bounds = [rect.left, rect.top, rect.width, rect.height,
+                  window.innerWidth, window.innerHeight, video.videoWidth, video.videoHeight];
+                const key = bounds.join(',');
+                if (key !== lastReportedBounds) {
+                  lastReportedBounds = key;
+                  window.CleanTubeBridge?.onVideoBoundsChanged(...bounds);
+                }
+              };
+              const reportPlaybackState = () => {
+                const playing = Boolean(playingVideo());
+                if (playing !== lastReportedPlaying) {
+                  lastReportedPlaying = playing;
+                  window.CleanTubeBridge?.onPlaybackStateChanged(playing);
+                }
+                reportVideoBounds();
               };
               const attachVideo = video => {
                 if (video.__cleanTubePlaybackAttached) return;
                 video.__cleanTubePlaybackAttached = true;
-                ['play', 'playing', 'pause', 'ended'].forEach(eventName => {
+                ['play', 'playing', 'pause', 'ended', 'emptied', 'loadedmetadata', 'resize'].forEach(eventName => {
                   video.addEventListener(eventName, () => {
                     reportPlaybackState(video);
                     if (eventName === 'playing') {
@@ -788,6 +976,11 @@ class MainActivity : AppCompatActivity() {
               const attachVideos = () => document.querySelectorAll('video').forEach(attachVideo);
               new MutationObserver(attachVideos).observe(document.documentElement, {childList:true, subtree:true});
               attachVideos();
+              window.addEventListener('resize', reportVideoBounds);
+              window.addEventListener('scroll', reportVideoBounds, true);
+              window.__setPipTransition = active => {
+                document.documentElement.classList.toggle('cleantube-pip-transition', active);
+              };
               window.__setPipMode = function(active) {
                 document.documentElement.classList.toggle('cleantube-pip', active);
                 if (active) {
@@ -830,6 +1023,7 @@ class MainActivity : AppCompatActivity() {
               };
               loadSegments(videoId);
               setInterval(() => {
+                reportPlaybackState();
                 document.querySelectorAll('.ytp-ad-skip-button, .ytp-skip-ad-button, button[aria-label*="Skip"]').forEach(button => button.click());
                 document.querySelectorAll('video.ad-showing').forEach(video => { video.currentTime = video.duration || 0; });
                 const currentId = new URL(location.href).searchParams.get('v');

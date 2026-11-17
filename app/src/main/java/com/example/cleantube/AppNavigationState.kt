@@ -7,6 +7,7 @@ enum class AppDestination {
 }
 
 enum class BackAction {
+    ENTER_PICTURE_IN_PICTURE,
     EXIT_FULLSCREEN,
     CLOSE_OFFLINE_PLAYER,
     SHOW_BROWSER,
@@ -24,7 +25,13 @@ class AppNavigationState(initialDestination: AppDestination = AppDestination.BRO
         return true
     }
 
-    fun backAction(isFullscreen: Boolean, webCanGoBack: Boolean): BackAction = when {
+    fun backAction(
+        isFullscreen: Boolean,
+        webCanGoBack: Boolean,
+        canEnterPictureInPicture: Boolean = false
+    ): BackAction = when {
+        canEnterPictureInPicture && destination != AppDestination.OFFLINE_LIBRARY ->
+            BackAction.ENTER_PICTURE_IN_PICTURE
         isFullscreen -> BackAction.EXIT_FULLSCREEN
         destination == AppDestination.OFFLINE_PLAYER -> BackAction.CLOSE_OFFLINE_PLAYER
         destination == AppDestination.OFFLINE_LIBRARY -> BackAction.SHOW_BROWSER
@@ -36,8 +43,9 @@ class AppNavigationState(initialDestination: AppDestination = AppDestination.BRO
         fun shouldOpenOfflineLibraryOnNetworkLoss(
             destination: AppDestination,
             isVideoPlaying: Boolean,
-            isFullscreen: Boolean
+            isFullscreen: Boolean,
+            isInPictureInPicture: Boolean = false
         ): Boolean =
-            destination == AppDestination.BROWSER && !isVideoPlaying && !isFullscreen
+            destination == AppDestination.BROWSER && !isVideoPlaying && !isFullscreen && !isInPictureInPicture
     }
 }

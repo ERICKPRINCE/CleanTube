@@ -33,6 +33,7 @@
     <string name="player_zoom_in_description">Zoom in on video</string>
     <string name="player_zoom_reset">Reset zoom</string>
     <string name="player_zoom_reset_description">Reset video zoom</string>
+    <string name="player_pip_unavailable">Picture-in-picture is unavailable. Check the app’s picture-in-picture permission in Settings.</string>
     <plurals name="library_saved_count">
         <item quantity="one">%d item saved</item>
         <item quantity="other">%d items saved</item>

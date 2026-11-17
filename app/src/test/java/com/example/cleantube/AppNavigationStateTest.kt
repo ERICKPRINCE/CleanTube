@@ -7,6 +7,34 @@ import org.junit.Test
 
 class AppNavigationStateTest {
     @Test
+    fun backMinimizesPlayingVideoBeforeFullscreenOrNavigation() {
+        for (destination in listOf(AppDestination.BROWSER, AppDestination.OFFLINE_PLAYER)) {
+            val navigation = AppNavigationState(destination)
+            assertEquals(BackAction.ENTER_PICTURE_IN_PICTURE, navigation.backAction(true, true, true))
+            assertEquals(BackAction.ENTER_PICTURE_IN_PICTURE, navigation.backAction(false, true, true))
+        }
+    }
+
+    @Test
+    fun libraryBackDoesNotMinimizeStalePlayback() {
+        val navigation = AppNavigationState(AppDestination.OFFLINE_LIBRARY)
+
+        assertEquals(BackAction.SHOW_BROWSER, navigation.backAction(false, true, true))
+    }
+
+    @Test
+    fun networkLossCannotReplacePipEvenIfPlaybackTemporarilyStops() {
+        assertFalse(
+            AppNavigationState.shouldOpenOfflineLibraryOnNetworkLoss(
+                AppDestination.BROWSER,
+                isVideoPlaying = false,
+                isFullscreen = false,
+                isInPictureInPicture = true
+            )
+        )
+    }
+
+    @Test
     fun repeatedDestinationDoesNotCreateAnotherTransition() {
         val navigation = AppNavigationState()
 

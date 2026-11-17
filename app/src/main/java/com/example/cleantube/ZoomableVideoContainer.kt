@@ -4,9 +4,8 @@ import android.content.Context
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import android.view.View
 import android.widget.FrameLayout
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.ui.PlayerView
 
 class ZoomableVideoContainer @JvmOverloads constructor(
     context: Context,
@@ -69,12 +68,8 @@ class ZoomableVideoContainer @JvmOverloads constructor(
         return true
     }
 
-    @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
     private fun applyScale(scale: Float) {
-        val surface = findViewById<PlayerView>(R.id.offline_player_view)?.videoSurfaceView
-        surface?.apply {
-            pivotX = width / 2f
-            pivotY = height / 2f
+        findViewById<View>(androidx.media3.ui.R.id.exo_content_frame)?.apply {
             scaleX = scale
             scaleY = scale
         }
