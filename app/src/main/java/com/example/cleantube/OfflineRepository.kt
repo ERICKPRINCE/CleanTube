@@ -10,6 +10,9 @@ import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import com.yausername.youtubedl_android.YoutubeDL.UpdateChannel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -43,18 +46,24 @@ data class OfflineItem(
     var status: String,
     var errorReason: String? = null,
     var actualResolution: String? = null,
-    var actualSizeMb: String? = null
+    var actualSizeMb: String? = null,
+    var progressPercent: Int? = null,
+    var downloadedBytes: Long? = null,
+    var totalBytes: Long? = null
 )
 
-data class DownloadProgress(val percent: Int, val label: String)
-
-class OfflineRepository(private val context: Context) {
+class OfflineRepository private constructor(private val context: Context) {
     private val directory = File(
         context.getExternalFilesDir(Environment.DIRECTORY_MOVIES),
         "CleanTubeDownloads"
     )
     private val metadataFile = File(directory, "offline-items.json")
-    val activeProgressMap = ConcurrentHashMap<String, DownloadProgress>()
+    private val lock = Any()
+    private val controls = ConcurrentHashMap<String, DownloadControl>()
+    private val _items = MutableStateFlow<List<OfflineItem>>(emptyList())
+    val itemsFlow = _items.asStateFlow()
+    private val _downloadProgress = MutableStateFlow<Map<String, DownloadProgress>>(emptyMap())
+    val downloadProgress = _downloadProgress.asStateFlow()
     @Volatile
     var webViewUserAgent: String = ""
     private val initMutex = Mutex()
@@ -65,6 +74,7 @@ class OfflineRepository(private val context: Context) {
         initMutex.withLock {
             if (initialized) return@withLock
             directory.mkdirs()
+            recoverInterruptedItems()
             YoutubeDL.getInstance().init(context.applicationContext)
             FFmpeg.getInstance().init(context.applicationContext)
             runCatching {
@@ -81,63 +91,175 @@ class OfflineRepository(private val context: Context) {
         }
     }
 
-    suspend fun downloadWithYtDlp(
-        rawUrl: String,
-        pageTitle: String,
-        preset: QualityPreset,
-        onStateChanged: () -> Unit
-    ) = withContext(Dispatchers.IO) {
-        val cleanUrl = normalizeYoutubeUrl(rawUrl)
-        initialize()
-        val id = System.currentTimeMillis().toString()
-        val extension = if (preset.isAudioOnly) "m4a" else "mp4"
-        val fileName = "$id.$extension"
-        val item = OfflineItem(
-            id, pageTitle, "", cleanUrl, preset.label, preset.name, fileName,
-            preset.isAudioOnly, false, "DOWNLOADING", null, null, null
-        )
-        save(items() + item)
-        activeProgressMap[id] = DownloadProgress(0, "Starting...")
-        onStateChanged()
-        try {
-            val cookieFile = exportWebViewCookies()
-            val request = buildRequest(cleanUrl, File(directory, "$id.%(ext)s").absolutePath, preset, cookieFile)
-            DiagnosticLog.info(context, "yt-dlp starting id=$id preset=${preset.name} url=$cleanUrl")
-            try {
-                YoutubeDL.getInstance().execute(request) { progress, _, line ->
-                    val percent = progress.toInt().coerceIn(0, 100)
-                    activeProgressMap[id] = DownloadProgress(percent, line ?: "$percent%")
-                    onStateChanged()
-                }
-            } finally {
-                cookieFile?.delete()
+    suspend fun enqueueDownload(rawUrl: String, pageTitle: String, preset: QualityPreset): OfflineItem =
+        withContext(Dispatchers.IO) {
+            initialize()
+            val id = "${System.currentTimeMillis()}-${System.nanoTime()}"
+            val item = OfflineItem(
+                id = id,
+                title = pageTitle,
+                channel = "",
+                sourceUrl = normalizeYoutubeUrl(rawUrl),
+                formatLabel = preset.label,
+                presetName = preset.name,
+                fileName = "$id.${if (preset.isAudioOnly) "m4a" else "mp4"}",
+                isAudioOnly = preset.isAudioOnly,
+                isCompleted = false,
+                status = "QUEUED"
+            )
+            synchronized(lock) {
+                save(itemsLocked() + item)
+                publishItemsLocked()
             }
-            val output = directory.listFiles()
-                ?.filter { it.name.startsWith("$id.") && it.extension != "json" }
-                ?.maxByOrNull { it.lastModified() }
-                ?: error("yt-dlp completed without producing a media file")
-            item.fileName = output.name
-            val mediaInfo = readMediaInfo(output, preset)
-            item.actualResolution = mediaInfo.first
-            item.actualSizeMb = mediaInfo.second
-            item.status = "COMPLETED"
-            item.isCompleted = true
-            item.errorReason = null
-            save(items().map { if (it.id == id) item else it })
-            DiagnosticLog.info(context, "yt-dlp completed id=$id file=${output.name}")
+            item
+        }
+
+    suspend fun resumeDownload(id: String) = withContext(Dispatchers.IO) {
+        controls.remove(id)
+        updateItem(id) {
+            it.status = "DOWNLOADING"
+            it.errorReason = null
+        }
+    }
+
+    suspend fun downloadItem(id: String) = withContext(Dispatchers.IO) {
+        val item = items().firstOrNull { it.id == id } ?: run {
+            controls.remove(id)
+            return@withContext
+        }
+        val preset = QualityPreset.values().firstOrNull { it.name == item.presetName }
+            ?: run {
+                updateItem(id) {
+                    it.status = "FAILED"
+                    it.errorReason = "Unknown download format"
+                }
+                return@withContext
+            }
+        val parser = DownloadProgressParser()
+        var cookieFile: File? = null
+        try {
+            _downloadProgress.update { it + (id to DownloadProgress.starting()) }
+            updateItem(id) {
+                it.status = "DOWNLOADING"
+                it.errorReason = null
+            }
+            cookieFile = exportWebViewCookies()
+            val request = buildRequest(
+                item.sourceUrl,
+                File(directory, "$id.%(ext)s").absolutePath,
+                preset,
+                cookieFile
+            )
+            DiagnosticLog.info(context, "yt-dlp starting id=$id preset=${preset.name} url=${item.sourceUrl}")
+            YoutubeDL.getInstance().execute(request, id) { percent, etaSeconds, line ->
+                if (controls.containsKey(id)) {
+                    runCatching { YoutubeDL.getInstance().destroyProcessById(id) }
+                } else {
+                    val progress = parser.parse(percent, etaSeconds, line.orEmpty())
+                    _downloadProgress.update { it + (id to progress) }
+                }
+            }
+            when (controls.remove(id)) {
+                DownloadControl.PAUSE -> markPaused(id)
+                DownloadControl.CANCEL -> removeDownload(id)
+                else -> {
+                    val output = directory.listFiles()
+                        ?.filter { it.name.startsWith("$id.") && !it.name.endsWith(".part") }
+                        ?.maxByOrNull { it.lastModified() }
+                        ?: error("yt-dlp completed without producing a media file")
+                    val mediaInfo = readMediaInfo(output, preset)
+                    synchronized(lock) {
+                        when (controls.remove(id)) {
+                            DownloadControl.PAUSE -> markPaused(id)
+                            DownloadControl.CANCEL -> removeDownload(id)
+                            else -> updateItem(id) {
+                                it.fileName = output.name
+                                it.actualResolution = mediaInfo.first
+                                it.actualSizeMb = mediaInfo.second
+                                it.status = "COMPLETED"
+                                it.isCompleted = true
+                                it.progressPercent = 100
+                                it.downloadedBytes = output.length()
+                                it.totalBytes = output.length()
+                                it.errorReason = null
+                            }
+                        }
+                    }
+                    DiagnosticLog.info(context, "yt-dlp completed id=$id file=${output.name}")
+                }
+            }
         } catch (error: Exception) {
-            item.status = "FAILED"
-            item.errorReason = error.message?.take(140) ?: "Download failed"
-            save(items().map { if (it.id == id) item else it })
-            DiagnosticLog.error(context, "yt-dlp failed id=$id", error)
-            throw error
+            when (controls.remove(id)) {
+                DownloadControl.PAUSE -> markPaused(id)
+                DownloadControl.CANCEL -> removeDownload(id)
+                else -> {
+                    updateItem(id) {
+                        it.status = "FAILED"
+                        it.errorReason = error.message?.take(140) ?: "Download failed"
+                    }
+                    DiagnosticLog.error(context, "yt-dlp failed id=$id", error)
+                }
+            }
         } finally {
-            activeProgressMap.remove(id)
-            onStateChanged()
+            cookieFile?.delete()
+            _downloadProgress.update { it - id }
+        }
+    }
+
+    fun pauseDownload(id: String) {
+        synchronized(lock) {
+            val item = itemsLocked().firstOrNull { it.id == id } ?: return
+            if (item.status != "DOWNLOADING") return
+            controls[id] = DownloadControl.PAUSE
+        }
+        runCatching { YoutubeDL.getInstance().destroyProcessById(id) }
+    }
+
+    suspend fun cancelDownload(id: String) = withContext(Dispatchers.IO) {
+        val active = synchronized(lock) {
+            val item = itemsLocked().firstOrNull { it.id == id } ?: return@withContext
+            if (item.status == "COMPLETED") {
+                removeDownload(id)
+                return@withContext
+            }
+            if (_downloadProgress.value.containsKey(id)) {
+                controls[id] = DownloadControl.CANCEL
+                true
+            } else {
+                removeDownload(id)
+                false
+            }
+        }
+        if (active) runCatching { YoutubeDL.getInstance().destroyProcessById(id) }
+    }
+
+    private fun markPaused(id: String) {
+        val progress = _downloadProgress.value[id]
+        updateItem(id) {
+            it.status = "PAUSED"
+            progress?.let { value ->
+                it.progressPercent = value.percent
+                it.downloadedBytes = value.downloadedBytes
+                it.totalBytes = value.totalBytes
+            }
+        }
+    }
+
+    private fun removeDownload(id: String) {
+        synchronized(lock) {
+            directory.listFiles()?.filter { it.name.startsWith("$id.") }?.forEach(File::delete)
+            save(itemsLocked().filterNot { it.id == id })
+            controls.remove(id)
+            _downloadProgress.update { it - id }
+            publishItemsLocked()
         }
     }
 
     fun items(): List<OfflineItem> {
+        return synchronized(lock) { itemsLocked() }
+    }
+
+    private fun itemsLocked(): List<OfflineItem> {
         if (!metadataFile.exists()) return emptyList()
         val array = JSONArray(metadataFile.readText())
         return buildList {
@@ -157,7 +279,10 @@ class OfflineRepository(private val context: Context) {
                         value.optString("status", if (value.optBoolean("isCompleted")) "COMPLETED" else "FAILED"),
                         value.optString("errorReason").ifBlank { null },
                         value.optString("actualResolution").ifBlank { null },
-                        value.optString("actualSizeMb").ifBlank { null }
+                        value.optString("actualSizeMb").ifBlank { null },
+                        value.optInt("progressPercent", -1).takeIf { it >= 0 },
+                        value.optLong("downloadedBytes", -1L).takeIf { it >= 0L },
+                        value.optLong("totalBytes", -1L).takeIf { it >= 0L }
                     )
                 )
             }
@@ -165,8 +290,41 @@ class OfflineRepository(private val context: Context) {
     }
 
     fun delete(item: OfflineItem) {
-        File(directory, item.fileName).delete()
-        save(items().filterNot { it.id == item.id })
+        synchronized(lock) {
+            directory.listFiles()?.filter { it.name.startsWith("${item.id}.") }?.forEach(File::delete)
+            save(itemsLocked().filterNot { it.id == item.id })
+            publishItemsLocked()
+        }
+    }
+
+    private fun updateItem(id: String, update: (OfflineItem) -> Unit) {
+        synchronized(lock) {
+            val values = itemsLocked().toMutableList()
+            val item = values.firstOrNull { it.id == id } ?: return
+            update(item)
+            save(values)
+            publishItemsLocked()
+        }
+    }
+
+    private fun publishItemsLocked() {
+        _items.value = itemsLocked().map(OfflineItem::copy)
+    }
+
+    private fun recoverInterruptedItems() {
+        synchronized(lock) {
+            val values = itemsLocked().toMutableList()
+            var changed = false
+            values.forEach { item ->
+                if (item.status == "DOWNLOADING" || item.status == "QUEUED") {
+                    item.status = "PAUSED"
+                    item.errorReason = null
+                    changed = true
+                }
+            }
+            if (changed) save(values)
+            publishItemsLocked()
+        }
     }
 
     fun fileFor(item: OfflineItem): File = File(directory, item.fileName)
@@ -250,8 +408,20 @@ class OfflineRepository(private val context: Context) {
                 put("errorReason", item.errorReason)
                 put("actualResolution", item.actualResolution)
                 put("actualSizeMb", item.actualSizeMb)
+                put("progressPercent", item.progressPercent)
+                put("downloadedBytes", item.downloadedBytes)
+                put("totalBytes", item.totalBytes)
             })
         }
         metadataFile.writeText(array.toString())
+    }
+
+    companion object {
+        @Volatile
+        private var instance: OfflineRepository? = null
+
+        fun getInstance(context: Context): OfflineRepository = instance ?: synchronized(this) {
+            instance ?: OfflineRepository(context.applicationContext).also { instance = it }
+        }
     }
 }

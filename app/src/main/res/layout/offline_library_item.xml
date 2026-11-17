@@ -89,6 +89,32 @@
             android:text="@string/library_status_placeholder" />
     </LinearLayout>
 
+    <LinearLayout
+        android:id="@+id/library_download_progress_container"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="@dimen/library_details_top_spacing"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/library_download_progress_text"
+            style="@style/OfflineLibraryMetadata"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:accessibilityLiveRegion="polite" />
+
+        <ProgressBar
+            android:id="@+id/library_download_progress_bar"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent"
+            android:layout_height="8dp"
+            android:layout_marginTop="@dimen/library_tiny_spacing"
+            android:max="100"
+            android:progressTint="@color/library_accent"
+            android:visibility="gone" />
+    </LinearLayout>
+
     <TextView
         android:id="@+id/library_item_error"
         style="@style/OfflineLibraryError"

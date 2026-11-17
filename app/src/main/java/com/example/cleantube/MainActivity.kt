@@ -44,6 +44,8 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.media3.common.Player
 import kotlinx.coroutines.launch
 import java.io.ByteArrayInputStream
@@ -76,7 +78,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var offlineLibraryView: OfflineLibraryView
     private lateinit var navigationState: AppNavigationState
     private var offlinePlayerScreen: OfflinePlayerScreen? = null
-    private val offlineRepository by lazy { OfflineRepository(this) }
+    private val offlineRepository by lazy { OfflineRepository.getInstance(this) }
     private var offlinePlayer: ExoPlayer? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var currentPageUrl = ""
@@ -259,6 +261,18 @@ class MainActivity : AppCompatActivity() {
         restoreNavigation(savedInstanceState)
         requestNotificationPermission()
         registerNetworkListener()
+        observeDownloadState()
+        if (intent.getBooleanExtra(OfflineDownloadService.EXTRA_SHOW_DOWNLOADS, false)) {
+            showOfflineLibrary()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(OfflineDownloadService.EXTRA_SHOW_DOWNLOADS, false)) {
+            showOfflineLibrary()
+        }
     }
 
     override fun onStart() {
@@ -538,42 +552,13 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Choose download quality")
             .setItems(labels) { _, which ->
                 val preset = QualityPreset.values()[which]
-                val loading = android.app.AlertDialog.Builder(this)
-                    .setTitle("Downloading")
-                    .setMessage("Starting yt-dlp...")
-                    .setCancelable(false)
-                    .create()
-                loading.show()
-                lifecycleScope.launch {
-                    try {
-                        offlineRepository.downloadWithYtDlp(
-                            targetUrl,
-                            webView.title.orEmpty().ifBlank { "YouTube video" },
-                            preset
-                        ) {
-                            runOnUiThread {
-                                loading.setMessage(
-                                    offlineRepository.activeProgressMap.values.firstOrNull()?.label
-                                        ?: "Downloading..."
-                                )
-                            }
-                        }
-                        runOnUiThread {
-                            loading.dismiss()
-                            Toast.makeText(this@MainActivity, "Download completed", Toast.LENGTH_LONG).show()
-                            if (::offlineLibraryView.isInitialized) offlineLibraryView.refresh()
-                        }
-                    } catch (error: Exception) {
-                        runOnUiThread {
-                            loading.dismiss()
-                            android.app.AlertDialog.Builder(this@MainActivity)
-                                .setTitle("Download failed")
-                                .setMessage(error.message ?: "yt-dlp failed")
-                                .setPositiveButton("OK", null)
-                                .show()
-                        }
-                    }
-                }
+                OfflineDownloadService.enqueue(
+                    this,
+                    targetUrl,
+                    webView.title.orEmpty().ifBlank { "YouTube video" },
+                    preset
+                )
+                Toast.makeText(this, R.string.download_added, Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -596,11 +581,31 @@ class MainActivity : AppCompatActivity() {
             this,
             offlineRepository,
             onBack = ::hideOfflineLibrary,
-            onPlay = ::playOffline
+            onPlay = ::playOffline,
+            onDownloadControl = { item, action ->
+                OfflineDownloadService.control(this, action, item.id)
+            }
         ).apply {
             visibility = View.GONE
         }
         contentContainer.addView(offlineLibraryView, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    private fun observeDownloadState() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                launch {
+                    offlineRepository.itemsFlow.collect { items ->
+                        if (::offlineLibraryView.isInitialized) offlineLibraryView.renderItems(items)
+                    }
+                }
+                launch {
+                    offlineRepository.downloadProgress.collect { progress ->
+                        if (::offlineLibraryView.isInitialized) offlineLibraryView.updateProgress(progress)
+                    }
+                }
+            }
+        }
     }
 
     private fun showDestination(destination: AppDestination) {
