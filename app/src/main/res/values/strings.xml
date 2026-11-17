@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="library_overline">CLEANTUBE  •  OFFLINE</string>
+    <string name="library_title">Your library</string>
+    <string name="library_subtitle">Your saved videos and audio, ready anywhere.</string>
+    <string name="library_back_button">YouTube</string>
+    <string name="library_back_content_description">Return to YouTube</string>
+    <string name="library_size_unavailable">Size unavailable</string>
+    <string name="library_play_button">Play</string>
+    <string name="library_delete_button">Delete</string>
+    <string name="library_audio_item">Audio</string>
+    <string name="library_video_item">Video</string>
+    <string name="library_empty_title">Nothing saved yet</string>
+    <string name="library_empty_message">Save a video or audio track and it will be waiting here whenever you are offline.</string>
+    <string name="library_browse_button">Browse videos</string>
+    <string name="library_title_placeholder">Saved video</string>
+    <string name="library_metadata_placeholder">Offline media</string>
+    <string name="library_status_placeholder">SAVED</string>
+    <plurals name="library_saved_count">
+        <item quantity="one">%d item saved</item>
+        <item quantity="other">%d items saved</item>
+    </plurals>
+</resources>

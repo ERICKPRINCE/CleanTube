@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="OfflineLibraryOverline">
+        <item name="android:textColor">@color/library_accent</item>
+        <item name="android:textSize">11sp</item>
+        <item name="android:letterSpacing">0.12</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+    </style>
+    <style name="OfflineLibraryHeading">
+        <item name="android:textColor">@color/library_text</item>
+        <item name="android:textSize">27sp</item>
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:fontFeatureSettings">kern</item>
+    </style>
+    <style name="OfflineLibrarySubtitle">
+        <item name="android:textColor">@color/library_muted</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:lineSpacingExtra">2dp</item>
+    </style>
+    <style name="OfflineLibraryItemTitle">
+        <item name="android:textColor">@color/library_text</item>
+        <item name="android:textSize">16sp</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:lineSpacingExtra">1dp</item>
+    </style>
+    <style name="OfflineLibraryItemChannel">
+        <item name="android:textColor">@color/library_muted</item>
+        <item name="android:textSize">13sp</item>
+    </style>
+    <style name="OfflineLibraryMetadata">
+        <item name="android:textColor">@color/library_muted</item>
+        <item name="android:textSize">13sp</item>
+    </style>
+    <style name="OfflineLibraryStatus">
+        <item name="android:textSize">11sp</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+    </style>
+    <style name="OfflineLibraryError">
+        <item name="android:paddingStart">12dp</item>
+        <item name="android:paddingTop">10dp</item>
+        <item name="android:paddingEnd">12dp</item>
+        <item name="android:paddingBottom">10dp</item>
+        <item name="android:textColor">@color/library_error</item>
+        <item name="android:textSize">13sp</item>
+        <item name="android:lineSpacingExtra">2dp</item>
+    </style>
+    <style name="OfflineLibraryEmptyHeading">
+        <item name="android:textColor">@color/library_text</item>
+        <item name="android:textSize">20sp</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+    </style>
+    <style name="OfflineLibraryEmptyBody">
+        <item name="android:textColor">@color/library_muted</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:lineSpacingExtra">3dp</item>
+    </style>
+</resources>

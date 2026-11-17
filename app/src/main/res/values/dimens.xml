@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="library_tiny_spacing">3dp</dimen>
+    <dimen name="library_page_horizontal_padding">20dp</dimen>
+    <dimen name="library_header_top_padding">20dp</dimen>
+    <dimen name="library_header_bottom_padding">16dp</dimen>
+    <dimen name="library_summary_top_padding">14dp</dimen>
+    <dimen name="library_summary_bottom_padding">2dp</dimen>
+    <dimen name="library_list_top_padding">16dp</dimen>
+    <dimen name="library_list_bottom_padding">24dp</dimen>
+    <dimen name="library_card_padding">16dp</dimen>
+    <dimen name="library_card_spacing">12dp</dimen>
+    <dimen name="library_card_corner_radius">18dp</dimen>
+    <dimen name="library_content_spacing">12dp</dimen>
+    <dimen name="library_media_icon_container_size">56dp</dimen>
+    <dimen name="library_media_icon_size">25dp</dimen>
+    <dimen name="library_media_icon_corner_radius">16dp</dimen>
+    <dimen name="library_details_top_spacing">14dp</dimen>
+    <dimen name="library_actions_top_spacing">16dp</dimen>
+    <dimen name="library_action_spacing">5dp</dimen>
+    <dimen name="library_button_horizontal_padding">16dp</dimen>
+    <dimen name="library_button_corner_radius">12dp</dimen>
+    <dimen name="library_badge_horizontal_padding">10dp</dimen>
+    <dimen name="library_badge_vertical_padding">6dp</dimen>
+    <dimen name="library_error_corner_radius">10dp</dimen>
+    <dimen name="library_empty_horizontal_padding">24dp</dimen>
+    <dimen name="library_empty_vertical_padding">36dp</dimen>
+    <dimen name="library_empty_icon_container_size">72dp</dimen>
+    <dimen name="library_empty_icon_size">34dp</dimen>
+    <dimen name="library_empty_title_spacing">20dp</dimen>
+    <dimen name="library_empty_body_spacing">8dp</dimen>
+    <dimen name="library_empty_action_spacing">20dp</dimen>
+</resources>

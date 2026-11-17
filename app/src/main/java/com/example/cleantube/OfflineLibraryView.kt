@@ -1,12 +1,11 @@
 package com.example.cleantube
 
 import android.content.Context
-import android.graphics.Color
-import android.view.Gravity
+import android.view.LayoutInflater
 import android.view.View
 import android.widget.Button
+import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 
 class OfflineLibraryView(
@@ -15,75 +14,90 @@ class OfflineLibraryView(
     private val onBack: () -> Unit,
     private val onPlay: (OfflineItem) -> Unit
 ) : LinearLayout(context) {
-    private val list = LinearLayout(context).apply {
-        orientation = VERTICAL
-        setPadding(16, 8, 16, 16)
-    }
-
     init {
         orientation = VERTICAL
-        setBackgroundColor(Color.WHITE)
-        val top = LinearLayout(context).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(16, 16, 16, 8)
-        }
-        top.addView(TextView(context).apply {
-            text = "Offline Library"
-            textSize = 20f
-            setTextColor(Color.BLACK)
-        }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        top.addView(Button(context).apply {
-            text = "Back to YouTube"
-            setOnClickListener { onBack() }
-        })
-        addView(top)
-        addView(ScrollView(context).apply { addView(list) }, LayoutParams(-1, 0, 1f))
+        setBackgroundColor(resources.getColor(R.color.library_background, context.theme))
+        LayoutInflater.from(context).inflate(R.layout.offline_library_screen, this, true)
+        findViewById<Button>(R.id.library_back_button).setOnClickListener { onBack() }
         refresh()
     }
 
     fun refresh() {
+        val savedItems = repository.items()
+        val list = findViewById<LinearLayout>(R.id.library_items)
         list.removeAllViews()
-        repository.items().forEach { item ->
-            val card = LinearLayout(context).apply {
-                orientation = VERTICAL
-                setPadding(12, 12, 12, 12)
-                setBackgroundColor(Color.rgb(245, 245, 245))
+        findViewById<TextView>(R.id.library_count).text = resources.getQuantityString(
+            R.plurals.library_saved_count,
+            savedItems.size,
+            savedItems.size
+        )
+
+        if (savedItems.isEmpty()) {
+            val emptyState = LayoutInflater.from(context)
+                .inflate(R.layout.offline_library_empty, list, false)
+            emptyState.findViewById<Button>(R.id.library_browse_button)
+                .setOnClickListener { onBack() }
+            list.addView(emptyState)
+            return
+        }
+
+        savedItems.forEach { item ->
+            val card = LayoutInflater.from(context)
+                .inflate(R.layout.offline_library_item, list, false)
+            card.findViewById<ImageView>(R.id.library_media_icon).apply {
+                contentDescription = context.getString(
+                    if (item.isAudioOnly) R.string.library_audio_item else R.string.library_video_item
+                )
+                setImageResource(
+                    if (item.isAudioOnly) R.drawable.ic_library_audio else R.drawable.ic_library_video
+                )
             }
-            card.addView(TextView(context).apply {
-                text = item.title
-                textSize = 16f
-                setTextColor(Color.BLACK)
-            })
-            card.addView(TextView(context).apply {
-                text = "${item.actualResolution ?: item.formatLabel} • " +
-                    "${item.actualSizeMb ?: "Size unavailable"} • ${item.status}" +
-                    (item.errorReason?.let { "\n$it" } ?: "")
-                setTextColor(Color.DKGRAY)
-            })
-            val actions = LinearLayout(context)
-            actions.addView(Button(context).apply {
-                text = "Play"
+            card.findViewById<TextView>(R.id.library_item_title).text = item.title
+            card.findViewById<TextView>(R.id.library_item_channel).apply {
+                if (item.channel.isBlank()) {
+                    visibility = View.GONE
+                } else {
+                    text = item.channel
+                }
+            }
+            card.findViewById<TextView>(R.id.library_item_details).text =
+                "${item.actualResolution ?: item.formatLabel} • " +
+                    "${item.actualSizeMb ?: context.getString(R.string.library_size_unavailable)}"
+            card.findViewById<TextView>(R.id.library_item_status).apply {
+                text = item.status
+                setTextColor(resources.getColor(
+                    when (item.status) {
+                        "COMPLETED" -> R.color.library_success
+                        "FAILED", "ERROR" -> R.color.library_error
+                        else -> R.color.library_accent
+                    },
+                    context.theme
+                ))
+                setBackgroundResource(
+                    when (item.status) {
+                        "COMPLETED" -> R.drawable.library_status_complete
+                        "FAILED", "ERROR" -> R.drawable.library_status_failed
+                        else -> R.drawable.library_status_pending
+                    }
+                )
+            }
+            card.findViewById<TextView>(R.id.library_item_error).apply {
+                item.errorReason?.let { errorReason ->
+                    text = errorReason
+                    visibility = View.VISIBLE
+                } ?: run {
+                    visibility = View.GONE
+                }
+            }
+            card.findViewById<Button>(R.id.library_play_button).apply {
                 isEnabled = item.status == "COMPLETED" && item.isCompleted
                 setOnClickListener { onPlay(item) }
-            })
-            actions.addView(Button(context).apply {
-                text = "Delete"
-                setOnClickListener {
-                    repository.delete(item)
-                    refresh()
-                }
-            })
-            card.addView(actions)
-            list.addView(card, LayoutParams(-1, LayoutParams.WRAP_CONTENT).apply {
-                setMargins(0, 0, 0, 12)
-            })
-        }
-        if (repository.items().isEmpty()) {
-            list.addView(TextView(context).apply {
-                text = "No offline videos yet."
-                setTextColor(Color.DKGRAY)
-                setPadding(0, 24, 0, 0)
-            })
+            }
+            card.findViewById<Button>(R.id.library_delete_button).setOnClickListener {
+                repository.delete(item)
+                refresh()
+            }
+            list.addView(card)
         }
     }
 }

@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@drawable/library_card"
+    android:gravity="center"
+    android:orientation="vertical"
+    android:paddingStart="@dimen/library_empty_horizontal_padding"
+    android:paddingTop="@dimen/library_empty_vertical_padding"
+    android:paddingEnd="@dimen/library_empty_horizontal_padding"
+    android:paddingBottom="@dimen/library_empty_vertical_padding">
+
+    <FrameLayout
+        android:layout_width="@dimen/library_empty_icon_container_size"
+        android:layout_height="@dimen/library_empty_icon_container_size"
+        android:background="@drawable/library_media_icon_surface">
+
+        <ImageView
+            android:layout_width="@dimen/library_empty_icon_size"
+            android:layout_height="@dimen/library_empty_icon_size"
+            android:layout_gravity="center"
+            android:contentDescription="@null"
+            android:src="@drawable/ic_library_download"
+            android:tint="@color/library_accent" />
+    </FrameLayout>
+
+    <TextView
+        style="@style/OfflineLibraryEmptyHeading"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="@dimen/library_empty_title_spacing"
+        android:gravity="center"
+        android:text="@string/library_empty_title" />
+
+    <TextView
+        style="@style/OfflineLibraryEmptyBody"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="@dimen/library_empty_body_spacing"
+        android:gravity="center"
+        android:text="@string/library_empty_message" />
+
+    <Button
+        android:id="@+id/library_browse_button"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="@dimen/library_empty_action_spacing"
+        android:background="@drawable/library_primary_button"
+        android:minWidth="48dp"
+        android:minHeight="48dp"
+        android:paddingStart="@dimen/library_button_horizontal_padding"
+        android:paddingEnd="@dimen/library_button_horizontal_padding"
+        android:text="@string/library_browse_button"
+        android:textColor="@color/library_primary_button_text"
+        android:textSize="14sp"
+        android:textAllCaps="false" />
+</LinearLayout>

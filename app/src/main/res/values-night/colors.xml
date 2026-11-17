@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="library_background">#101216</color>
+    <color name="library_surface">#1B1E24</color>
+    <color name="library_text">#F5F6F8</color>
+    <color name="library_muted">#A7AEB9</color>
+    <color name="library_accent">#FF5B67</color>
+    <color name="library_on_accent">#FFFFFF</color>
+    <color name="library_divider">#30343D</color>
+    <color name="library_icon_surface">#38252A</color>
+    <color name="library_success">#73D9A6</color>
+    <color name="library_success_surface">#203A30</color>
+    <color name="library_error">#FF929A</color>
+    <color name="library_error_surface">#3B2227</color>
+    <color name="library_disabled_background">#3A3E46</color>
+    <color name="library_disabled_text">#A7AEB9</color>
+</resources>
