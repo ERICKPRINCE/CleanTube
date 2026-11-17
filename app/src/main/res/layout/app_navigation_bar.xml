@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="64dp"
+    android:background="@color/library_surface"
+    android:elevation="8dp"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingStart="4dp"
+    android:paddingEnd="4dp">
+
+    <TextView
+        android:id="@+id/navigation_home"
+        style="@style/AppNavigationItem"
+        android:contentDescription="@string/navigation_home_description"
+        android:text="@string/navigation_home" />
+
+    <TextView
+        android:id="@+id/navigation_offline"
+        style="@style/AppNavigationItem"
+        android:contentDescription="@string/navigation_offline_description"
+        android:text="@string/navigation_offline" />
+
+    <TextView
+        android:id="@+id/navigation_save"
+        style="@style/AppNavigationItem"
+        android:contentDescription="@string/navigation_save_description"
+        android:text="@string/navigation_save" />
+
+    <TextView
+        android:id="@+id/navigation_logs"
+        style="@style/AppNavigationItem"
+        android:contentDescription="@string/navigation_logs_description"
+        android:text="@string/navigation_logs" />
+</LinearLayout>

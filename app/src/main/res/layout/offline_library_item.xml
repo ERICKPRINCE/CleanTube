@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:layout_marginBottom="@dimen/library_card_spacing"
@@ -27,7 +28,7 @@
                 android:layout_height="@dimen/library_media_icon_size"
                 android:layout_gravity="center"
                 android:src="@drawable/ic_library_video"
-                android:tint="@color/library_accent" />
+                app:tint="@color/library_accent" />
         </FrameLayout>
 
         <LinearLayout

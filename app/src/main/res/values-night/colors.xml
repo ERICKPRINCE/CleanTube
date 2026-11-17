@@ -14,4 +14,5 @@
     <color name="library_error_surface">#3B2227</color>
     <color name="library_disabled_background">#3A3E46</color>
     <color name="library_disabled_text">#A7AEB9</color>
+    <color name="player_toolbar_background">#99000000</color>
 </resources>

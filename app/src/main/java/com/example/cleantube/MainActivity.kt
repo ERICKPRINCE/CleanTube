@@ -3,8 +3,10 @@ package com.example.cleantube
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Rect
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.graphics.Color
@@ -13,6 +15,7 @@ import android.os.Bundle
 import android.util.Rational
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
@@ -22,18 +25,23 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
-import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.annotation.Keep
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.ui.PlayerView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.media3.common.Player
 import kotlinx.coroutines.launch
 import java.io.ByteArrayInputStream
 
@@ -59,13 +67,20 @@ class MainActivity : AppCompatActivity() {
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private lateinit var fullscreenContainer: FrameLayout
     private lateinit var rootContainer: FrameLayout
-    private lateinit var saveButton: Button
+    private lateinit var contentContainer: FrameLayout
+    private lateinit var navigationBar: LinearLayout
+    private lateinit var saveButton: TextView
     private lateinit var offlineLibraryView: OfflineLibraryView
+    private lateinit var navigationState: AppNavigationState
+    private var offlinePlayerScreen: OfflinePlayerScreen? = null
     private val offlineRepository by lazy { OfflineRepository(this) }
     private var offlinePlayer: ExoPlayer? = null
-    private var offlinePlayerView: PlayerView? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var currentPageUrl = ""
+    private var currentOfflineItemId: String? = null
+    private var offlineAudioOnly = false
+    private var isFullscreen = false
+    private var fullscreenRequestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     @Volatile
     private var isVideoPlaying = false
 
@@ -75,28 +90,39 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        navigationState = AppNavigationState()
         fullscreenContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             visibility = View.GONE
         }
         webView = BackgroundWebView(this) { !isFinishing && !isDestroyed }
+        contentContainer = FrameLayout(this)
         rootContainer = FrameLayout(this).apply {
-            addView(
+            addView(contentContainer, FrameLayout.LayoutParams(-1, -1).apply {
+                bottomMargin = dp(64)
+            })
+            contentContainer.addView(
                 webView,
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
+                FrameLayout.LayoutParams(-1, -1)
             )
             addView(
                 fullscreenContainer,
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
+                FrameLayout.LayoutParams(-1, -1)
             )
         }
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, windowInsets ->
+            val safeInsets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
+            )
+            view.setPadding(safeInsets.left, safeInsets.top, safeInsets.right, safeInsets.bottom)
+            windowInsets
+        }
         setContentView(rootContainer)
+        ViewCompat.requestApplyInsets(rootContainer)
         addOfflineControls()
 
         webView.settings.apply {
@@ -140,7 +166,14 @@ class MainActivity : AppCompatActivity() {
                     this@MainActivity,
                     "WebView error ${error.errorCode}: ${error.description} url=${request.url}"
                 )
-                if (request.isForMainFrame && !isOnline()) showOfflineLibrary()
+                if (
+                    request.isForMainFrame && !isOnline() &&
+                    AppNavigationState.shouldOpenOfflineLibraryOnNetworkLoss(
+                        navigationState.destination,
+                        isVideoPlaying,
+                        isFullscreen
+                    )
+                ) showOfflineLibrary()
             }
 
             override fun shouldInterceptRequest(
@@ -190,6 +223,7 @@ class MainActivity : AppCompatActivity() {
                 )
                 fullscreenContainer.visibility = View.VISIBLE
                 webView.visibility = View.GONE
+                enterFullscreen()
             }
 
             override fun onHideCustomView() {
@@ -198,12 +232,14 @@ class MainActivity : AppCompatActivity() {
         }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (customView != null) {
-                    hideCustomView()
-                } else if (webView.canGoBack()) {
-                    webView.goBack()
-                } else {
-                    finish()
+                when (navigationState.backAction(isFullscreen, webView.canGoBack())) {
+                    BackAction.EXIT_FULLSCREEN -> {
+                        if (customView != null) hideCustomView() else exitFullscreen()
+                    }
+                    BackAction.CLOSE_OFFLINE_PLAYER -> showOfflineLibrary()
+                    BackAction.SHOW_BROWSER -> showDestination(AppDestination.BROWSER)
+                    BackAction.WEB_HISTORY -> webView.goBack()
+                    BackAction.FINISH -> finish()
                 }
             }
         })
@@ -212,6 +248,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             webView.restoreState(savedInstanceState)
         }
+        restoreNavigation(savedInstanceState)
         requestNotificationPermission()
         registerNetworkListener()
     }
@@ -239,14 +276,24 @@ class MainActivity : AppCompatActivity() {
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         if (isVideoPlaying && Build.VERSION.SDK_INT in Build.VERSION_CODES.O..Build.VERSION_CODES.R) {
+            offlinePlayerScreen?.resetZoom()
             enterPictureInPictureMode(buildPictureInPictureParams(isVideoPlaying))
         }
     }
 
     @RequiresApi(Build.VERSION_CODES.O)
     private fun buildPictureInPictureParams(playing: Boolean): android.app.PictureInPictureParams {
+        val sourceRect = Rect()
+        val sourceView = if (navigationState.destination == AppDestination.OFFLINE_PLAYER) {
+            offlinePlayerScreen?.playerView
+        } else {
+            webView
+        }
         val builder = android.app.PictureInPictureParams.Builder()
             .setAspectRatio(Rational(16, 9))
+        if (sourceView?.getGlobalVisibleRect(sourceRect) == true) {
+            builder.setSourceRectHint(sourceRect)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setAutoEnterEnabled(playing)
             builder.setSeamlessResizeEnabled(true)
@@ -259,6 +306,11 @@ class MainActivity : AppCompatActivity() {
         newConfig: Configuration
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        offlinePlayerScreen?.setInPictureInPicture(isInPictureInPictureMode)
+        navigationBar.visibility = if (isInPictureInPictureMode || isFullscreen) View.GONE else View.VISIBLE
+        updateContentBoundsForFullscreen()
+        if (isInPictureInPictureMode) offlinePlayerScreen?.resetZoom()
+        else updateNavigationBar()
         webView.evaluateJavascript(
             "window.__setPipMode && window.__setPipMode($isInPictureInPictureMode);",
             null
@@ -267,6 +319,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         webView.saveState(outState)
+        outState.putString(STATE_DESTINATION, navigationState.destination.name)
+        outState.putString(STATE_OFFLINE_ITEM_ID, currentOfflineItemId)
+        outState.putLong(STATE_OFFLINE_POSITION, offlinePlayer?.currentPosition ?: 0L)
         super.onSaveInstanceState(outState)
     }
 
@@ -279,54 +334,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun addOfflineControls() {
-        val offlineButton = Button(this).apply {
-            text = "Offline"
-            setOnClickListener { showOfflineLibrary() }
-        }
+        navigationBar = android.view.LayoutInflater.from(this)
+            .inflate(R.layout.app_navigation_bar, rootContainer, false) as LinearLayout
         rootContainer.addView(
-            offlineButton,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                android.view.Gravity.BOTTOM or android.view.Gravity.END
-            ).apply {
-                setMargins(0, 0, 16, 16)
-            }
+            navigationBar,
+            FrameLayout.LayoutParams(-1, dp(64), android.view.Gravity.BOTTOM)
         )
-        saveButton = Button(this).apply {
-            text = "↓ Save"
-            setTextColor(Color.WHITE)
-            setTextSize(14f)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setBackgroundColor(Color.rgb(229, 57, 53))
-            elevation = 12f
-            visibility = View.GONE
-            setOnClickListener { startDownloadFlow(currentPageUrl) }
+        navigationBar.findViewById<TextView>(R.id.navigation_home)
+            .setOnClickListener { showDestination(AppDestination.BROWSER) }
+        navigationBar.findViewById<TextView>(R.id.navigation_offline)
+            .setOnClickListener { showOfflineLibrary() }
+        saveButton = navigationBar.findViewById(R.id.navigation_save)
+        saveButton.setOnClickListener {
+            if (navigationState.destination == AppDestination.BROWSER) {
+                startDownloadFlow(currentPageUrl)
+            }
         }
-        rootContainer.addView(
-            saveButton,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                android.view.Gravity.BOTTOM or android.view.Gravity.END
-            ).apply {
-                setMargins(0, 0, 16, 72)
-            }
-        )
-        val logsButton = Button(this).apply {
-            text = "Logs"
-            setOnClickListener { showDiagnostics() }
-        }
-        rootContainer.addView(
-            logsButton,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                android.view.Gravity.BOTTOM or android.view.Gravity.START
-            ).apply {
-                setMargins(16, 0, 0, 16)
-            }
-        )
+        navigationBar.findViewById<TextView>(R.id.navigation_logs)
+            .setOnClickListener { showDiagnostics() }
+        updateNavigationBar()
     }
 
     private fun showDiagnostics() {
@@ -354,8 +380,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateCurrentPage(url: String) {
         currentPageUrl = url
-        val show = url.contains("/watch") || url.contains("/shorts/")
-        saveButton.visibility = if (show) View.VISIBLE else View.GONE
+        updateNavigationBar()
     }
 
     private fun startDownloadFlow(rawUrl: String) {
@@ -413,52 +438,200 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showOfflineLibrary() {
-        if (!::offlineLibraryView.isInitialized) {
-            offlineLibraryView = OfflineLibraryView(
-                this,
-                offlineRepository,
-                onBack = { hideOfflineLibrary() },
-                onPlay = ::playOffline
-            )
-        } else {
-            offlineLibraryView.refresh()
-        }
-        rootContainer.addView(
-            offlineLibraryView,
-            FrameLayout.LayoutParams(-1, -1)
-        )
+        val libraryAlreadyCreated = ::offlineLibraryView.isInitialized
+        ensureOfflineLibraryView()
+        if (libraryAlreadyCreated) offlineLibraryView.refresh()
+        showDestination(AppDestination.OFFLINE_LIBRARY)
     }
 
     private fun hideOfflineLibrary() {
-        if (::offlineLibraryView.isInitialized) rootContainer.removeView(offlineLibraryView)
+        showDestination(AppDestination.BROWSER)
     }
 
-    private fun playOffline(item: OfflineItem) {
+    private fun ensureOfflineLibraryView() {
+        if (::offlineLibraryView.isInitialized) return
+        offlineLibraryView = OfflineLibraryView(
+            this,
+            offlineRepository,
+            onBack = ::hideOfflineLibrary,
+            onPlay = ::playOffline
+        ).apply {
+            visibility = View.GONE
+        }
+        contentContainer.addView(offlineLibraryView, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    private fun showDestination(destination: AppDestination) {
+        val previousDestination = navigationState.destination
+        if (previousDestination == destination) {
+            updateNavigationBar()
+            return
+        }
+        if (customView != null && destination != AppDestination.BROWSER) {
+            hideCustomView()
+        } else if (isFullscreen && destination != AppDestination.OFFLINE_PLAYER) {
+            exitFullscreen()
+        }
+        if (previousDestination == AppDestination.BROWSER && destination != AppDestination.BROWSER) {
+            pauseWebPlayback()
+        }
+        if (previousDestination == AppDestination.OFFLINE_PLAYER && destination != AppDestination.OFFLINE_PLAYER) {
+            releaseOfflinePlayer()
+        }
+        navigationState.navigateTo(destination)
+        when (destination) {
+            AppDestination.BROWSER -> {
+                webView.visibility = View.VISIBLE
+                if (::offlineLibraryView.isInitialized) offlineLibraryView.visibility = View.GONE
+                offlinePlayerScreen?.visibility = View.GONE
+            }
+            AppDestination.OFFLINE_LIBRARY -> {
+                ensureOfflineLibraryView()
+                webView.visibility = View.GONE
+                offlineLibraryView.visibility = View.VISIBLE
+                offlinePlayerScreen?.visibility = View.GONE
+            }
+            AppDestination.OFFLINE_PLAYER -> {
+                webView.visibility = View.GONE
+                if (::offlineLibraryView.isInitialized) offlineLibraryView.visibility = View.GONE
+                offlinePlayerScreen?.visibility = View.VISIBLE
+            }
+        }
+        updateNavigationBar()
+    }
+
+    private fun updateNavigationBar() {
+        if (!::navigationBar.isInitialized) return
+        val browser = navigationState.destination == AppDestination.BROWSER && customView == null
+        val showSave = browser &&
+            (currentPageUrl.contains("/watch") || currentPageUrl.contains("/shorts/"))
+        saveButton.visibility = if (showSave) View.VISIBLE else View.GONE
+        navigationBar.visibility = if (isFullscreen || isInPictureInPictureMode) View.GONE else View.VISIBLE
+        val home = navigationBar.findViewById<TextView>(R.id.navigation_home)
+        val offline = navigationBar.findViewById<TextView>(R.id.navigation_offline)
+        home.isSelected = navigationState.destination == AppDestination.BROWSER
+        offline.isSelected = navigationState.destination != AppDestination.BROWSER
+        val selected = ContextCompat.getColor(this, R.color.library_accent)
+        val unselected = ContextCompat.getColor(this, R.color.library_muted)
+        home.setTextColor(if (home.isSelected) selected else unselected)
+        offline.setTextColor(if (offline.isSelected) selected else unselected)
+    }
+
+    private fun restoreNavigation(savedInstanceState: Bundle?) {
+        val destination = savedInstanceState?.getString(STATE_DESTINATION)
+            ?.let { runCatching { AppDestination.valueOf(it) }.getOrNull() }
+            ?: AppDestination.BROWSER
+        when (destination) {
+            AppDestination.BROWSER -> updateNavigationBar()
+            AppDestination.OFFLINE_LIBRARY -> showOfflineLibrary()
+            AppDestination.OFFLINE_PLAYER -> {
+                val itemId = savedInstanceState?.getString(STATE_OFFLINE_ITEM_ID)
+                val item = offlineRepository.items().firstOrNull { it.id == itemId }
+                if (item != null) {
+                    playOffline(item, savedInstanceState?.getLong(STATE_OFFLINE_POSITION) ?: 0L)
+                } else {
+                    showOfflineLibrary()
+                }
+            }
+        }
+    }
+
+    private fun playOffline(item: OfflineItem, restorePosition: Long = 0L) {
         val file = offlineRepository.fileFor(item)
         if (!file.exists()) {
             Toast.makeText(this, "Offline file is not available", Toast.LENGTH_SHORT).show()
             return
         }
         releaseOfflinePlayer()
+        currentOfflineItemId = item.id
+        offlineAudioOnly = item.isAudioOnly
         offlinePlayer = ExoPlayer.Builder(this).build().also { player ->
             player.setMediaItem(MediaItem.fromUri(file.toURI().toString()))
+            player.addListener(object : Player.Listener {
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    this@MainActivity.isVideoPlaying = isPlaying && !offlineAudioOnly
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        runOnUiThread {
+                            setPictureInPictureParams(buildPictureInPictureParams(this@MainActivity.isVideoPlaying))
+                        }
+                    }
+                }
+            })
             player.prepare()
+            if (restorePosition > 0) player.seekTo(restorePosition)
             player.playWhenReady = true
         }
-        offlinePlayerView = PlayerView(this).apply {
-            player = offlinePlayer
-            setBackgroundColor(Color.BLACK)
+        offlinePlayerScreen = OfflinePlayerScreen(
+            this,
+            item.title,
+            item.isAudioOnly,
+            onBack = {
+                if (isFullscreen) exitFullscreen()
+                else showOfflineLibrary()
+            },
+            onFullscreen = { if (isFullscreen) exitFullscreen() else enterFullscreen() },
+            onZoom = { offlinePlayerScreen?.toggleZoom() }
+        ).apply {
+            playerView.player = offlinePlayer
+            setFullscreen(isFullscreen)
         }
-        rootContainer.addView(offlinePlayerView, FrameLayout.LayoutParams(-1, -1))
+        contentContainer.addView(offlinePlayerScreen, FrameLayout.LayoutParams(-1, -1))
+        showDestination(AppDestination.OFFLINE_PLAYER)
         ContextCompat.startForegroundService(this, Intent(this, AudioKeepAliveService::class.java))
     }
 
     private fun releaseOfflinePlayer() {
-        offlinePlayerView?.let(rootContainer::removeView)
-        offlinePlayerView = null
+        if (isFullscreen && navigationState.destination == AppDestination.OFFLINE_PLAYER) exitFullscreen()
+        offlinePlayerScreen?.playerView?.player = null
+        offlinePlayerScreen?.let(contentContainer::removeView)
+        offlinePlayerScreen = null
         offlinePlayer?.release()
         offlinePlayer = null
+        currentOfflineItemId = null
+        offlineAudioOnly = false
+        isVideoPlaying = false
     }
+
+    private fun pauseWebPlayback() {
+        webView.evaluateJavascript(
+            "document.querySelectorAll('video').forEach(video => video.pause());",
+            null
+        )
+        isVideoPlaying = false
+    }
+
+    private fun enterFullscreen() {
+        if (isFullscreen) return
+        fullscreenRequestedOrientation = requestedOrientation
+        isFullscreen = true
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        updateContentBoundsForFullscreen()
+        offlinePlayerScreen?.setFullscreen(true)
+        WindowInsetsControllerCompat(window, rootContainer).apply {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.systemBars())
+        }
+        updateNavigationBar()
+    }
+
+    private fun exitFullscreen() {
+        if (!isFullscreen) return
+        isFullscreen = false
+        offlinePlayerScreen?.setFullscreen(false)
+        updateContentBoundsForFullscreen()
+        requestedOrientation = fullscreenRequestedOrientation
+        WindowInsetsControllerCompat(window, rootContainer).show(WindowInsetsCompat.Type.systemBars())
+        ViewCompat.requestApplyInsets(rootContainer)
+        updateNavigationBar()
+    }
+
+    private fun updateContentBoundsForFullscreen() {
+        val layoutParams = contentContainer.layoutParams as FrameLayout.LayoutParams
+        layoutParams.bottomMargin = if (isFullscreen || isInPictureInPictureMode) 0 else dp(64)
+        contentContainer.layoutParams = layoutParams
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     private fun isOnline(): Boolean {
         val manager = getSystemService(ConnectivityManager::class.java)
@@ -472,7 +645,13 @@ class MainActivity : AppCompatActivity() {
         networkCallback = object : ConnectivityManager.NetworkCallback() {
             override fun onLost(network: android.net.Network) {
                 runOnUiThread {
-                    if (!isVideoPlaying) showOfflineLibrary()
+                    if (
+                        AppNavigationState.shouldOpenOfflineLibraryOnNetworkLoss(
+                            navigationState.destination,
+                            isVideoPlaying,
+                            isFullscreen
+                        )
+                    ) showOfflineLibrary()
                 }
             }
         }
@@ -487,12 +666,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun hideCustomView() {
+        val callback = customViewCallback
         customView?.let(fullscreenContainer::removeView)
         fullscreenContainer.visibility = View.GONE
-        webView.visibility = View.VISIBLE
-        customViewCallback?.onCustomViewHidden()
         customView = null
         customViewCallback = null
+        if (isFullscreen) exitFullscreen()
+        webView.visibility = if (navigationState.destination == AppDestination.BROWSER) View.VISIBLE else View.GONE
+        updateNavigationBar()
+        callback?.onCustomViewHidden()
     }
 
     private fun requestNotificationPermission() {
@@ -531,6 +713,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        private const val STATE_DESTINATION = "app_destination"
+        private const val STATE_OFFLINE_ITEM_ID = "offline_item_id"
+        private const val STATE_OFFLINE_POSITION = "offline_position"
+
         private val CLEANUP_SCRIPT = """
             (() => {
               if (window.__cleanTubeInstalled) return;

@@ -6,6 +6,7 @@ import android.view.View
 import android.widget.Button
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 
 class OfflineLibraryView(
@@ -24,6 +25,8 @@ class OfflineLibraryView(
 
     fun refresh() {
         val savedItems = repository.items()
+        val scrollView = findViewById<ScrollView>(R.id.library_scroll)
+        val scrollPosition = scrollView.scrollY
         val list = findViewById<LinearLayout>(R.id.library_items)
         list.removeAllViews()
         findViewById<TextView>(R.id.library_count).text = resources.getQuantityString(
@@ -38,6 +41,7 @@ class OfflineLibraryView(
             emptyState.findViewById<Button>(R.id.library_browse_button)
                 .setOnClickListener { onBack() }
             list.addView(emptyState)
+            scrollView.post { scrollView.scrollTo(0, scrollPosition) }
             return
         }
 
@@ -99,5 +103,6 @@ class OfflineLibraryView(
             }
             list.addView(card)
         }
+        scrollView.post { scrollView.scrollTo(0, scrollPosition) }
     }
 }
