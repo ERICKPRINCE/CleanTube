@@ -1,0 +1,8 @@
+# Proposes a pull request when a GitHub Action used by .github/workflows/build-apk.yml has a newer release.
+# The workflow pins each action to a commit hash; Dependabot keeps the hash and the version comment in step.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

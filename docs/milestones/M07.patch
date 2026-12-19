@@ -1,0 +1,1556 @@
+diff --git a/README.md b/README.md
+index 01a0f75..d17b9f4 100644
+--- a/README.md
++++ b/README.md
+@@ -27,7 +27,7 @@ folder, wait for the sync, and press Run.
+ 
+ The debug build installs as **CleanTube debug** (`com.example.cleantube.debug`). It sits beside a release build or any
+ older installed copy and has its own sign-in, library and downloads. Its version name carries the milestone, for example
+-`1.9.0-m06-debug`; Settings > Apps shows it, and so does the title of the Diagnostics screen.
++`1.9.0-m07-debug`; Settings > Apps shows it, and so does the title of the Diagnostics screen.
+ 
+ **Install the debug build while testing milestones.** In Android Studio choose Build > Select Build Variant > `debug`
+ before Build > Build APK(s). The release build has the same app ID as an original CleanTube (so it cannot sit beside it),
+@@ -43,6 +43,10 @@ Every build records what happens inside the app and can export it as one text fi
+ - **Run checks** shows storage, network, an HTTPS connection to YouTube (TLS version, certificate issuer and expiry, the
+   phone's clock against the server's), battery limits, notifications, WebView, the log store and the download engine
+   (which yt-dlp is installed and which JavaScript engine it found; this one takes a few seconds), and logs the result.
++- **Update yt-dlp** replaces the download engine on request. The line under the summary says which build is installed
++  (read from the file, for example `nightly@2026.12.14.235905`). The app no longer updates it at launch. The button asks
++  which build, Stable or Nightly, and asks again before it downloads about 3 MB from GitHub. It refuses while a download is
++  queued or running, and the answer says which build it started from and which it ended on.
+ - **Debug tools** (debug build only) are a test crash, a six second freeze, a burst of 1,000 log lines, a process kill that
+   imitates Android's low-memory kill, and a crash of the web page's own process (10 seconds after you tap it, so there is
+   time to press Home), to prove the report catches them and that the app survives the last one. **Check the address on
+diff --git a/app/src/main/java/com/example/cleantube/EngineUpdate.kt b/app/src/main/java/com/example/cleantube/EngineUpdate.kt
+new file mode 100644
+index 0000000..ca114aa
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/EngineUpdate.kt
+@@ -0,0 +1,283 @@
++package com.example.cleantube
++
++import java.io.File
++import java.io.FileNotFoundException
++import java.io.RandomAccessFile
++import java.net.ConnectException
++import java.net.NoRouteToHostException
++import java.net.SocketTimeoutException
++import java.net.UnknownHostException
++import java.util.Locale
++import java.util.zip.Inflater
++import javax.net.ssl.SSLException
++
++// The yt-dlp copy the app runs: which build it is, where it lives, and the rules for replacing it on request. Plain Kotlin with
++// no Android or library imports, so the rules run in JVM unit tests. The calls into the download library are in EngineUpdater.
++
++/** Which build of yt-dlp the Update button fetches. The names are the ones yt-dlp prints for itself (stable@..., nightly@...). */
++enum class EngineChannel(val logName: String, val title: String, val blurb: String) {
++    STABLE("stable", "Stable", "a release, made about once a month"),
++    NIGHTLY("nightly", "Nightly", "built every day; fixes for YouTube changes arrive here first")
++}
++
++/** A yt-dlp build as its own version.py states it. */
++class EngineVersion(val version: String, val channel: String?, val origin: String?, val commit: String?) {
++    /** The way yt-dlp prints it, nightly@2026.12.14.235905, or just the number when the file names no channel. */
++    val display: String get() = if (channel == null) version else "$channel@$version"
++
++    /** For the log and the report: [display], where it came from and the start of its commit, as yt-dlp prints them. */
++    val detail: String
++        get() = buildString {
++            append(display)
++            if (origin != null) append(" from ").append(origin)
++            if (commit != null) append(" [").append(commit.take(9)).append(']')
++        }
++
++    companion object {
++        // only plain values are kept, so nothing odd in a file can end up in the log
++        private val SAFE = Regex("^[A-Za-z0-9._/+@-]{1,80}$")
++
++        /** Reads the text of yt_dlp/version.py. The version is required; the other lines are read when they hold a plain value. */
++        fun parse(versionPy: String): EngineVersion? {
++            val version = value(versionPy, "__version__") ?: return null
++            return EngineVersion(version, value(versionPy, "CHANNEL"), value(versionPy, "ORIGIN"), value(versionPy, "RELEASE_GIT_HEAD"))
++        }
++
++        private fun value(text: String, name: String): String? {
++            val line = Regex("(?m)^[ \\t]*" + Regex.escape(name) + "[ \\t]*=[ \\t]*['\"]([^'\"\\r\\n]*)['\"]")
++            return line.find(text)?.groupValues?.get(1)?.takeIf { SAFE.matches(it) }
++        }
++    }
++}
++
++object EngineFiles {
++    private const val VERSION_ENTRY = "yt_dlp/version.py"
++
++    /** Where the download library keeps the yt-dlp it runs, as its source builds the path: noBackupFilesDir/youtubedl-android/yt-dlp/yt-dlp. */
++    fun ytDlpFile(noBackupFilesDir: File): File = File(File(File(noBackupFilesDir, "youtubedl-android"), "yt-dlp"), "yt-dlp")
++
++    /** The build inside a yt-dlp file, or null when the file is missing, is not a zip, or holds no version.py. Starts no process. */
++    fun readVersion(file: File): EngineVersion? {
++        return try {
++            PrefixedZip.readEntry(file, VERSION_ENTRY, 20_000)?.let { EngineVersion.parse(String(it, Charsets.UTF_8)) }
++        } catch (_: Exception) {
++            null
++        }
++    }
++}
++
++/**
++ * Reads one small entry from a zip file that has other bytes in front of the zip part. yt-dlp's file is like that: a
++ * "#!/usr/bin/env python3" line, then a zip whose offsets still count from the start of the zip part. Python and the JDK's zip
++ * reader accept that; Android's may not, so the read is done here. Zip64 and encrypted entries are not handled (null).
++ */
++object PrefixedZip {
++    private const val END_OF_DIRECTORY = 0x06054b50
++    private const val DIRECTORY_ENTRY = 0x02014b50
++    private const val LOCAL_HEADER = 0x04034b50
++    private const val MAX_DIRECTORY = 4_000_000L
++
++    fun readEntry(file: File, name: String, maxBytes: Int): ByteArray? {
++        if (!file.isFile) return null
++        RandomAccessFile(file, "r").use { raf ->
++            val length = raf.length()
++            if (length < 22) return null
++            // the end record is 22 bytes plus a comment of up to 65535 bytes, at the very end of the file
++            val tailSize = minOf(length, 22L + 65_535L).toInt()
++            val tail = ByteArray(tailSize)
++            raf.seek(length - tailSize)
++            raf.readFully(tail)
++            var at = tailSize - 22
++            while (at >= 0 && le32(tail, at) != END_OF_DIRECTORY) at--
++            if (at < 0) return null
++            val count = le16(tail, at + 10)
++            val directorySize = u32(tail, at + 12)
++            val directoryOffset = u32(tail, at + 16)
++            if (count == 0xFFFF || directorySize == 0xFFFFFFFFL || directoryOffset == 0xFFFFFFFFL) return null
++            val endAt = length - tailSize + at
++            // the bytes in front of the zip part: where the end record is, minus where the zip says the directory ends
++            val prefix = endAt - directorySize - directoryOffset
++            if (prefix < 0 || directorySize > MAX_DIRECTORY) return null
++            val directory = ByteArray(directorySize.toInt())
++            raf.seek(prefix + directoryOffset)
++            raf.readFully(directory)
++            var p = 0
++            for (i in 0 until count) {
++                if (p + 46 > directory.size || le32(directory, p) != DIRECTORY_ENTRY) return null
++                val flags = le16(directory, p + 8)
++                val method = le16(directory, p + 10)
++                val compressed = u32(directory, p + 20)
++                val size = u32(directory, p + 24)
++                val nameLength = le16(directory, p + 28)
++                val extraLength = le16(directory, p + 30)
++                val commentLength = le16(directory, p + 32)
++                val localOffset = u32(directory, p + 42)
++                if (p + 46 + nameLength > directory.size) return null
++                if (String(directory, p + 46, nameLength, Charsets.UTF_8) == name) {
++                    if (flags and 1 != 0 || size > maxBytes || compressed > 2L * maxBytes) return null
++                    return readData(raf, prefix + localOffset, method, compressed.toInt(), size.toInt())
++                }
++                p += 46 + nameLength + extraLength + commentLength
++            }
++            return null
++        }
++    }
++
++    private fun readData(raf: RandomAccessFile, localAt: Long, method: Int, compressed: Int, size: Int): ByteArray? {
++        val header = ByteArray(30)
++        raf.seek(localAt)
++        raf.readFully(header)
++        if (le32(header, 0) != LOCAL_HEADER) return null
++        raf.seek(localAt + 30 + le16(header, 26) + le16(header, 28))
++        val raw = ByteArray(compressed)
++        raf.readFully(raw)
++        return when (method) {
++            0 -> if (compressed == size) raw else null
++            8 -> inflate(raw, size)
++            else -> null
++        }
++    }
++
++    private fun inflate(raw: ByteArray, size: Int): ByteArray? {
++        val inflater = Inflater(true)
++        try {
++            inflater.setInput(raw)
++            val out = ByteArray(size)
++            var done = 0
++            while (done < size) {
++                val n = inflater.inflate(out, done, size - done)
++                if (n == 0 && (inflater.finished() || inflater.needsInput() || inflater.needsDictionary())) break
++                done += n
++            }
++            return if (done == size) out else null
++        } finally {
++            inflater.end()
++        }
++    }
++
++    private fun le16(b: ByteArray, at: Int): Int = (b[at].toInt() and 0xFF) or ((b[at + 1].toInt() and 0xFF) shl 8)
++
++    private fun le32(b: ByteArray, at: Int): Int = le16(b, at) or (le16(b, at + 2) shl 16)
++
++    private fun u32(b: ByteArray, at: Int): Long = le32(b, at).toLong() and 0xFFFFFFFFL
++}
++
++/** What the Update button ends with: [text] for the person, [logLine] for the event log. */
++class EngineUpdateOutcome(val kind: Kind, val text: String, val logLine: String) {
++    enum class Kind { UPDATED, CURRENT, REFUSED, FAILED }
++}
++
++/** The words and rules around replacing yt-dlp: what blocks an update, what the question says, what the answer says. */
++object EngineRules {
++    const val DOWNLOAD_SIZE = "about 3 MB"
++
++    // an update replaces the file a running download is reading, so nothing may be queued or running
++    private val OPEN = setOf("QUEUED", "DOWNLOADING")
++
++    fun updateBlockedBy(items: List<OfflineItem>): String? {
++        val open = items.count { it.status in OPEN }
++        return when (open) {
++            0 -> null
++            1 -> "A download is running or waiting. Update after it has finished."
++            else -> "$open downloads are running or waiting. Update after they have finished."
++        }
++    }
++
++    /** The question the person is asked before anything is downloaded. */
++    fun confirmText(installed: EngineVersion?, channel: EngineChannel, onMobileData: Boolean): String {
++        val parts = ArrayList<String>()
++        parts += "Installed now: ${installed?.display ?: "an unknown build"}."
++        parts += "This downloads the newest ${channel.title} build of yt-dlp from GitHub ($DOWNLOAD_SIZE) and uses it from the next download on."
++        if (installed?.channel != null && installed.channel != channel.logName) {
++            parts += "That is not the channel of the installed build, so it can be older. If downloads stop working afterwards, update again on the other channel."
++        }
++        if (onMobileData) parts += "You are on mobile data, which may cost money."
++        parts += "Downloads must be finished first. The update takes up to a minute."
++        return parts.joinToString("\n\n")
++    }
++
++    /** The line at the top of Logs. [lastResult] is the answer of the latest update since the app started, if there was one. */
++    fun statusLine(installed: EngineVersion?, updating: Boolean, lastResult: String?): String {
++        val first = when {
++            updating -> "yt-dlp: an update is running now."
++            installed != null -> "yt-dlp: ${installed.display} (updated only when you ask)"
++            else -> "yt-dlp: version unknown (the installed copy could not be read). Update yt-dlp replaces it."
++        }
++        return if (lastResult == null) first else "$first\nLast update since the app started: $lastResult"
++    }
++
++    /** [status] is what the library answered: DONE, ALREADY_UP_TO_DATE, or something else (then the versions decide). */
++    fun finished(channel: EngineChannel, status: String?, before: EngineVersion?, after: EngineVersion?, tookMs: Long): EngineUpdateOutcome {
++        val was = before?.display ?: "unknown"
++        val now = after?.display ?: "unknown"
++        val changed = before?.display != after?.display
++        val took = seconds(tookMs)
++        val updated = status == "DONE" || (status != "ALREADY_UP_TO_DATE" && changed)
++        val log = "update finished: channel=${channel.logName}, result=${status ?: "none"}, took $tookMs ms, " +
++            if (changed) "was $was, now $now" else "installed $now"
++        return if (updated) {
++            val text = when {
++                changed -> "Updated yt-dlp: $was \u2192 $now ($took)."
++                before == null -> "Updated yt-dlp ($took). The version could not be read, so it is not known what changed."
++                else -> "Installed the newest ${channel.title} build again: $now ($took)."
++            }
++            EngineUpdateOutcome(EngineUpdateOutcome.Kind.UPDATED, text, log)
++        } else {
++            val text = "Already up to date: $now. GitHub has nothing newer on the ${channel.title} channel ($took)."
++            EngineUpdateOutcome(EngineUpdateOutcome.Kind.CURRENT, text, log)
++        }
++    }
++
++    fun failed(channel: EngineChannel, error: Throwable, before: EngineVersion?, after: EngineVersion?, tookMs: Long): EngineUpdateOutcome {
++        val tail = when {
++            after == null -> ""
++            before?.display == after.display -> " yt-dlp stays at ${after.display}."
++            // the library puts its own copy back when installing a new one fails
++            else -> " yt-dlp is now ${after.display}."
++        }
++        val log = "update failed: channel=${channel.logName}, took $tookMs ms, ${chainText(error)}, installed ${after?.display ?: "unknown"}"
++        return EngineUpdateOutcome(EngineUpdateOutcome.Kind.FAILED, "The update did not work. ${reasonFor(error, channel)}$tail", log)
++    }
++
++    /** One plain sentence for why the update failed; the library wraps what really happened, so the whole chain is read. */
++    fun reasonFor(error: Throwable, channel: EngineChannel): String {
++        val chain = chainOf(error)
++        val text = chain.joinToString(" ") { it.message.orEmpty() }
++        val code = Regex("HTTP response code: (\\d{3})").find(text)?.groupValues?.get(1)
++        return when {
++            chain.any { it is UnknownHostException } -> "The phone could not find GitHub (api.github.com). Check the internet connection and try again."
++            chain.any { it is SocketTimeoutException } -> "GitHub did not answer in time. Try again on a better connection."
++            chain.any { it is ConnectException || it is NoRouteToHostException } -> "The phone could not connect to GitHub. Check the internet connection and try again."
++            CertificateErrors.isCertificateError(text) || chain.any { it is SSLException } ->
++                "The phone does not trust the connection to GitHub. A VPN, a proxy or a wrong date can cause this."
++            code == "403" || code == "429" ->
++                "GitHub refused the request, probably because this network has asked too often (the limit is 60 an hour). Try again later or on another network."
++            code != null -> "GitHub answered with an error (code $code). Try again later."
++            // Android reports every error answer from a web server as "file not found"
++            chain.any { it is FileNotFoundException } ->
++                "GitHub did not give out the release details. It may be limiting requests from this network, or the page moved. Try again later."
++            text.contains("unable to get download url", ignoreCase = true) ->
++                "GitHub's newest ${channel.title} release has no yt-dlp file. Try the other channel."
++            text.contains("No space left", ignoreCase = true) || text.contains("ENOSPC") -> "The phone is out of storage space."
++            else -> "Something went wrong (${chain.first().javaClass.simpleName}). The event log has the details."
++        }
++    }
++
++    private fun chainOf(error: Throwable): List<Throwable> =
++        generateSequence(error) { it.cause?.takeIf { cause -> cause !== it } }.take(6).toList()
++
++    /** The exception chain on one line for the log: the class and the start of the message of up to three links. */
++    private fun chainText(error: Throwable): String =
++        chainOf(error).take(3).joinToString(" <- ") { "${it.javaClass.simpleName}: ${it.message.orEmpty().replace('\n', ' ').take(120)}" }
++
++    private fun seconds(ms: Long): String = String.format(Locale.ROOT, "%.1f s", ms / 1000.0)
++}
++
++/** The event-log lines about yt-dlp that are not the answer to an update. */
++object EngineLog {
++    fun ready(version: EngineVersion?, tookMs: Long): String =
++        "yt-dlp ready: ${version?.detail ?: "version unknown (the installed copy could not be read)"}; started in $tookMs ms; not updated at launch"
++
++    fun updateRequested(channel: EngineChannel, installed: EngineVersion?, network: String): String =
++        "update requested: channel=${channel.logName}, installed ${installed?.display ?: "unknown"}, network $network"
++}
+diff --git a/app/src/main/java/com/example/cleantube/EngineUpdater.kt b/app/src/main/java/com/example/cleantube/EngineUpdater.kt
+new file mode 100644
+index 0000000..ce97925
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/EngineUpdater.kt
+@@ -0,0 +1,132 @@
++package com.example.cleantube
++
++import android.content.Context
++import android.net.TrafficStats
++import android.os.SystemClock
++import com.example.cleantube.diag.Counters
++import com.example.cleantube.diag.Diag
++import com.example.cleantube.diag.DiagInfo
++import com.yausername.youtubedl_android.YoutubeDL
++import com.yausername.youtubedl_android.YoutubeDL.UpdateChannel
++import kotlinx.coroutines.runBlocking
++import java.util.concurrent.Executors
++import java.util.concurrent.atomic.AtomicBoolean
++
++/**
++ * Replaces the yt-dlp copy on request (Logs > Update yt-dlp). Nothing here runs at launch: the app used to fetch the newest
++ * nightly build at every start, which made the first download wait for the network and ran code from the internet without
++ * anyone asking. The rules and the words are in EngineUpdate.kt; this file only makes the library call.
++ *
++ * The library (read in its source, version 0.17.2) checks GitHub for the newest release of the chosen channel, downloads the
++ * "yt-dlp" file, deletes the old copy and puts the new one in its place. It does not check a checksum or a signature, and the
++ * call that asks GitHub has no time limit, so the screen stops waiting on its own and the update goes on in the background.
++ */
++object EngineUpdater {
++    // the network calls of the update carry this tag, so StrictMode does not flag them as untagged sockets
++    private const val TRAFFIC_TAG = 0x4559
++
++    private val worker = Executors.newSingleThreadExecutor { runnable ->
++        Thread(runnable, "engine-update").apply { isDaemon = true }
++    }
++    private val busy = AtomicBoolean(false)
++
++    @Volatile
++    private var last: EngineUpdateOutcome? = null
++
++    val isRunning: Boolean get() = busy.get()
++
++    /** Reads the file on the phone, so it is called off the main thread. */
++    fun installedVersion(context: Context): EngineVersion? =
++        EngineFiles.readVersion(EngineFiles.ytDlpFile(context.applicationContext.noBackupFilesDir))
++
++    /** The line at the top of Logs. Reads a file, so it is called off the main thread. */
++    fun statusText(context: Context): String = EngineRules.statusLine(installedVersion(context), isRunning, last?.text)
++
++    /** Starts one update on its own thread. [onDone] is called on that thread, whatever happens. */
++    fun start(context: Context, channel: EngineChannel, onDone: (EngineUpdateOutcome) -> Unit) {
++        val app = context.applicationContext
++        if (!busy.compareAndSet(false, true)) {
++            onDone(EngineUpdateOutcome(EngineUpdateOutcome.Kind.REFUSED, "An update is already running. Wait for it to finish.", "update refused: one is already running"))
++            return
++        }
++        worker.execute {
++            val outcome = try {
++                runUpdate(app, channel)
++            } catch (error: Throwable) {
++                Diag.e("engine", "update stopped by an unexpected error", error)
++                EngineUpdateOutcome(
++                    EngineUpdateOutcome.Kind.FAILED,
++                    "The update did not work (${error.javaClass.simpleName}). The event log has the details.",
++                    "update stopped: ${error.javaClass.simpleName}"
++                )
++            } finally {
++                busy.set(false)
++            }
++            if (outcome.kind != EngineUpdateOutcome.Kind.REFUSED) last = outcome
++            try {
++                onDone(outcome)
++            } catch (error: Throwable) {
++                Diag.e("engine", "the update answer could not be shown", error)
++            }
++        }
++    }
++
++    private fun runUpdate(app: Context, channel: EngineChannel): EngineUpdateOutcome {
++        val repository = OfflineRepository.getInstance(app)
++        // the new file replaces the one a running download reads, so nothing may be queued or running
++        EngineRules.updateBlockedBy(repository.items())?.let { reason ->
++            Diag.w("engine", "update refused: downloads are queued or running")
++            Counters.inc("engine.update.refused")
++            return EngineUpdateOutcome(EngineUpdateOutcome.Kind.REFUSED, reason, "update refused: downloads are queued or running")
++        }
++        // the library needs yt-dlp to be started; this returns at once when it already is
++        try {
++            runBlocking { repository.initialize() }
++        } catch (error: Throwable) {
++            Diag.e("engine", "update stopped: yt-dlp did not start", error)
++            Counters.inc("engine.update.failed")
++            return EngineUpdateOutcome(
++                EngineUpdateOutcome.Kind.FAILED,
++                "yt-dlp did not start, so it cannot be updated (${error.javaClass.simpleName}).",
++                "update stopped: yt-dlp did not start: ${error.javaClass.simpleName}"
++            )
++        }
++        val before = installedVersion(app)
++        val network = try {
++            DiagInfo.networkState(app).let { "${it.kind}, validated ${it.validated}, metered ${it.metered}, VPN ${it.vpn}" }
++        } catch (_: Throwable) {
++            "unknown"
++        }
++        Diag.i("engine", EngineLog.updateRequested(channel, before, network))
++        val libraryChannel: UpdateChannel = when (channel) {
++            EngineChannel.STABLE -> UpdateChannel._STABLE
++            EngineChannel.NIGHTLY -> UpdateChannel._NIGHTLY
++        }
++        val started = SystemClock.elapsedRealtime()
++        var status: String? = null
++        var error: Throwable? = null
++        TrafficStats.setThreadStatsTag(TRAFFIC_TAG)
++        try {
++            val answer = YoutubeDL.getInstance().updateYoutubeDL(app, libraryChannel)
++            status = answer?.toString()
++        } catch (failure: Throwable) {
++            error = failure
++        } finally {
++            TrafficStats.clearThreadStatsTag()
++        }
++        val took = SystemClock.elapsedRealtime() - started
++        val after = installedVersion(app)
++        val failure = error
++        return if (failure != null) {
++            val outcome = EngineRules.failed(channel, failure, before, after, took)
++            Diag.e("engine", outcome.logLine, failure)
++            Counters.inc("engine.update.failed")
++            outcome
++        } else {
++            val outcome = EngineRules.finished(channel, status, before, after, took)
++            Diag.i("engine", outcome.logLine)
++            Counters.inc("engine.update.${outcome.kind.name.lowercase()}")
++            outcome
++        }
++    }
++}
+diff --git a/app/src/main/java/com/example/cleantube/MainActivity.kt b/app/src/main/java/com/example/cleantube/MainActivity.kt
+index a362924..9b8c161 100644
+--- a/app/src/main/java/com/example/cleantube/MainActivity.kt
++++ b/app/src/main/java/com/example/cleantube/MainActivity.kt
+@@ -502,6 +502,13 @@ class MainActivity : AppCompatActivity() {
+             .setTitle("Choose download quality")
+             .setItems(labels) { _, which ->
+                 val preset = QualityPreset.values()[which]
++                // already queued, running or paused at this quality: say so instead of adding it a second time
++                val duplicate = QueueRules.openDuplicate(offlineRepository.itemsFlow.value, targetUrl, preset.name)
++                if (duplicate != null) {
++                    Diag.w("download", "refused (tap): ${QueueRules.logLine(duplicate)}")
++                    Toast.makeText(this, QueueRules.message(duplicate), Toast.LENGTH_LONG).show()
++                    return@setItems
++                }
+                 OfflineDownloadService.enqueue(
+                     this,
+                     targetUrl,
+diff --git a/app/src/main/java/com/example/cleantube/OfflineRepository.kt b/app/src/main/java/com/example/cleantube/OfflineRepository.kt
+index 3b2022c..1bea681 100644
+--- a/app/src/main/java/com/example/cleantube/OfflineRepository.kt
++++ b/app/src/main/java/com/example/cleantube/OfflineRepository.kt
+@@ -3,14 +3,16 @@ package com.example.cleantube
+ import android.content.Context
+ import android.media.MediaMetadataRetriever
+ import android.os.Environment
++import android.os.SystemClock
+ import android.webkit.CookieManager
++import com.example.cleantube.diag.Counters
+ import com.example.cleantube.diag.Diag
+ import com.example.cleantube.diag.DiagInfo
+ import com.yausername.ffmpeg.FFmpeg
+ import com.yausername.youtubedl_android.YoutubeDL
+ import com.yausername.youtubedl_android.YoutubeDLRequest
+-import com.yausername.youtubedl_android.YoutubeDL.UpdateChannel
+ import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.delay
+ import kotlinx.coroutines.flow.MutableStateFlow
+ import kotlinx.coroutines.flow.asStateFlow
+ import kotlinx.coroutines.flow.update
+@@ -40,27 +42,45 @@ class OfflineRepository private constructor(private val context: Context) {
+     @Volatile
+     private var initialized = false
+ 
++    /**
++     * Starts the download engine. It only works on files on the phone: yt-dlp is no longer updated here, so a download never
++     * waits for the network before it starts (the update is a button in Logs, see EngineUpdater).
++     */
+     suspend fun initialize() = withContext(Dispatchers.IO) {
++        if (initialized) return@withContext
++        val asked = SystemClock.elapsedRealtime()
+         initMutex.withLock {
+-            if (initialized) return@withLock
++            if (initialized) {
++                val waited = SystemClock.elapsedRealtime() - asked
++                if (waited >= 200) Diag.i("engine", "a request waited $waited ms for yt-dlp to finish starting")
++                return@withLock
++            }
++            val started = SystemClock.elapsedRealtime()
+             directory.mkdirs()
+             recoverInterruptedItems()
+-            YoutubeDL.getInstance().init(context.applicationContext)
+-            FFmpeg.getInstance().init(context.applicationContext)
+-            runCatching {
+-                YoutubeDL.getInstance().updateYoutubeDL(
+-                    context.applicationContext,
+-                    UpdateChannel._NIGHTLY
+-                )
+-            }.onSuccess {
+-                DiagnosticLog.info(context, "yt-dlp update completed: $it")
+-            }.onFailure {
+-                DiagnosticLog.error(context, "yt-dlp update failed; using bundled binary", it)
++            try {
++                YoutubeDL.getInstance().init(context.applicationContext)
++                FFmpeg.getInstance().init(context.applicationContext)
++            } catch (error: Throwable) {
++                Diag.e("engine", "yt-dlp could not start (after ${SystemClock.elapsedRealtime() - started} ms)", error)
++                throw error
+             }
+             initialized = true
++            val took = SystemClock.elapsedRealtime() - started
++            val version = EngineFiles.readVersion(EngineFiles.ytDlpFile(context.applicationContext.noBackupFilesDir))
++            Diag.i("engine", EngineLog.ready(version, took))
+         }
+     }
+ 
++    /** An update replaces the yt-dlp file, so a download that is about to start waits until the update has finished (at most a minute). */
++    private suspend fun awaitEngineUpdate(id: String) {
++        if (!EngineUpdater.isRunning) return
++        val started = SystemClock.elapsedRealtime()
++        Diag.i("engine", "id=$id: waiting for the yt-dlp update to finish before starting")
++        while (EngineUpdater.isRunning && SystemClock.elapsedRealtime() - started < 60_000) delay(250)
++        Diag.i("engine", "id=$id: waited ${SystemClock.elapsedRealtime() - started} ms for the update")
++    }
++
+     /** Null when the address is not a single YouTube video; the reason is in the log, and the screen has already told the person. */
+     suspend fun enqueueDownload(rawUrl: String, pageTitle: String, preset: QualityPreset): OfflineItem? =
+         withContext(Dispatchers.IO) {
+@@ -81,9 +101,19 @@ class OfflineRepository private constructor(private val context: Context) {
+                 isCompleted = false,
+                 status = "QUEUED"
+             )
+-            synchronized(lock) {
+-                save(itemsLocked() + item)
+-                publishItemsLocked()
++            // checked under the same lock that adds the entry, so two taps in quick succession cannot both get in
++            val duplicate = synchronized(lock) {
++                val existing = itemsLocked()
++                QueueRules.openDuplicate(existing, cleanUrl, preset.name) ?: run {
++                    save(existing + item)
++                    publishItemsLocked()
++                    null
++                }
++            }
++            if (duplicate != null) {
++                Diag.w("download", "refused (queue): ${QueueRules.logLine(duplicate)}")
++                Counters.inc("download.refused.duplicate")
++                return@withContext null
+             }
+             item
+         }
+@@ -128,6 +158,7 @@ class OfflineRepository private constructor(private val context: Context) {
+                 it.status = "DOWNLOADING"
+                 it.errorReason = null
+             }
++            awaitEngineUpdate(id)
+             cookieFile = exportWebViewCookies()
+             val options = DownloadOptions.build(
+                 outputTemplate = File(directory, "$id.%(ext)s").absolutePath,
+diff --git a/app/src/main/java/com/example/cleantube/QueueRules.kt b/app/src/main/java/com/example/cleantube/QueueRules.kt
+new file mode 100644
+index 0000000..c34e204
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/QueueRules.kt
+@@ -0,0 +1,26 @@
++package com.example.cleantube
++
++// What may be queued. Plain Kotlin with no Android imports, so the rules run in JVM unit tests.
++
++object QueueRules {
++    // a finished download is not "queued": saving a video again after it was saved is allowed
++    private val OPEN = setOf("QUEUED", "DOWNLOADING", "PAUSED")
++
++    /** The entry that already stands for this video at this quality and has not finished, or null. */
++    fun openDuplicate(items: List<OfflineItem>, cleanUrl: String, presetName: String): OfflineItem? {
++        val id = DownloadUrl.check(cleanUrl).videoId
++        return items.firstOrNull { item ->
++            item.presetName == presetName && item.status in OPEN &&
++                // older entries may hold the address as it was copied, with playlist or time parts, so the video id is compared
++                (if (id != null) DownloadUrl.check(item.sourceUrl).videoId == id else item.sourceUrl == cleanUrl)
++        }
++    }
++
++    /** What the person is told when the tap is refused. */
++    fun message(existing: OfflineItem): String =
++        if (existing.status == "PAUSED") "Already in your downloads, paused. Resume it in the Offline tab"
++        else "Already in your downloads at this quality"
++
++    /** For the log: which entry stood in the way, never the address. */
++    fun logLine(existing: OfflineItem): String = "already in the library as id=${existing.id}, ${existing.status}, ${existing.presetName}"
++}
+diff --git a/app/src/main/java/com/example/cleantube/diag/DiagInfo.kt b/app/src/main/java/com/example/cleantube/diag/DiagInfo.kt
+index d32d27c..3c0b027 100644
+--- a/app/src/main/java/com/example/cleantube/diag/DiagInfo.kt
++++ b/app/src/main/java/com/example/cleantube/diag/DiagInfo.kt
+@@ -19,6 +19,7 @@ import android.webkit.WebView
+ import androidx.annotation.RequiresApi
+ import androidx.core.app.NotificationManagerCompat
+ import androidx.core.content.ContextCompat
++import com.example.cleantube.EngineFiles
+ import java.io.File
+ import java.time.ZoneId
+ import java.time.ZonedDateTime
+@@ -103,6 +104,11 @@ object DiagInfo {
+         }
+         l.put("Picture-in-picture") { context.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) }
+         l.put("WebView") { webViewVersion() }
++        // read from the file, no process is started; the build is only replaced when Logs > Update yt-dlp is used
++        l.put("yt-dlp") {
++            EngineFiles.readVersion(EngineFiles.ytDlpFile(context.noBackupFilesDir))?.detail
++                ?: "version unknown (the installed copy could not be read)"
++        }
+         return l.text.toString()
+     }
+ 
+diff --git a/app/src/main/java/com/example/cleantube/diag/DiagnosticsDialog.kt b/app/src/main/java/com/example/cleantube/diag/DiagnosticsDialog.kt
+index 7b6411a..d591eee 100644
+--- a/app/src/main/java/com/example/cleantube/diag/DiagnosticsDialog.kt
++++ b/app/src/main/java/com/example/cleantube/diag/DiagnosticsDialog.kt
+@@ -18,6 +18,9 @@ import android.widget.LinearLayout
+ import android.widget.ScrollView
+ import android.widget.TextView
+ import android.widget.Toast
++import com.example.cleantube.EngineChannel
++import com.example.cleantube.EngineRules
++import com.example.cleantube.EngineUpdater
+ import com.example.cleantube.R
+ import java.util.concurrent.Executors
+ 
+@@ -33,6 +36,8 @@ private val diagWorker = Executors.newSingleThreadExecutor { runnable ->
+  *  - Share report / Save to Downloads: the whole report as one text file (see [DiagReport]).
+  *  - Add a note: a sentence from you, stored in the report and in the event log at the moment you wrote it.
+  *  - Run checks: the read-only probes, shown here and written to the event log.
++ *  - Update yt-dlp: asks which build and then asks again before it downloads anything (see EngineUpdater). The line under the
++ *    summary shows which yt-dlp build is installed.
+  *  - Debug tools (debug build only): crash, freeze and flood tests that prove the diagnostics work.
+  *  - The text area shows the newest events first; Copy text copies whatever it shows.
+  */
+@@ -52,9 +57,11 @@ object DiagnosticsDialog {
+         private val ctx: Context = builder.context
+         private val scroll = ScrollView(ctx)
+         private val summary = TextView(ctx)
++        private val engineLine = TextView(ctx)
+         private val output = TextView(ctx)
+         private val buttons = ArrayList<Button>()
+         private var shownText = ""
++        private var waitingForUpdate = false
+ 
+         fun open() {
+             val column = LinearLayout(ctx).apply {
+@@ -65,6 +72,11 @@ object DiagnosticsDialog {
+             summary.alpha = 0.75f
+             summary.text = ctx.getString(R.string.diag_working)
+             column.addView(summary, wide())
++            engineLine.textSize = 12f
++            engineLine.alpha = 0.75f
++            engineLine.text = ctx.getString(R.string.diag_engine_reading)
++            engineLine.setPadding(0, dp(2), 0, dp(4))
++            column.addView(engineLine, wide())
+ 
+             val rows = ArrayList<LinearLayout>()
+             fun addButton(label: Int, action: () -> Unit) {
+@@ -91,6 +103,7 @@ object DiagnosticsDialog {
+             addButton(R.string.diag_save) { save() }
+             addButton(R.string.diag_note) { addNote() }
+             addButton(R.string.diag_checks) { runChecks() }
++            addButton(R.string.diag_update_engine) { chooseEngineChannel() }
+             addButton(R.string.diag_copy) { copy() }
+             if (DiagRuntime.debuggable) addButton(R.string.diag_tools) { chooseTool() }
+ 
+@@ -128,15 +141,24 @@ object DiagnosticsDialog {
+                     DiagRuntime.notes.count(),
+                     DiagInfo.duration(ProcessInfo.uptimeMs())
+                 )
++                val engine = EngineUpdater.statusText(app)
+                 val recent = Diag.recent(60)
+                 val text = if (recent.isEmpty()) ctx.getString(R.string.diag_no_events) else recent.asReversed().joinToString("\n").take(20_000)
+                 onUi {
+                     summary.text = line
++                    engineLine.text = engine
+                     showText(text)
+                 }
+             }
+         }
+ 
++        private fun refreshEngineLine() {
++            background("engine line") {
++                val engine = EngineUpdater.statusText(app)
++                onUi { engineLine.text = engine }
++            }
++        }
++
+         private fun share() {
+             setBusy(true)
+             showText(ctx.getString(R.string.diag_building))
+@@ -263,6 +285,59 @@ object DiagnosticsDialog {
+             }
+         }
+ 
++        private fun chooseEngineChannel() {
++            val channels = EngineChannel.values()
++            val labels = channels.map { "${it.title}: ${it.blurb}" }.toTypedArray()
++            AlertDialog.Builder(activity)
++                .setTitle(R.string.diag_update_title)
++                .setItems(labels) { _, which -> confirmEngineUpdate(channels[which]) }
++                .setNegativeButton(R.string.diag_cancel, null)
++                .show()
++        }
++
++        /** The second question, with the installed build in it. The build is read from a file, so this is not done on the main thread. */
++        private fun confirmEngineUpdate(channel: EngineChannel) {
++            background("update question") {
++                val installed = EngineUpdater.installedVersion(app)
++                val mobile = try {
++                    DiagInfo.networkState(app).let { it.connected && it.metered }
++                } catch (_: Throwable) {
++                    false
++                }
++                val message = EngineRules.confirmText(installed, channel, mobile)
++                onUi {
++                    AlertDialog.Builder(activity)
++                        .setTitle(ctx.getString(R.string.diag_update_confirm_title, channel.title))
++                        .setMessage(message)
++                        .setPositiveButton(R.string.diag_update_go) { _, _ -> runEngineUpdate(channel) }
++                        .setNegativeButton(R.string.diag_cancel, null)
++                        .show()
++                }
++            }
++        }
++
++        private fun runEngineUpdate(channel: EngineChannel) {
++            setBusy(true)
++            waitingForUpdate = true
++            showText(ctx.getString(R.string.diag_update_working, channel.title))
++            // the library's call to GitHub has no time limit, so this screen gives up waiting after a while; the update goes on
++            scroll.postDelayed({
++                if (waitingForUpdate) {
++                    waitingForUpdate = false
++                    setBusy(false)
++                    showText(ctx.getString(R.string.diag_update_slow))
++                }
++            }, 90_000)
++            EngineUpdater.start(app, channel) { outcome ->
++                onUi {
++                    waitingForUpdate = false
++                    setBusy(false)
++                    showText(outcome.text)
++                }
++                refreshEngineLine()
++            }
++        }
++
+         private fun copy() {
+             val text = shownText
+             if (text.isBlank()) return
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 02ce3d0..5889efc 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -55,6 +55,13 @@
+     <string name="diag_note">Add a note</string>
+     <string name="diag_checks">Run checks</string>
+     <string name="diag_tools">Debug tools</string>
++    <string name="diag_update_engine">Update yt-dlp</string>
++    <string name="diag_update_title">Update yt-dlp: which build?</string>
++    <string name="diag_update_confirm_title">Update to the newest %1$s build?</string>
++    <string name="diag_update_go">Update</string>
++    <string name="diag_update_working">Updating yt-dlp (%1$s). It downloads a few MB from GitHub and takes up to a minute. Please wait, and start no download meanwhile.</string>
++    <string name="diag_update_slow">GitHub has not answered after 90 seconds. The update keeps trying in the background, and the line at the top of this screen shows the result when it finishes. Start no download until then.</string>
++    <string name="diag_engine_reading">yt-dlp: reading…</string>
+     <string name="diag_copy">Copy text</string>
+     <string name="diag_close">Close</string>
+     <string name="diag_cancel">Cancel</string>
+diff --git a/app/src/test/java/com/example/cleantube/EngineFilesTest.kt b/app/src/test/java/com/example/cleantube/EngineFilesTest.kt
+new file mode 100644
+index 0000000..b7664e3
+--- /dev/null
++++ b/app/src/test/java/com/example/cleantube/EngineFilesTest.kt
+@@ -0,0 +1,216 @@
++package com.example.cleantube
++
++import org.junit.Assert.assertArrayEquals
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertNull
++import org.junit.Rule
++import org.junit.Test
++import org.junit.rules.TemporaryFolder
++import java.io.ByteArrayOutputStream
++import java.io.File
++import java.util.zip.CRC32
++import java.util.zip.ZipEntry
++import java.util.zip.ZipOutputStream
++
++class EngineFilesTest {
++    @Rule
++    @JvmField
++    val folder = TemporaryFolder()
++
++    private val nightlyPy = """
++        # Autogenerated by devscripts/update-version.py
++
++        __version__ = '2026.12.14.235905'
++
++        RELEASE_GIT_HEAD = '484e9d2105b7f3a8c1d0e5f6a7b8c9d0e1f2a3b4'
++
++        VARIANT = None
++
++        UPDATE_HINT = None
++
++        CHANNEL = 'nightly'
++
++        ORIGIN = 'yt-dlp/yt-dlp-nightly-builds'
++
++        _pkg_version = '2026.12.14.235905'
++    """.trimIndent()
++
++    private fun zip(entries: List<Pair<String, ByteArray>>, stored: Set<String> = emptySet(), comment: String? = null): ByteArray {
++        val bytes = ByteArrayOutputStream()
++        ZipOutputStream(bytes).use { out ->
++            if (comment != null) out.setComment(comment)
++            for ((name, data) in entries) {
++                val entry = ZipEntry(name)
++                if (name in stored) {
++                    entry.method = ZipEntry.STORED
++                    entry.size = data.size.toLong()
++                    entry.compressedSize = data.size.toLong()
++                    val crc = CRC32()
++                    crc.update(data)
++                    entry.crc = crc.value
++                }
++                out.putNextEntry(entry)
++                out.write(data)
++                out.closeEntry()
++            }
++        }
++        return bytes.toByteArray()
++    }
++
++    /** A file the way yt-dlp's Makefile makes it: a shebang line, then a finished zip appended, offsets not adjusted. */
++    private fun write(bytes: ByteArray, prefix: String = ""): File {
++        val file = folder.newFile()
++        file.writeBytes(prefix.toByteArray(Charsets.UTF_8) + bytes)
++        return file
++    }
++
++    private val usual = listOf(
++        "yt_dlp/__init__.py" to "x = 1\n".toByteArray(),
++        "yt_dlp/version.py" to nightlyPy.toByteArray(),
++        "__main__.py" to "pass\n".toByteArray()
++    )
++
++    @Test
++    fun readsTheVersionFromAZipWithAShebangLineInFront() {
++        val file = write(zip(usual), "#!/usr/bin/env python3\n")
++        val version = EngineFiles.readVersion(file)
++        assertNotNull(version)
++        assertEquals("nightly@2026.12.14.235905", version!!.display)
++        assertEquals("nightly@2026.12.14.235905 from yt-dlp/yt-dlp-nightly-builds [484e9d210]", version.detail)
++    }
++
++    @Test
++    fun readsTheVersionFromAPlainZip() {
++        assertEquals("nightly@2026.12.14.235905", EngineFiles.readVersion(write(zip(usual)))!!.display)
++    }
++
++    @Test
++    fun aLongPrefixDoesNotMatter() {
++        val file = write(zip(usual), "#!/usr/bin/env python3\n" + "# padding\n".repeat(5000))
++        assertEquals("2026.12.14.235905", EngineFiles.readVersion(file)!!.version)
++    }
++
++    @Test
++    fun readsAnEntryThatIsStoredWithoutCompression() {
++        val file = write(zip(usual, stored = setOf("yt_dlp/version.py")), "#!/usr/bin/env python3\n")
++        assertEquals("2026.12.14.235905", EngineFiles.readVersion(file)!!.version)
++    }
++
++    @Test
++    fun readsPastAZipComment() {
++        val file = write(zip(usual, comment = "c".repeat(500)), "#!/usr/bin/env python3\n")
++        assertEquals("2026.12.14.235905", EngineFiles.readVersion(file)!!.version)
++    }
++
++    @Test
++    fun walksADirectoryWithManyEntries() {
++        val many = (1..300).map { "yt_dlp/extractor/e$it.py" to "pass\n".toByteArray() } + usual
++        val file = write(zip(many), "#!/usr/bin/env python3\n")
++        assertEquals("2026.12.14.235905", EngineFiles.readVersion(file)!!.version)
++    }
++
++    @Test
++    fun aZipWithoutVersionPyGivesNull() {
++        val file = write(zip(listOf("__main__.py" to "pass\n".toByteArray())), "#!/usr/bin/env python3\n")
++        assertNull(EngineFiles.readVersion(file))
++    }
++
++    @Test
++    fun aVersionFileWithoutAVersionGivesNull() {
++        val file = write(zip(listOf("yt_dlp/version.py" to "CHANNEL = 'nightly'\n".toByteArray())))
++        assertNull(EngineFiles.readVersion(file))
++    }
++
++    @Test
++    fun filesThatAreNotZipsGiveNull() {
++        assertNull(EngineFiles.readVersion(write("#!/usr/bin/env python3\nprint('hello')\n".toByteArray())))
++        assertNull(EngineFiles.readVersion(write(ByteArray(0))))
++        assertNull(EngineFiles.readVersion(write(ByteArray(21))))
++        assertNull(EngineFiles.readVersion(File(folder.root, "missing")))
++        assertNull(EngineFiles.readVersion(folder.root))
++    }
++
++    @Test
++    fun aZipThatIsCutOffGivesNull() {
++        val bytes = zip(usual)
++        assertNull(EngineFiles.readVersion(write(bytes.copyOf(bytes.size - 30), "#!/usr/bin/env python3\n")))
++    }
++
++    @Test
++    fun aDamagedDirectoryGivesNullAndNeverThrows() {
++        val bytes = zip(usual)
++        val damaged = bytes.copyOf()
++        // the central directory starts with PK\u0001\u0002; break the first one
++        val at = (0 until damaged.size - 4).first { damaged[it] == 0x50.toByte() && damaged[it + 1] == 0x4b.toByte() && damaged[it + 2] == 1.toByte() && damaged[it + 3] == 2.toByte() }
++        damaged[at + 2] = 9
++        assertNull(EngineFiles.readVersion(write(damaged, "#!/usr/bin/env python3\n")))
++    }
++
++    @Test
++    fun anEntryOverTheLimitIsNotRead() {
++        val big = ByteArray(500) { (it % 7).toByte() }
++        val file = write(zip(listOf("big.bin" to big)), "#!/usr/bin/env python3\n")
++        assertNull(PrefixedZip.readEntry(file, "big.bin", 100))
++        assertArrayEquals(big, PrefixedZip.readEntry(file, "big.bin", 1000))
++    }
++
++    @Test
++    fun theLibrarysPathIsBuiltTheWayItsSourceDoes() {
++        val file = EngineFiles.ytDlpFile(File("/data/user/0/app/no_backup"))
++        assertEquals(File("/data/user/0/app/no_backup/youtubedl-android/yt-dlp/yt-dlp").path, file.path)
++    }
++
++    // ---- reading version.py --------------------------------------------------------------------------------------
++
++    @Test
++    fun readsEveryLineOfANightlyVersionFile() {
++        val v = EngineVersion.parse(nightlyPy)!!
++        assertEquals("2026.12.14.235905", v.version)
++        assertEquals("nightly", v.channel)
++        assertEquals("yt-dlp/yt-dlp-nightly-builds", v.origin)
++        assertEquals("484e9d2105b7f3a8c1d0e5f6a7b8c9d0e1f2a3b4", v.commit)
++    }
++
++    @Test
++    fun readsAStableVersionFile() {
++        val v = EngineVersion.parse("__version__ = '2026.12.01'\nCHANNEL = 'stable'\nORIGIN = 'yt-dlp/yt-dlp'\n")!!
++        assertEquals("stable@2026.12.01", v.display)
++        assertEquals("stable@2026.12.01 from yt-dlp/yt-dlp", v.detail)
++    }
++
++    @Test
++    fun anOldFileWithOnlyAVersionShowsTheNumber() {
++        val v = EngineVersion.parse("__version__ = '2021.12.27'\n")!!
++        assertEquals("2021.12.27", v.display)
++        assertNull(v.channel)
++    }
++
++    @Test
++    fun aChannelOfNoneIsNotAChannel() {
++        val v = EngineVersion.parse("__version__ = '2026.12.01'\nCHANNEL = None\nORIGIN = None\n")!!
++        assertEquals("2026.12.01", v.display)
++        assertNull(v.origin)
++    }
++
++    @Test
++    fun doubleQuotesAndIndentationAreRead() {
++        val v = EngineVersion.parse("  __version__ = \"2026.12.01\"\n\tCHANNEL = \"stable\"\n")!!
++        assertEquals("stable@2026.12.01", v.display)
++    }
++
++    @Test
++    fun valuesWithOddCharactersAreDropped() {
++        assertNull(EngineVersion.parse("__version__ = '2026 12 01'\n"))
++        val v = EngineVersion.parse("__version__ = '2026.12.01'\nCHANNEL = 'nightly; rm -rf'\n")!!
++        assertNull(v.channel)
++        assertEquals("2026.12.01", v.display)
++    }
++
++    @Test
++    fun textWithoutAVersionGivesNull() {
++        assertNull(EngineVersion.parse(""))
++        assertNull(EngineVersion.parse("CHANNEL = 'nightly'\n"))
++        assertNull(EngineVersion.parse("_pkg_version = '2026.12.01'\n"))
++    }
++}
+diff --git a/app/src/test/java/com/example/cleantube/EngineUpdateTest.kt b/app/src/test/java/com/example/cleantube/EngineUpdateTest.kt
+new file mode 100644
+index 0000000..0687d75
+--- /dev/null
++++ b/app/src/test/java/com/example/cleantube/EngineUpdateTest.kt
+@@ -0,0 +1,284 @@
++package com.example.cleantube
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import java.io.FileNotFoundException
++import java.io.IOException
++import java.net.ConnectException
++import java.net.SocketTimeoutException
++import java.net.UnknownHostException
++import javax.net.ssl.SSLHandshakeException
++
++class EngineUpdateTest {
++    private val nightly = EngineVersion("2026.12.14.235905", "nightly", "yt-dlp/yt-dlp-nightly-builds", "484e9d2105b7f3a8c1d0e5f6a7b8c9d0e1f2a3b4")
++    private val olderNightly = EngineVersion("2026.12.10.100000", "nightly", "yt-dlp/yt-dlp-nightly-builds", null)
++    private val stable = EngineVersion("2026.12.01", "stable", "yt-dlp/yt-dlp", null)
++
++    private fun item(status: String) = OfflineItem(
++        id = "id-$status",
++        title = "A video",
++        channel = "",
++        sourceUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
++        formatLabel = "720p HD (MP4)",
++        presetName = "HD_720",
++        fileName = "a.mp4",
++        isAudioOnly = false,
++        isCompleted = status == "COMPLETED",
++        status = status
++    )
++
++    // ---- channels --------------------------------------------------------------------------------------------------
++
++    @Test
++    fun theTwoChannelsUseTheNamesYtDlpPrintsForItself() {
++        assertEquals(listOf("stable", "nightly"), EngineChannel.values().map { it.logName })
++        assertEquals(listOf("Stable", "Nightly"), EngineChannel.values().map { it.title })
++    }
++
++    // ---- what blocks an update -------------------------------------------------------------------------------------
++
++    @Test
++    fun anUpdateIsFreeToStartWhenNothingIsQueuedOrRunning() {
++        assertNull(EngineRules.updateBlockedBy(emptyList()))
++        assertNull(EngineRules.updateBlockedBy(listOf(item("COMPLETED"), item("FAILED"), item("PAUSED"))))
++    }
++
++    @Test
++    fun aQueuedOrRunningDownloadBlocksTheUpdate() {
++        assertEquals("A download is running or waiting. Update after it has finished.", EngineRules.updateBlockedBy(listOf(item("QUEUED"))))
++        assertEquals("A download is running or waiting. Update after it has finished.", EngineRules.updateBlockedBy(listOf(item("DOWNLOADING"), item("COMPLETED"))))
++    }
++
++    @Test
++    fun severalOpenDownloadsAreCounted() {
++        assertEquals(
++            "3 downloads are running or waiting. Update after they have finished.",
++            EngineRules.updateBlockedBy(listOf(item("QUEUED"), item("DOWNLOADING"), item("QUEUED"), item("PAUSED")))
++        )
++    }
++
++    // ---- the question ----------------------------------------------------------------------------------------------
++
++    @Test
++    fun theQuestionNamesTheInstalledBuildTheChannelAndTheSize() {
++        val text = EngineRules.confirmText(nightly, EngineChannel.NIGHTLY, onMobileData = false)
++        assertTrue(text.contains("Installed now: nightly@2026.12.14.235905."))
++        assertTrue(text.contains("newest Nightly build"))
++        assertTrue(text.contains("about 3 MB"))
++        assertTrue(text.contains("Downloads must be finished first"))
++    }
++
++    @Test
++    fun theOtherChannelGetsAWarningTheSameChannelDoesNot() {
++        val other = EngineRules.confirmText(nightly, EngineChannel.STABLE, onMobileData = false)
++        assertTrue(other.contains("not the channel of the installed build"))
++        val same = EngineRules.confirmText(nightly, EngineChannel.NIGHTLY, onMobileData = false)
++        assertFalse(same.contains("not the channel"))
++    }
++
++    @Test
++    fun anUnknownInstalledBuildGetsNoChannelWarning() {
++        val text = EngineRules.confirmText(null, EngineChannel.STABLE, onMobileData = false)
++        assertTrue(text.contains("Installed now: an unknown build."))
++        assertFalse(text.contains("not the channel"))
++    }
++
++    @Test
++    fun mobileDataIsMentionedOnlyOnMobileData() {
++        assertTrue(EngineRules.confirmText(stable, EngineChannel.STABLE, onMobileData = true).contains("mobile data"))
++        assertFalse(EngineRules.confirmText(stable, EngineChannel.STABLE, onMobileData = false).contains("mobile data"))
++    }
++
++    // ---- the line at the top of Logs -------------------------------------------------------------------------------
++
++    @Test
++    fun theStatusLineShowsTheInstalledBuild() {
++        assertEquals("yt-dlp: nightly@2026.12.14.235905 (updated only when you ask)", EngineRules.statusLine(nightly, false, null))
++    }
++
++    @Test
++    fun theStatusLineSaysWhenTheVersionCannotBeRead() {
++        val line = EngineRules.statusLine(null, false, null)
++        assertTrue(line.startsWith("yt-dlp: version unknown"))
++        assertTrue(line.contains("Update yt-dlp"))
++    }
++
++    @Test
++    fun theStatusLineSaysWhenAnUpdateIsRunning() {
++        assertEquals("yt-dlp: an update is running now.", EngineRules.statusLine(nightly, true, null))
++    }
++
++    @Test
++    fun theStatusLineAddsTheLastAnswer() {
++        val line = EngineRules.statusLine(nightly, false, "Already up to date: nightly@2026.12.14.235905.")
++        assertEquals(
++            "yt-dlp: nightly@2026.12.14.235905 (updated only when you ask)\n" +
++                "Last update since the app started: Already up to date: nightly@2026.12.14.235905.",
++            line
++        )
++    }
++
++    // ---- the answer ------------------------------------------------------------------------------------------------
++
++    @Test
++    fun aNewerBuildIsReportedAsOldToNew() {
++        val outcome = EngineRules.finished(EngineChannel.NIGHTLY, "DONE", olderNightly, nightly, 8_240)
++        assertEquals(EngineUpdateOutcome.Kind.UPDATED, outcome.kind)
++        assertEquals("Updated yt-dlp: nightly@2026.12.10.100000 → nightly@2026.12.14.235905 (8.2 s).", outcome.text)
++        assertEquals(
++            "update finished: channel=nightly, result=DONE, took 8240 ms, was nightly@2026.12.10.100000, now nightly@2026.12.14.235905",
++            outcome.logLine
++        )
++    }
++
++    @Test
++    fun switchingChannelShowsBothBuilds() {
++        val outcome = EngineRules.finished(EngineChannel.STABLE, "DONE", nightly, stable, 5_000)
++        assertTrue(outcome.text.contains("nightly@2026.12.14.235905 → stable@2026.12.01"))
++    }
++
++    @Test
++    fun nothingNewerIsReportedAsUpToDate() {
++        val outcome = EngineRules.finished(EngineChannel.NIGHTLY, "ALREADY_UP_TO_DATE", nightly, nightly, 1_830)
++        assertEquals(EngineUpdateOutcome.Kind.CURRENT, outcome.kind)
++        assertEquals("Already up to date: nightly@2026.12.14.235905. GitHub has nothing newer on the Nightly channel (1.8 s).", outcome.text)
++        assertEquals("update finished: channel=nightly, result=ALREADY_UP_TO_DATE, took 1830 ms, installed nightly@2026.12.14.235905", outcome.logLine)
++    }
++
++    @Test
++    fun theSameBuildInstalledAgainIsSaidSo() {
++        val outcome = EngineRules.finished(EngineChannel.STABLE, "DONE", stable, stable, 3_000)
++        assertEquals(EngineUpdateOutcome.Kind.UPDATED, outcome.kind)
++        assertTrue(outcome.text.contains("again"))
++    }
++
++    @Test
++    fun unreadableVersionsAreSaidSoInsteadOfPretendingToKnow() {
++        val outcome = EngineRules.finished(EngineChannel.NIGHTLY, "DONE", null, null, 3_000)
++        assertEquals(EngineUpdateOutcome.Kind.UPDATED, outcome.kind)
++        assertTrue(outcome.text.contains("could not be read"))
++        assertFalse(outcome.text.contains("again"))
++    }
++
++    @Test
++    fun anAnswerTheAppDoesNotKnowIsDecidedByTheVersions() {
++        assertEquals(EngineUpdateOutcome.Kind.UPDATED, EngineRules.finished(EngineChannel.NIGHTLY, null, olderNightly, nightly, 100).kind)
++        assertEquals(EngineUpdateOutcome.Kind.UPDATED, EngineRules.finished(EngineChannel.NIGHTLY, "SOMETHING_NEW", olderNightly, nightly, 100).kind)
++        assertEquals(EngineUpdateOutcome.Kind.CURRENT, EngineRules.finished(EngineChannel.NIGHTLY, null, nightly, nightly, 100).kind)
++        assertTrue(EngineRules.finished(EngineChannel.NIGHTLY, null, nightly, nightly, 100).logLine.contains("result=none"))
++    }
++
++    // ---- failures --------------------------------------------------------------------------------------------------
++
++    /** The library wraps what happened in its own exception, so the tests wrap it too. */
++    private fun wrapped(cause: Throwable) = RuntimeException("failed to update youtube-dl", cause)
++
++    @Test
++    fun noInternetIsSaidInPlainWords() {
++        val reason = EngineRules.reasonFor(wrapped(UnknownHostException("api.github.com")), EngineChannel.NIGHTLY)
++        assertTrue(reason.contains("could not find GitHub"))
++    }
++
++    @Test
++    fun aSlowNetworkIsNotAnUnknownError() {
++        assertTrue(EngineRules.reasonFor(wrapped(SocketTimeoutException("timeout")), EngineChannel.NIGHTLY).contains("did not answer in time"))
++        assertTrue(EngineRules.reasonFor(wrapped(ConnectException("Failed to connect to api.github.com/140.82.121.5:443")), EngineChannel.NIGHTLY).contains("could not connect"))
++    }
++
++    @Test
++    fun aBrokenCertificateChainIsNamedAsATrustProblem() {
++        val error = wrapped(SSLHandshakeException("java.security.cert.CertPathValidatorException: Trust anchor for certification path not found."))
++        assertTrue(EngineRules.reasonFor(error, EngineChannel.STABLE).contains("does not trust"))
++    }
++
++    @Test
++    fun theGitHubRateLimitIsRecognisedFromTheStatusCode() {
++        val limit = IOException("Server returned HTTP response code: 403 for URL: https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest")
++        assertTrue(EngineRules.reasonFor(wrapped(limit), EngineChannel.STABLE).contains("asked too often"))
++        val many = IOException("Server returned HTTP response code: 429 for URL: https://api.github.com/x")
++        assertTrue(EngineRules.reasonFor(wrapped(many), EngineChannel.STABLE).contains("asked too often"))
++    }
++
++    @Test
++    fun otherStatusCodesAreShownAsTheCode() {
++        val error = IOException("Server returned HTTP response code: 502 for URL: https://api.github.com/x")
++        assertTrue(EngineRules.reasonFor(wrapped(error), EngineChannel.STABLE).contains("code 502"))
++    }
++
++    @Test
++    fun androidsFileNotFoundForAnErrorAnswerIsNotShownAsAMissingFile() {
++        val reason = EngineRules.reasonFor(wrapped(FileNotFoundException("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest")), EngineChannel.STABLE)
++        assertTrue(reason.contains("did not give out the release details"))
++        assertFalse(reason.contains("http"))
++    }
++
++    @Test
++    fun aReleaseWithoutTheFileSuggestsTheOtherChannel() {
++        val reason = EngineRules.reasonFor(RuntimeException("unable to get download url"), EngineChannel.NIGHTLY)
++        assertEquals("GitHub's newest Nightly release has no yt-dlp file. Try the other channel.", reason)
++    }
++
++    @Test
++    fun aFullDiskIsNamed() {
++        val reason = EngineRules.reasonFor(wrapped(IOException("write failed: ENOSPC (No space left on device)")), EngineChannel.NIGHTLY)
++        assertEquals("The phone is out of storage space.", reason)
++    }
++
++    @Test
++    fun anythingElseNamesTheClassAndPointsToTheLog() {
++        val reason = EngineRules.reasonFor(IllegalStateException("instance not initialized"), EngineChannel.NIGHTLY)
++        assertEquals("Something went wrong (IllegalStateException). The event log has the details.", reason)
++    }
++
++    @Test
++    fun theCauseIsFoundSeveralLinksDown() {
++        val deep = RuntimeException("a", RuntimeException("b", IOException("c", UnknownHostException("api.github.com"))))
++        assertTrue(EngineRules.reasonFor(deep, EngineChannel.NIGHTLY).contains("could not find GitHub"))
++    }
++
++    @Test
++    fun aFailureSaysWhichBuildIsStillInstalled() {
++        val error = wrapped(UnknownHostException("api.github.com"))
++        val same = EngineRules.failed(EngineChannel.NIGHTLY, error, nightly, nightly, 4_100)
++        assertEquals(EngineUpdateOutcome.Kind.FAILED, same.kind)
++        assertTrue(same.text.startsWith("The update did not work. The phone could not find GitHub"))
++        assertTrue(same.text.endsWith(" yt-dlp stays at nightly@2026.12.14.235905."))
++        val changed = EngineRules.failed(EngineChannel.NIGHTLY, error, nightly, stable, 4_100)
++        assertTrue(changed.text.endsWith(" yt-dlp is now stable@2026.12.01."))
++        val unknown = EngineRules.failed(EngineChannel.NIGHTLY, error, null, null, 4_100)
++        assertTrue(unknown.text.endsWith("try again."))
++    }
++
++    @Test
++    fun theFailureLogLineKeepsTheChainAndTheTime() {
++        val error = wrapped(UnknownHostException("api.github.com"))
++        val line = EngineRules.failed(EngineChannel.STABLE, error, stable, stable, 4_100).logLine
++        assertEquals(
++            "update failed: channel=stable, took 4100 ms, RuntimeException: failed to update youtube-dl <- UnknownHostException: api.github.com, installed stable@2026.12.01",
++            line
++        )
++    }
++
++    // ---- the lines at launch and at the request --------------------------------------------------------------------
++
++    @Test
++    fun theLaunchLineHasTheVersionTheTimeAndTheNoUpdateNote() {
++        assertEquals(
++            "yt-dlp ready: nightly@2026.12.14.235905 from yt-dlp/yt-dlp-nightly-builds [484e9d210]; started in 640 ms; not updated at launch",
++            EngineLog.ready(nightly, 640)
++        )
++        assertTrue(EngineLog.ready(null, 50).contains("version unknown"))
++    }
++
++    @Test
++    fun theRequestLineHasTheChannelTheInstalledBuildAndTheNetwork() {
++        assertEquals(
++            "update requested: channel=nightly, installed nightly@2026.12.14.235905, network Wi-Fi, validated true, metered false",
++            EngineLog.updateRequested(EngineChannel.NIGHTLY, nightly, "Wi-Fi, validated true, metered false")
++        )
++        assertTrue(EngineLog.updateRequested(EngineChannel.STABLE, null, "none").contains("installed unknown"))
++    }
++}
+diff --git a/app/src/test/java/com/example/cleantube/QueueRulesTest.kt b/app/src/test/java/com/example/cleantube/QueueRulesTest.kt
+new file mode 100644
+index 0000000..b8425d2
+--- /dev/null
++++ b/app/src/test/java/com/example/cleantube/QueueRulesTest.kt
+@@ -0,0 +1,104 @@
++package com.example.cleantube
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertSame
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class QueueRulesTest {
++    private val url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
++
++    private fun item(
++        status: String,
++        preset: String = "HD_720",
++        source: String = url,
++        id: String = "id-$status-$preset"
++    ) = OfflineItem(
++        id = id,
++        title = "A video",
++        channel = "",
++        sourceUrl = source,
++        formatLabel = "720p HD (MP4)",
++        presetName = preset,
++        fileName = "$id.mp4",
++        isAudioOnly = preset == "AUDIO",
++        isCompleted = status == "COMPLETED",
++        status = status
++    )
++
++    @Test
++    fun aQueuedDownloadOfTheSameVideoAtTheSameQualityIsADuplicate() {
++        val queued = item("QUEUED")
++        assertSame(queued, QueueRules.openDuplicate(listOf(queued), url, "HD_720"))
++    }
++
++    @Test
++    fun aRunningOrPausedDownloadIsADuplicateToo() {
++        assertNotNull(QueueRules.openDuplicate(listOf(item("DOWNLOADING")), url, "HD_720"))
++        assertNotNull(QueueRules.openDuplicate(listOf(item("PAUSED")), url, "HD_720"))
++    }
++
++    @Test
++    fun aFinishedOrFailedDownloadIsNotInTheWay() {
++        assertNull(QueueRules.openDuplicate(listOf(item("COMPLETED")), url, "HD_720"))
++        assertNull(QueueRules.openDuplicate(listOf(item("FAILED")), url, "HD_720"))
++    }
++
++    @Test
++    fun anotherQualityOrAnotherVideoIsNotADuplicate() {
++        val queued = listOf(item("QUEUED", preset = "HD_720"))
++        assertNull(QueueRules.openDuplicate(queued, url, "SD_360"))
++        assertNull(QueueRules.openDuplicate(queued, url, "AUDIO"))
++        assertNull(QueueRules.openDuplicate(queued, "https://www.youtube.com/watch?v=aaaaaaaaaaa", "HD_720"))
++    }
++
++    @Test
++    fun anEmptyLibraryHasNoDuplicate() {
++        assertNull(QueueRules.openDuplicate(emptyList(), url, "HD_720"))
++    }
++
++    @Test
++    fun anOlderEntryWithPlaylistAndTimeStampPartsIsStillTheSameVideo() {
++        val old = item("QUEUED", source = "https://m.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123&t=42s&pp=abc")
++        assertSame(old, QueueRules.openDuplicate(listOf(old), url, "HD_720"))
++    }
++
++    @Test
++    fun aShareLinkAndAWatchLinkAreTheSameVideo() {
++        val shared = item("QUEUED", source = "https://youtu.be/dQw4w9WgXcQ?si=tracking")
++        assertNotNull(QueueRules.openDuplicate(listOf(shared), url, "HD_720"))
++    }
++
++    @Test
++    fun theFirstMatchIsReportedWhenSeveralStandInTheWay() {
++        val first = item("QUEUED", id = "first")
++        val second = item("PAUSED", id = "second")
++        assertSame(first, QueueRules.openDuplicate(listOf(second.copy(status = "COMPLETED"), first, second), url, "HD_720"))
++    }
++
++    @Test
++    fun anEntryWhoseAddressCannotBeReadIsComparedAsText() {
++        val odd = item("QUEUED", source = "not an address")
++        assertNull(QueueRules.openDuplicate(listOf(odd), url, "HD_720"))
++        assertNotNull(QueueRules.openDuplicate(listOf(odd), "not an address", "HD_720"))
++    }
++
++    @Test
++    fun theMessageSaysWhereToFindAPausedDownload() {
++        assertTrue(QueueRules.message(item("PAUSED")).contains("paused"))
++        assertTrue(QueueRules.message(item("PAUSED")).contains("Offline"))
++        assertEquals("Already in your downloads at this quality", QueueRules.message(item("QUEUED")))
++        assertEquals("Already in your downloads at this quality", QueueRules.message(item("DOWNLOADING")))
++    }
++
++    @Test
++    fun theLogLineNamesTheEntryAndNeverTheAddress() {
++        val line = QueueRules.logLine(item("QUEUED", id = "1797-42"))
++        assertEquals("already in the library as id=1797-42, QUEUED, HD_720", line)
++        assertFalse(line.contains("youtube"))
++        assertFalse(line.contains("dQw4w9WgXcQ"))
++    }
++}
+diff --git a/docs/milestones/M07.md b/docs/milestones/M07.md
+new file mode 100644
+index 0000000..1a4a726
+--- /dev/null
++++ b/docs/milestones/M07.md
+@@ -0,0 +1,124 @@
++# M07 updates-on-request
++
++Next in the plan after M06. This zip is the whole M06 app plus milestone M07. The M06 report is in: M05 and M06 both held on
++your phone (downloads work with certificate checking on, the address gate accepted a share link and refused another site, and
++both 720p downloads finished). The plan's progress log has the details.
++
++This build stops the download engine (yt-dlp) from updating itself every time the app starts, shows which yt-dlp is
++installed, and updates it only when you ask. It also stops the same video being queued twice at the same quality.
++
++## What changed
++
++- **yt-dlp is no longer updated at launch.** In the M06 report the first start waited 26.6 s for GitHub before any download
++  could begin, and each start logged a StrictMode warning (`UntaggedSocketViolation`) from that update. Starting the engine now
++  only uses files on the phone. One log line says how long it took:
++  `engine: yt-dlp ready: <build>; started in N ms; not updated at launch`.
++- **Logs shows which yt-dlp is installed.** A line under the summary reads, for example,
++  `yt-dlp: nightly@2026.12.14.235905 (updated only when you ask)`, and the report's "Build and device" section has a `yt-dlp`
++  line. yt-dlp is a zip file with a script line in front of it. The app reads `yt_dlp/version.py` out of that file itself and
++  starts no process, so the build shows even before the first download.
++- **New button: Update yt-dlp.** It asks which build: **Stable** (a release, made about once a month) or **Nightly** (built
++  every day; fixes for YouTube changes arrive here first). Then it asks again, shows the installed build, says it downloads
++  about 3 MB from GitHub, warns on mobile data, and warns if you picked a channel other than the installed one. The answer
++  says what happened:
++  `Updated yt-dlp: <old> → <new> (x.x s).`, `Already up to date: <build>. …`, or `The update did not work.` with one plain
++  reason (no connection, no answer in time, GitHub's limit of 60 requests an hour, a certificate problem, out of storage).
++- **Updates and downloads do not overlap.** The update refuses to start while a download is queued or running, and says so.
++  A download that is about to start waits for a running update (at most a minute), because the update swaps the yt-dlp file.
++- **The screen does not hang on GitHub.** The library's call to GitHub has no time limit. After 90 seconds this screen says it
++  stopped waiting; the update continues in the background and the line at the top shows the result when it ends.
++- **The same video at the same quality is not queued twice.** If it is already queued, downloading or paused, tapping Save and
++  picking that quality shows `Already in your downloads at this quality` (or `…, paused. Resume it in the Offline tab`)
++  instead of adding it. The queue itself refuses it too, under the same lock that adds entries, so two quick taps cannot both
++  get in. A finished or failed download does not count, so you can save the video again later. Another quality of the same
++  video is allowed.
++- **New log lines** (video ids, never addresses or titles):
++  `engine: update requested: channel=nightly, installed nightly@…, network Wi-Fi, validated true, metered false, VPN false`,
++  `engine: update finished: channel=nightly, result=DONE|ALREADY_UP_TO_DATE, took N ms, was …, now …` (or `update failed: …`
++  with the exception, or `update refused: downloads are queued or running`),
++  and `download: refused (tap|queue): already in the library as id=…, STATUS, PRESET`. Counters:
++  `engine.update.updated|current|failed|refused` and `download.refused.duplicate`.
++- 63 new unit tests, 253 in all (190 in M06).
++- Version name `1.9.0-m07` (debug: `1.9.0-m07-debug`). Version code stays 9.
++
++Not changed: the rest of the app behaves as in M06.
++
++Files: `gradle.properties`, `EngineUpdate.kt`, `EngineUpdater.kt` and `QueueRules.kt` (new), `OfflineRepository.kt`,
++`MainActivity.kt`, `diag/DiagnosticsDialog.kt`, `diag/DiagInfo.kt`, `res/values/strings.xml`, README, and the tests
++`EngineFilesTest.kt`, `EngineUpdateTest.kt` and `QueueRulesTest.kt` (new).
++
++## Not in this build
++
++- **A checksum check before the new file is swapped in** (SEC-3 asks for it). The library downloads the file from GitHub over
++  HTTPS and installs it without comparing a checksum or signature. Checking it ourselves means replacing the library's
++  download and swap with our own, which is more than this milestone. It stays open in the plan.
++- **A trial download before a new build is trusted, and keeping the last build that worked** (REL-1, planned as M29). If an
++  update fails halfway, the library puts back the copy that came with the app, which can be older than the one you had. The
++  answer says which build is installed afterwards.
++- **Wi-Fi only.** The question warns about mobile data but does not forbid it.
++- **No automatic updates, by design.** If YouTube changes and downloads fail, use the button (Nightly gets fixes first).
++
++## What I ran here
++
++- **253 unit tests** pass with the real Kotlin compiler (190 in M06). The new ones read the version out of a zip with a script
++  line in front, a plain zip, a long prefix, stored entries, a comment, many entries, files that are not zips, cut-off and
++  damaged files, and the size limit; they pin the text of every update answer and every failure reason, the refusal while a
++  download runs, the confirmation question, and the duplicate rule (share links and watch links of one video, another
++  quality, paused, finished, failed).
++- Static checks: 26 XML files well-formed, every `R.string` name exists, and no missing imports apart from names Kotlin and
++  Java provide (`Charsets`, `Runtime`), `CustomViewCallback` (a false alarm as before) and JavaScript names inside strings.
++- `EngineUpdater.kt` type-checks against stand-ins for the Android and library signatures it uses.
++- The before/after compile without the Android SDK, against M06: no syntax errors; the only new messages are the Android
++  names in the new code (`TrafficStats`, `SystemClock`, `Toast`, the dialogs) and what follows from them.
++- I read the update code of the download library (youtubedl-android 0.17.2, on GitHub; your build uses 0.18.1). It has no time
++  limit on the GitHub call, no checksum, deletes the old yt-dlp before copying the new one, and puts the bundled copy back
++  when that fails. The app's call has the same shape as M06's, which compiled.
++- I read the whole diff.
++
++## What only your laptop and phone can confirm
++
++- That the build compiles. The new Android calls are the traffic tag, the clock and ordinary dialogs. The one new library name
++  is `UpdateChannel._STABLE`, next to `_NIGHTLY`, which M06 already used.
++- That `./gradlew testDebugUnitTest` passes (if it prints FAILED, send me the first lines).
++- **That an update works on your network.** I cannot reach GitHub's yt-dlp releases from here, so the real answer
++  (Already up to date, or old → new) is what the phone has to show.
++- That the first download after a cold start now begins at once.
++
++## Test on the phone
++
++1. Build the **debug** variant and install it over M06. The title of Logs reads `Diagnostics 1.9.0-m07-debug`.
++2. Close the app completely (swipe it away in Recents). Open it, open a **Short**, and save it at 720p straight away. The
++   download should begin within a second or two (in M06 the first one waited about 27 seconds). When it is done, add a note
++   with the card's full size, both numbers.
++3. Open Logs. The line under the summary names the yt-dlp build.
++4. Tap **Update yt-dlp**, choose **Nightly**, read the question, tap **Update**. In up to a minute it says Already up to date
++   or Updated, old → new.
++5. Start a download of a longer video (a few minutes). While it runs: tap Save on the same video at the same quality (a
++   message says it is already in your downloads), then Logs > Update yt-dlp > Stable > Update (it refuses and says to wait).
++6. Tap **Add a note** with anything odd, then **Share report** (or **Save to Downloads**) and send me the file.
++
++## What the report should show
++
++- At each start: `engine: yt-dlp ready: nightly@2026.12.14.235905 from yt-dlp/yt-dlp-nightly-builds […]; started in N ms; not
++  updated at launch` (a newer date if you have updated since), N well under a second or two, and no `yt-dlp update completed`
++  line and no `UntaggedSocketViolation`.
++- For the first download after the cold start: `download: id=…: yt-dlp options …` right after `queue` and `start`, with no
++  long gap.
++- For the update: `engine: update requested: …`, then `engine: update finished: …` with `result=` and both builds.
++- For step 5: `download: refused (tap): already in the library as id=…, DOWNLOADING, …` and
++  `engine: update refused: downloads are queued or running`.
++
++## If it fails
++
++- **The update says it did not work:** send the report. The `engine: update failed:` line holds the exact exception and the
++  build that is installed afterwards.
++- **The first download still waits after a cold start:** send the report. `started in N ms` and `a request waited N ms` say
++  where the time went.
++- **Logs says `version unknown`:** the app could not read the build from the file. Updating still works; send the report.
++- **A compile error:** send me the first lines. **A test fails in Gradle:** send the first lines of the failure.
++- To keep downloading meanwhile, build M06 again (version code 9, so it installs over this one).
++
++## Revert
++
++Build M06 and install it over this one (same version code 9), or uninstall "CleanTube debug" (that removes its downloaded
++videos). An update you made with this build is a file in the app's own storage; nothing outside the app was touched.
+diff --git a/gradle.properties b/gradle.properties
+index c87fcbe..57e3714 100644
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -2,4 +2,4 @@ android.useAndroidX=true
+ kotlin.code.style=official
+ org.gradle.jvmargs=-Xmx2048m
+ # Changes with every milestone zip; part of the version name
+-cleantube.milestone=m06
++cleantube.milestone=m07

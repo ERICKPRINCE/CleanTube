@@ -1,0 +1,704 @@
+diff --git a/.gitattributes b/.gitattributes
+new file mode 100644
+index 0000000..f6ded1c
+--- /dev/null
++++ b/.gitattributes
+@@ -0,0 +1,4 @@
++# Keep scripts runnable on every OS after a checkout or unzip.
++gradlew text eol=lf
++*.bat text eol=crlf
++*.jar binary
+diff --git a/.gitignore b/.gitignore
+index 2b7860c..bec9615 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -4,3 +4,12 @@ app/build/
+ local.properties
+ .idea/
+ *.iml
++# Signing material never goes into the repository
++*.keystore
++*.jks
++keystore.properties
++# Tool output
++.kotlin/
++.DS_Store
++captures/
++*.apk
+diff --git a/README.md b/README.md
+new file mode 100644
+index 0000000..67f82e3
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,70 @@
++# CleanTube
++
++An Android app for personal use: a YouTube browser that skips ads, an offline downloader (yt-dlp through
++youtubedl-android) and an offline player.
++
++## Build
++
++You need JDK 17 or 21 (Android Studio's bundled JDK works; Gradle 8.10.2 cannot run on JDK 24 or newer) and the
++Android SDK with platform 35. Android Studio installs both. For a command-line build, put the SDK location in `local.properties`:
++
++```
++sdk.dir=/path/to/Android/sdk
++```
++
++Then, from this folder (`gradlew.bat` instead of `./gradlew` on Windows):
++
++```
++./gradlew testDebugUnitTest assembleDebug
++adb install -r app/build/outputs/apk/debug/app-debug.apk
++```
++
++The first run downloads Gradle 8.10.2 and the dependencies, so it needs the network. In Android Studio, open this
++folder, wait for the sync, and press Run.
++
++The debug build installs as **CleanTube debug** (`com.example.cleantube.debug`). It sits beside a release build or any
++older installed copy and has its own sign-in, library and downloads. Its version name carries the milestone, for example
++`1.9.0-m01-debug`; Settings > Apps shows it.
++
++## Release build and signing key
++
++A release APK needs a signing key. Create one once and keep it outside this folder:
++
++```
++keytool -genkeypair -v -keystore cleantube-release.jks -alias cleantube -keyalg RSA -keysize 2048 -validity 10000
++```
++
++Then create `keystore.properties` next to this README (it is git-ignored):
++
++```
++storeFile=/absolute/path/to/cleantube-release.jks
++storePassword=the-store-password
++keyAlias=cleantube
++keyPassword=the-key-password
++```
++
++and build:
++
++```
++./gradlew assembleRelease
++```
++
++The APK is `app/build/outputs/apk/release/app-release.apk`. Without `keystore.properties`, and without the environment
++variables `KEYSTORE_PATH`, `KEYSTORE_PASSWORD`, `KEY_ALIAS` and `KEY_PASSWORD` (which CI uses), the release build stops
++with a message that says so.
++
++Back the key file and its passwords up somewhere safe. Android installs an update only when it is signed with the same
++key as the installed app. If the key is lost, the installed copy can never be updated: it has to be uninstalled first,
++and that erases its data and its downloaded videos.
++
++## Tests
++
++```
++./gradlew testDebugUnitTest          # JVM unit tests
++./gradlew connectedDebugAndroidTest  # instrumented tests: needs a device or emulator
++```
++
++## Milestones
++
++This tree is built up in small numbered steps. `docs/milestones/` has one note per step (what changed, how to test it
++on the phone, how to revert it) and the exact patch for it.
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index eda3460..0b41f3f 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -1,8 +1,23 @@
++import java.util.Properties
++
+ plugins {
+     id("com.android.application")
+     id("org.jetbrains.kotlin.android")
+ }
+ 
++// gradle.properties holds one line, "cleantube.milestone=mNN", that changes with every milestone zip. It becomes part
++// of the version name, so the installed build can be told apart in Settings > Apps.
++val milestone = providers.gradleProperty("cleantube.milestone").getOrElse("dev")
++
++// Release signing comes from keystore.properties (not committed, see README.md) or, in CI, from environment variables.
++val keystoreProps = Properties().apply {
++    val file = rootProject.file("keystore.properties")
++    if (file.exists()) file.inputStream().use { load(it) }
++}
++
++fun signingValue(property: String, environment: String): String? =
++    (keystoreProps.getProperty(property) ?: System.getenv(environment))?.takeIf { it.isNotBlank() }
++
+ android {
+     namespace = "com.example.cleantube"
+     compileSdk = 35
+@@ -11,33 +26,44 @@ android {
+         applicationId = "com.example.cleantube"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 7
+-        versionName = "1.8"
++        // Every milestone build keeps this version code, so adb install -r works in both directions.
++        versionCode = 8
++        versionName = "1.9.0-$milestone"
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+         ndk {
+             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+         }
+-        packaging {
+-            jniLibs {
+-                useLegacyPackaging = true
+-            }
++    }
++
++    // yt-dlp, Python and FFmpeg run as executables, so the native libraries must be extracted to disk.
++    packaging {
++        jniLibs {
++            useLegacyPackaging = true
+         }
+     }
+ 
+     signingConfigs {
+         create("release") {
+-            val keystorePath = System.getenv("KEYSTORE_PATH")
+-            if (!keystorePath.isNullOrBlank()) {
+-                storeFile = file(keystorePath)
+-                storePassword = System.getenv("KEYSTORE_PASSWORD")
+-                keyAlias = System.getenv("KEY_ALIAS")
+-                keyPassword = System.getenv("KEY_PASSWORD")
++            val storePath = signingValue("storeFile", "KEYSTORE_PATH")
++            if (storePath != null) {
++                storeFile = rootProject.file(storePath)
++                storePassword = signingValue("storePassword", "KEYSTORE_PASSWORD")
++                keyAlias = signingValue("keyAlias", "KEY_ALIAS")
++                keyPassword = signingValue("keyPassword", "KEY_PASSWORD")
+             }
+         }
+     }
+ 
+     buildTypes {
++        debug {
++            // A different application ID lets a debug build sit beside the installed release build, with its own
++            // sign-in, library and downloads.
++            applicationIdSuffix = ".debug"
++            versionNameSuffix = "-debug"
++            manifestPlaceholders["appLabel"] = "CleanTube debug"
++        }
+         release {
++            manifestPlaceholders["appLabel"] = "CleanTube"
+             isMinifyEnabled = false
+             proguardFiles(
+                 getDefaultProguardFile("proguard-android-optimize.txt"),
+@@ -58,6 +84,21 @@ android {
+     }
+ }
+ 
++// Stop a release build with a clear message when no signing key is configured.
++val releaseSigning = android.signingConfigs.getByName("release")
++tasks.configureEach {
++    if (name == "validateSigningRelease") {
++        doFirst {
++            if (releaseSigning.storeFile == null) {
++                throw GradleException(
++                    "Release signing is not configured. Create keystore.properties (see README.md) " +
++                        "or set KEYSTORE_PATH, KEYSTORE_PASSWORD, KEY_ALIAS and KEY_PASSWORD."
++                )
++            }
++        }
++    }
++}
++
+ dependencies {
+     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
+     implementation("androidx.core:core-ktx:1.15.0")
+diff --git a/app/proguard-rules.pro b/app/proguard-rules.pro
+index 677d6f0..75c2b2c 100644
+--- a/app/proguard-rules.pro
++++ b/app/proguard-rules.pro
+@@ -2,4 +2,3 @@
+ -keepclassmembers class * {
+     @android.webkit.JavascriptInterface <methods>;
+ }
+--keep class org.schabi.newpipe.** { *; }
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 807290b..24823cc 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -11,7 +11,7 @@
+ 
+     <application
+         android:allowBackup="true"
+-        android:label="CleanTube"
++        android:label="${appLabel}"
+         android:supportsRtl="true"
+         android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
+         <activity
+diff --git a/docs/milestones/M01.md b/docs/milestones/M01.md
+new file mode 100644
+index 0000000..2740cb8
+--- /dev/null
++++ b/docs/milestones/M01.md
+@@ -0,0 +1,66 @@
++# M01 build-baseline
++
++Closes: BLD-2, BLD-6, BLD-7, BLD-9, BLD-12, and the local halves of BLD-1 (release key) and BLD-8 (version name).
++No Kotlin code changes in this milestone, so any Kotlin compile error you see is not from M01.
++
++## What changed
++
++- **Gradle wrapper** (`gradlew`, `gradlew.bat`, `gradle/wrapper/`) pinned to Gradle 8.10.2, the version your CI already
++  uses, with the distribution's SHA-256 from gradle.org's release checksums. (BLD-2)
++- **README.md**: build, install, signing and test commands. (BLD-2)
++- **Release signing** reads `keystore.properties` (git-ignored) or the CI environment variables. `assembleRelease` stops
++  with a plain message when neither exists. (BLD-1, BLD-2)
++- **Debug builds** install as `com.example.cleantube.debug`, labelled "CleanTube debug", beside your current app.
++  The manifest label is now `${appLabel}`, filled in per build type.
++- **Version name** is `1.9.0-<milestone>`, so a debug build reads `1.9.0-m01-debug`. The milestone comes from
++  `cleantube.milestone` in `gradle.properties`. Version code is 8 for the whole series, so `adb install -r` works in
++  both directions. (BLD-8, local half)
++- `packaging { jniLibs { useLegacyPackaging = true } }` moved from `defaultConfig` up into `android`. Same effect,
++  correct place. (BLD-12)
++- **JitPack** removed from `settings.gradle.kts`, in both places. (BLD-6)
++- **Dead NewPipe rule** removed from `proguard-rules.pro`. (BLD-7)
++- `.gitignore` excludes `*.keystore`, `*.jks` and `keystore.properties`. (BLD-9) A new `.gitattributes` keeps `gradlew`
++  on LF line endings.
++
++Files: `README.md`, `.gitignore`, `.gitattributes`, `gradle.properties`, `settings.gradle.kts`, `gradlew`,
++`gradlew.bat`, `gradle/wrapper/gradle-wrapper.jar`, `gradle/wrapper/gradle-wrapper.properties`,
++`app/build.gradle.kts`, `app/proguard-rules.pro`, `app/src/main/AndroidManifest.xml`, `docs/milestones/`.
++
++## What I ran here
++
++- Static checks over the tree: 25 XML files well-formed, 270 resource references resolve, manifest classes and the new
++  `${appLabel}` placeholder resolve, Gradle scripts have balanced brackets.
++- The Kotlin 2.0.21 compiler over all Kotlin sources before and after: no new errors (nothing in Kotlin changed).
++- Both Gradle scripts compiled against Gradle's own API jars, compared with the originals: no new errors apart from
++  Android Gradle plugin names (`applicationIdSuffix`, `manifestPlaceholders`, `storeFile`, `versionNameSuffix`) that
++  cannot resolve without the plugin. A deliberate typo in `GradleException` and `getOrElse` was flagged, so the check
++  does catch mistakes.
++- `gradlew` passes `sh -n`. The wrapper files were generated by Gradle 8.14.3's `wrapper` task, offline.
++
++## What only your laptop can confirm
++
++- That Gradle 8.10.2 and Android Gradle plugin 8.7.3 sync and build this tree (I cannot run the plugin here).
++- That nothing needed JitPack. This is the change most likely to fail dependency resolution.
++- That the wrapper downloads and verifies the distribution.
++
++## Test on the phone
++
++1. Install the debug APK. The new app is called "CleanTube debug", and your original CleanTube is still there.
++2. Open it and sign in to YouTube. This copy has its own sign-in, library and downloads.
++3. Play a video. Use Save in the bottom bar to download one, then play it from Offline.
++4. Write down anything that already misbehaves. This is the baseline: later milestones are judged against it, not
++   against a perfect app. If sign-in is blocked or fails, tell me (it is finding LEG-6).
++
++## If it fails
++
++- `Could not resolve ... com.github...`: add JitPack back. In `settings.gradle.kts`, add
++  `maven("https://jitpack.io")` at the end of both `repositories { }` blocks, and tell me which artifact needed it.
++- `SDK location not found`: create `local.properties` with `sdk.dir=/path/to/Android/sdk`.
++- A checksum error from the wrapper: delete the `distributionSha256Sum` line in
++  `gradle/wrapper/gradle-wrapper.properties` and send me the message.
++- `Unsupported class file major version` or another JDK complaint: Gradle 8.10.2 runs on JDK 17 to 23, so use 17 or 21
++  (`JAVA_HOME`, or Android Studio's bundled JDK).
++
++## Revert
++
++Delete the folder. Nothing outside it was touched, and your original app is unaffected.
+diff --git a/gradle.properties b/gradle.properties
+index 32a0c14..d03760d 100644
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -1,3 +1,5 @@
+ android.useAndroidX=true
+ kotlin.code.style=official
+ org.gradle.jvmargs=-Xmx2048m
++# Changes with every milestone zip; part of the version name
++cleantube.milestone=m01
+diff --git a/gradle/wrapper/gradle-wrapper.properties b/gradle/wrapper/gradle-wrapper.properties
+new file mode 100644
+index 0000000..6a93cb7
+--- /dev/null
++++ b/gradle/wrapper/gradle-wrapper.properties
+@@ -0,0 +1,7 @@
++distributionBase=GRADLE_USER_HOME
++distributionPath=wrapper/dists
++distributionSha256Sum=31c55713e40233a8303827ceb42ca48a47267a0ad4bab9177123121e71524c26
++distributionUrl=https\://services.gradle.org/distributions/gradle-8.10.2-bin.zip
++networkTimeout=10000
++zipStoreBase=GRADLE_USER_HOME
++zipStorePath=wrapper/dists
+diff --git a/gradlew b/gradlew
+new file mode 100755
+index 0000000..23d15a9
+--- /dev/null
++++ b/gradlew
+@@ -0,0 +1,251 @@
++#!/bin/sh
++
++#
++# Copyright © 2015-2021 the original authors.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#      https://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++#
++# SPDX-License-Identifier: Apache-2.0
++#
++
++##############################################################################
++#
++#   Gradle start up script for POSIX generated by Gradle.
++#
++#   Important for running:
++#
++#   (1) You need a POSIX-compliant shell to run this script. If your /bin/sh is
++#       noncompliant, but you have some other compliant shell such as ksh or
++#       bash, then to run this script, type that shell name before the whole
++#       command line, like:
++#
++#           ksh Gradle
++#
++#       Busybox and similar reduced shells will NOT work, because this script
++#       requires all of these POSIX shell features:
++#         * functions;
++#         * expansions «$var», «${var}», «${var:-default}», «${var+SET}»,
++#           «${var#prefix}», «${var%suffix}», and «$( cmd )»;
++#         * compound commands having a testable exit status, especially «case»;
++#         * various built-in commands including «command», «set», and «ulimit».
++#
++#   Important for patching:
++#
++#   (2) This script targets any POSIX shell, so it avoids extensions provided
++#       by Bash, Ksh, etc; in particular arrays are avoided.
++#
++#       The "traditional" practice of packing multiple parameters into a
++#       space-separated string is a well documented source of bugs and security
++#       problems, so this is (mostly) avoided, by progressively accumulating
++#       options in "$@", and eventually passing that to Java.
++#
++#       Where the inherited environment variables (DEFAULT_JVM_OPTS, JAVA_OPTS,
++#       and GRADLE_OPTS) rely on word-splitting, this is performed explicitly;
++#       see the in-line comments for details.
++#
++#       There are tweaks for specific operating systems such as AIX, CygWin,
++#       Darwin, MinGW, and NonStop.
++#
++#   (3) This script is generated from the Groovy template
++#       https://github.com/gradle/gradle/blob/HEAD/platforms/jvm/plugins-application/src/main/resources/org/gradle/api/internal/plugins/unixStartScript.txt
++#       within the Gradle project.
++#
++#       You can find Gradle at https://github.com/gradle/gradle/.
++#
++##############################################################################
++
++# Attempt to set APP_HOME
++
++# Resolve links: $0 may be a link
++app_path=$0
++
++# Need this for daisy-chained symlinks.
++while
++    APP_HOME=${app_path%"${app_path##*/}"}  # leaves a trailing /; empty if no leading path
++    [ -h "$app_path" ]
++do
++    ls=$( ls -ld "$app_path" )
++    link=${ls#*' -> '}
++    case $link in             #(
++      /*)   app_path=$link ;; #(
++      *)    app_path=$APP_HOME$link ;;
++    esac
++done
++
++# This is normally unused
++# shellcheck disable=SC2034
++APP_BASE_NAME=${0##*/}
++# Discard cd standard output in case $CDPATH is set (https://github.com/gradle/gradle/issues/25036)
++APP_HOME=$( cd -P "${APP_HOME:-./}" > /dev/null && printf '%s\n' "$PWD" ) || exit
++
++# Use the maximum available, or set MAX_FD != -1 to use that value.
++MAX_FD=maximum
++
++warn () {
++    echo "$*"
++} >&2
++
++die () {
++    echo
++    echo "$*"
++    echo
++    exit 1
++} >&2
++
++# OS specific support (must be 'true' or 'false').
++cygwin=false
++msys=false
++darwin=false
++nonstop=false
++case "$( uname )" in                #(
++  CYGWIN* )         cygwin=true  ;; #(
++  Darwin* )         darwin=true  ;; #(
++  MSYS* | MINGW* )  msys=true    ;; #(
++  NONSTOP* )        nonstop=true ;;
++esac
++
++CLASSPATH="\\\"\\\""
++
++
++# Determine the Java command to use to start the JVM.
++if [ -n "$JAVA_HOME" ] ; then
++    if [ -x "$JAVA_HOME/jre/sh/java" ] ; then
++        # IBM's JDK on AIX uses strange locations for the executables
++        JAVACMD=$JAVA_HOME/jre/sh/java
++    else
++        JAVACMD=$JAVA_HOME/bin/java
++    fi
++    if [ ! -x "$JAVACMD" ] ; then
++        die "ERROR: JAVA_HOME is set to an invalid directory: $JAVA_HOME
++
++Please set the JAVA_HOME variable in your environment to match the
++location of your Java installation."
++    fi
++else
++    JAVACMD=java
++    if ! command -v java >/dev/null 2>&1
++    then
++        die "ERROR: JAVA_HOME is not set and no 'java' command could be found in your PATH.
++
++Please set the JAVA_HOME variable in your environment to match the
++location of your Java installation."
++    fi
++fi
++
++# Increase the maximum file descriptors if we can.
++if ! "$cygwin" && ! "$darwin" && ! "$nonstop" ; then
++    case $MAX_FD in #(
++      max*)
++        # In POSIX sh, ulimit -H is undefined. That's why the result is checked to see if it worked.
++        # shellcheck disable=SC2039,SC3045
++        MAX_FD=$( ulimit -H -n ) ||
++            warn "Could not query maximum file descriptor limit"
++    esac
++    case $MAX_FD in  #(
++      '' | soft) :;; #(
++      *)
++        # In POSIX sh, ulimit -n is undefined. That's why the result is checked to see if it worked.
++        # shellcheck disable=SC2039,SC3045
++        ulimit -n "$MAX_FD" ||
++            warn "Could not set maximum file descriptor limit to $MAX_FD"
++    esac
++fi
++
++# Collect all arguments for the java command, stacking in reverse order:
++#   * args from the command line
++#   * the main class name
++#   * -classpath
++#   * -D...appname settings
++#   * --module-path (only if needed)
++#   * DEFAULT_JVM_OPTS, JAVA_OPTS, and GRADLE_OPTS environment variables.
++
++# For Cygwin or MSYS, switch paths to Windows format before running java
++if "$cygwin" || "$msys" ; then
++    APP_HOME=$( cygpath --path --mixed "$APP_HOME" )
++    CLASSPATH=$( cygpath --path --mixed "$CLASSPATH" )
++
++    JAVACMD=$( cygpath --unix "$JAVACMD" )
++
++    # Now convert the arguments - kludge to limit ourselves to /bin/sh
++    for arg do
++        if
++            case $arg in                                #(
++              -*)   false ;;                            # don't mess with options #(
++              /?*)  t=${arg#/} t=/${t%%/*}              # looks like a POSIX filepath
++                    [ -e "$t" ] ;;                      #(
++              *)    false ;;
++            esac
++        then
++            arg=$( cygpath --path --ignore --mixed "$arg" )
++        fi
++        # Roll the args list around exactly as many times as the number of
++        # args, so each arg winds up back in the position where it started, but
++        # possibly modified.
++        #
++        # NB: a `for` loop captures its iteration list before it begins, so
++        # changing the positional parameters here affects neither the number of
++        # iterations, nor the values presented in `arg`.
++        shift                   # remove old arg
++        set -- "$@" "$arg"      # push replacement arg
++    done
++fi
++
++
++# Add default JVM options here. You can also use JAVA_OPTS and GRADLE_OPTS to pass JVM options to this script.
++DEFAULT_JVM_OPTS='"-Xmx64m" "-Xms64m"'
++
++# Collect all arguments for the java command:
++#   * DEFAULT_JVM_OPTS, JAVA_OPTS, and optsEnvironmentVar are not allowed to contain shell fragments,
++#     and any embedded shellness will be escaped.
++#   * For example: A user cannot expect ${Hostname} to be expanded, as it is an environment variable and will be
++#     treated as '${Hostname}' itself on the command line.
++
++set -- \
++        "-Dorg.gradle.appname=$APP_BASE_NAME" \
++        -classpath "$CLASSPATH" \
++        -jar "$APP_HOME/gradle/wrapper/gradle-wrapper.jar" \
++        "$@"
++
++# Stop when "xargs" is not available.
++if ! command -v xargs >/dev/null 2>&1
++then
++    die "xargs is not available"
++fi
++
++# Use "xargs" to parse quoted args.
++#
++# With -n1 it outputs one arg per line, with the quotes and backslashes removed.
++#
++# In Bash we could simply go:
++#
++#   readarray ARGS < <( xargs -n1 <<<"$var" ) &&
++#   set -- "${ARGS[@]}" "$@"
++#
++# but POSIX shell has neither arrays nor command substitution, so instead we
++# post-process each arg (as a line of input to sed) to backslash-escape any
++# character that might be a shell metacharacter, then use eval to reverse
++# that process (while maintaining the separation between arguments), and wrap
++# the whole thing up as a single "set" statement.
++#
++# This will of course break if any of these variables contains a newline or
++# an unmatched quote.
++#
++
++eval "set -- $(
++        printf '%s\n' "$DEFAULT_JVM_OPTS $JAVA_OPTS $GRADLE_OPTS" |
++        xargs -n1 |
++        sed ' s~[^-[:alnum:]+,./:=@_]~\\&~g; ' |
++        tr '\n' ' '
++    )" '"$@"'
++
++exec "$JAVACMD" "$@"
+diff --git a/gradlew.bat b/gradlew.bat
+new file mode 100644
+index 0000000..db3a6ac
+--- /dev/null
++++ b/gradlew.bat
+@@ -0,0 +1,94 @@
++@rem
++@rem Copyright 2015 the original author or authors.
++@rem
++@rem Licensed under the Apache License, Version 2.0 (the "License");
++@rem you may not use this file except in compliance with the License.
++@rem You may obtain a copy of the License at
++@rem
++@rem      https://www.apache.org/licenses/LICENSE-2.0
++@rem
++@rem Unless required by applicable law or agreed to in writing, software
++@rem distributed under the License is distributed on an "AS IS" BASIS,
++@rem WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++@rem See the License for the specific language governing permissions and
++@rem limitations under the License.
++@rem
++@rem SPDX-License-Identifier: Apache-2.0
++@rem
++
++@if "%DEBUG%"=="" @echo off
++@rem ##########################################################################
++@rem
++@rem  Gradle startup script for Windows
++@rem
++@rem ##########################################################################
++
++@rem Set local scope for the variables with windows NT shell
++if "%OS%"=="Windows_NT" setlocal
++
++set DIRNAME=%~dp0
++if "%DIRNAME%"=="" set DIRNAME=.
++@rem This is normally unused
++set APP_BASE_NAME=%~n0
++set APP_HOME=%DIRNAME%
++
++@rem Resolve any "." and ".." in APP_HOME to make it shorter.
++for %%i in ("%APP_HOME%") do set APP_HOME=%%~fi
++
++@rem Add default JVM options here. You can also use JAVA_OPTS and GRADLE_OPTS to pass JVM options to this script.
++set DEFAULT_JVM_OPTS="-Xmx64m" "-Xms64m"
++
++@rem Find java.exe
++if defined JAVA_HOME goto findJavaFromJavaHome
++
++set JAVA_EXE=java.exe
++%JAVA_EXE% -version >NUL 2>&1
++if %ERRORLEVEL% equ 0 goto execute
++
++echo. 1>&2
++echo ERROR: JAVA_HOME is not set and no 'java' command could be found in your PATH. 1>&2
++echo. 1>&2
++echo Please set the JAVA_HOME variable in your environment to match the 1>&2
++echo location of your Java installation. 1>&2
++
++goto fail
++
++:findJavaFromJavaHome
++set JAVA_HOME=%JAVA_HOME:"=%
++set JAVA_EXE=%JAVA_HOME%/bin/java.exe
++
++if exist "%JAVA_EXE%" goto execute
++
++echo. 1>&2
++echo ERROR: JAVA_HOME is set to an invalid directory: %JAVA_HOME% 1>&2
++echo. 1>&2
++echo Please set the JAVA_HOME variable in your environment to match the 1>&2
++echo location of your Java installation. 1>&2
++
++goto fail
++
++:execute
++@rem Setup the command line
++
++set CLASSPATH=
++
++
++@rem Execute Gradle
++"%JAVA_EXE%" %DEFAULT_JVM_OPTS% %JAVA_OPTS% %GRADLE_OPTS% "-Dorg.gradle.appname=%APP_BASE_NAME%" -classpath "%CLASSPATH%" -jar "%APP_HOME%\gradle\wrapper\gradle-wrapper.jar" %*
++
++:end
++@rem End local scope for the variables with windows NT shell
++if %ERRORLEVEL% equ 0 goto mainEnd
++
++:fail
++rem Set variable GRADLE_EXIT_CONSOLE if you need the _script_ return code instead of
++rem the _cmd.exe /c_ return code!
++set EXIT_CODE=%ERRORLEVEL%
++if %EXIT_CODE% equ 0 set EXIT_CODE=1
++if not ""=="%GRADLE_EXIT_CONSOLE%" exit %EXIT_CODE%
++exit /b %EXIT_CODE%
++
++:mainEnd
++if "%OS%"=="Windows_NT" endlocal
++
++:omega
+diff --git a/settings.gradle.kts b/settings.gradle.kts
+index 09b7408..fc27335 100644
+--- a/settings.gradle.kts
++++ b/settings.gradle.kts
+@@ -5,7 +5,6 @@ pluginManagement {
+         google()
+         mavenCentral()
+         gradlePluginPortal()
+-        maven("https://jitpack.io")
+     }
+ }
+ 
+@@ -14,7 +13,6 @@ dependencyResolutionManagement {
+     repositories {
+         google()
+         mavenCentral()
+-        maven("https://jitpack.io")
+     }
+ }
+ 

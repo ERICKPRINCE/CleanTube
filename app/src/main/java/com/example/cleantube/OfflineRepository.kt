@@ -2,14 +2,18 @@ package com.example.cleantube
 
 import android.content.Context
 import android.media.MediaMetadataRetriever
-import android.net.Uri
 import android.os.Environment
+import android.os.SystemClock
 import android.webkit.CookieManager
+import com.example.cleantube.diag.Counters
+import com.example.cleantube.diag.Diag
+import com.example.cleantube.diag.DiagInfo
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
-import com.yausername.youtubedl_android.YoutubeDL.UpdateChannel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -20,37 +24,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
-
-enum class QualityPreset(
-    val label: String,
-    val formatSelector: String,
-    val sortOrder: String,
-    val isAudioOnly: Boolean
-) {
-    HD_1080("1080p Full HD (MP4)", "bv*[height<=1080]+ba[ext=m4a]/b[height<=1080]", "res:1080,vcodec:h264,acodec:m4a", false),
-    HD_720("720p HD (MP4)", "bv*[height<=720]+ba[ext=m4a]/b[height<=720]", "res:720,vcodec:h264,acodec:m4a", false),
-    SD_360("360p Data Saver (MP4)", "bv*[height<=360]+ba[ext=m4a]/b[height<=360]", "res:360,vcodec:h264,acodec:m4a", false),
-    AUDIO("Audio Only (M4A)", "ba[ext=m4a]/ba", "abr,acodec:m4a", true)
-}
-
-data class OfflineItem(
-    val id: String,
-    var title: String,
-    var channel: String,
-    var sourceUrl: String,
-    var formatLabel: String,
-    var presetName: String,
-    var fileName: String,
-    var isAudioOnly: Boolean,
-    var isCompleted: Boolean,
-    var status: String,
-    var errorReason: String? = null,
-    var actualResolution: String? = null,
-    var actualSizeMb: String? = null,
-    var progressPercent: Int? = null,
-    var downloadedBytes: Long? = null,
-    var totalBytes: Long? = null
-)
 
 class OfflineRepository private constructor(private val context: Context) {
     private val directory = File(
@@ -70,36 +43,58 @@ class OfflineRepository private constructor(private val context: Context) {
     @Volatile
     private var initialized = false
 
+    /**
+     * Starts the download engine. It only works on files on the phone: yt-dlp is no longer updated here, so a download never
+     * waits for the network before it starts (the update is a button in Logs, see EngineUpdater).
+     */
     suspend fun initialize() = withContext(Dispatchers.IO) {
+        if (initialized) return@withContext
+        val asked = SystemClock.elapsedRealtime()
         initMutex.withLock {
-            if (initialized) return@withLock
+            if (initialized) {
+                val waited = SystemClock.elapsedRealtime() - asked
+                if (waited >= 200) Diag.i("engine", "a request waited $waited ms for yt-dlp to finish starting")
+                return@withLock
+            }
+            val started = SystemClock.elapsedRealtime()
             directory.mkdirs()
             recoverInterruptedItems()
-            YoutubeDL.getInstance().init(context.applicationContext)
-            FFmpeg.getInstance().init(context.applicationContext)
-            runCatching {
-                YoutubeDL.getInstance().updateYoutubeDL(
-                    context.applicationContext,
-                    UpdateChannel._NIGHTLY
-                )
-            }.onSuccess {
-                DiagnosticLog.info(context, "yt-dlp update completed: $it")
-            }.onFailure {
-                DiagnosticLog.error(context, "yt-dlp update failed; using bundled binary", it)
+            try {
+                YoutubeDL.getInstance().init(context.applicationContext)
+                FFmpeg.getInstance().init(context.applicationContext)
+            } catch (error: Throwable) {
+                Diag.e("engine", "yt-dlp could not start (after ${SystemClock.elapsedRealtime() - started} ms)", error)
+                throw error
             }
             initialized = true
+            val took = SystemClock.elapsedRealtime() - started
+            val version = EngineFiles.readVersion(EngineFiles.ytDlpFile(context.applicationContext.noBackupFilesDir))
+            Diag.i("engine", EngineLog.ready(version, took))
         }
     }
 
-    suspend fun enqueueDownload(rawUrl: String, pageTitle: String, preset: QualityPreset): OfflineItem =
+    /** An update replaces the yt-dlp file, so a download that is about to start waits until the update has finished (at most a minute). */
+    private suspend fun awaitEngineUpdate(id: String) {
+        if (!EngineUpdater.isRunning) return
+        val started = SystemClock.elapsedRealtime()
+        Diag.i("engine", "id=$id: waiting for the yt-dlp update to finish before starting")
+        while (EngineUpdater.isRunning && SystemClock.elapsedRealtime() - started < 60_000) delay(250)
+        Diag.i("engine", "id=$id: waited ${SystemClock.elapsedRealtime() - started} ms for the update")
+    }
+
+    /** Null when the address is not a single YouTube video; the reason is in the log, and the screen has already told the person. */
+    suspend fun enqueueDownload(rawUrl: String, pageTitle: String, preset: QualityPreset): OfflineItem? =
         withContext(Dispatchers.IO) {
+            val verdict = DownloadUrl.check(rawUrl)
+            logUrlVerdict("queue", verdict)
+            val cleanUrl = verdict.url ?: return@withContext null
             initialize()
             val id = "${System.currentTimeMillis()}-${System.nanoTime()}"
             val item = OfflineItem(
                 id = id,
                 title = pageTitle,
                 channel = "",
-                sourceUrl = normalizeYoutubeUrl(rawUrl),
+                sourceUrl = cleanUrl,
                 formatLabel = preset.label,
                 presetName = preset.name,
                 fileName = "$id.${if (preset.isAudioOnly) "m4a" else "mp4"}",
@@ -107,9 +102,19 @@ class OfflineRepository private constructor(private val context: Context) {
                 isCompleted = false,
                 status = "QUEUED"
             )
-            synchronized(lock) {
-                save(itemsLocked() + item)
-                publishItemsLocked()
+            // checked under the same lock that adds the entry, so two taps in quick succession cannot both get in
+            val duplicate = synchronized(lock) {
+                val existing = itemsLocked()
+                QueueRules.openDuplicate(existing, cleanUrl, preset.name) ?: run {
+                    save(existing + item)
+                    publishItemsLocked()
+                    null
+                }
+            }
+            if (duplicate != null) {
+                Diag.w("download", "refused (queue): ${QueueRules.logLine(duplicate)}")
+                Counters.inc("download.refused.duplicate")
+                return@withContext null
             }
             item
         }
@@ -135,6 +140,17 @@ class OfflineRepository private constructor(private val context: Context) {
                 }
                 return@withContext
             }
+        // the library file can be edited or damaged, so the address is checked again before yt-dlp sees it
+        val verdict = DownloadUrl.check(item.sourceUrl)
+        logUrlVerdict("start", verdict)
+        val cleanUrl = verdict.url ?: run {
+            updateItem(id) {
+                it.status = "FAILED"
+                it.errorReason = verdict.reason.take(140)
+            }
+            controls.remove(id)
+            return@withContext
+        }
         val parser = DownloadProgressParser()
         var cookieFile: File? = null
         try {
@@ -143,19 +159,23 @@ class OfflineRepository private constructor(private val context: Context) {
                 it.status = "DOWNLOADING"
                 it.errorReason = null
             }
+            awaitEngineUpdate(id)
             cookieFile = exportWebViewCookies()
-            val request = buildRequest(
-                item.sourceUrl,
-                File(directory, "$id.%(ext)s").absolutePath,
-                preset,
-                cookieFile
+            val options = DownloadOptions.build(
+                outputTemplate = File(directory, "$id.%(ext)s").absolutePath,
+                preset = preset,
+                cookieFile = cookieFile?.takeIf(File::exists)?.absolutePath,
+                userAgent = webViewUserAgent
             )
-            DiagnosticLog.info(context, "yt-dlp starting id=$id preset=${preset.name} url=${item.sourceUrl}")
+            val request = buildRequest(cleanUrl, options)
+            DiagnosticLog.info(context, "yt-dlp starting id=$id preset=${preset.name} url=$cleanUrl")
+            Diag.i("download", "id=$id: yt-dlp options ${DownloadOptions.describe(options)}")
             YoutubeDL.getInstance().execute(request, id) { percent, etaSeconds, line ->
                 if (controls.containsKey(id)) {
                     runCatching { YoutubeDL.getInstance().destroyProcessById(id) }
                 } else {
                     val progress = parser.parse(percent, etaSeconds, line.orEmpty())
+                    parser.takeNewSample()?.let { Diag.i("download", "progress line without a total size: $it") }
                     _downloadProgress.update { it + (id to progress) }
                 }
             }
@@ -167,7 +187,7 @@ class OfflineRepository private constructor(private val context: Context) {
                         ?.filter { it.name.startsWith("$id.") && !it.name.endsWith(".part") }
                         ?.maxByOrNull { it.lastModified() }
                         ?: error("yt-dlp completed without producing a media file")
-                    val mediaInfo = readMediaInfo(output, preset)
+                    val mediaInfo = readMediaInfoOrUnknown(output, preset)
                     synchronized(lock) {
                         when (controls.remove(id)) {
                             DownloadControl.PAUSE -> markPaused(id)
@@ -185,24 +205,42 @@ class OfflineRepository private constructor(private val context: Context) {
                             }
                         }
                     }
-                    DiagnosticLog.info(context, "yt-dlp completed id=$id file=${output.name}")
+                    DiagnosticLog.info(context, "yt-dlp completed id=$id file=${output.name} (${mediaInfo.first}, ${mediaInfo.second})")
                 }
             }
-        } catch (error: Exception) {
+        } catch (cancelled: CancellationException) {
+            // The service was stopped while this download waited to start (an engine update, a stop from Logs, Android reclaiming the
+            // service). The item is kept so it can be resumed, and the cancellation goes on.
+            when (controls.remove(id)) {
+                DownloadControl.CANCEL -> removeDownload(id)
+                else -> markPaused(id)
+            }
+            Diag.i("download", "id=$id: stopped with the service before it finished; kept as Paused")
+            throw cancelled
+        } catch (error: Throwable) {
             when (controls.remove(id)) {
                 DownloadControl.PAUSE -> markPaused(id)
                 DownloadControl.CANCEL -> removeDownload(id)
                 else -> {
+                    // the card gets one plain sentence; yt-dlp's own text goes to the log, redacted and cut short
+                    val report = DownloadErrors.classify(error.message, item.title)
                     updateItem(id) {
                         it.status = "FAILED"
-                        it.errorReason = error.message?.take(140) ?: "Download failed"
+                        it.errorReason = report.plain
                     }
+                    Counters.inc("download.failed.${report.kind.key}")
+                    Diag.e("download", DownloadErrors.logLine(id, report))
                     DiagnosticLog.error(context, "yt-dlp failed id=$id", error)
+                    if (report.kind == DownloadFailure.CERTIFICATE) logCertificateProblem(id)
                 }
             }
         } finally {
             cookieFile?.delete()
             _downloadProgress.update { it - id }
+            runCatching {
+                val stats = parser.stats()
+                if (stats.lines > 0) Diag.i("download", "id=$id: ${stats.summary()}")
+            }
         }
     }
 
@@ -329,25 +367,37 @@ class OfflineRepository private constructor(private val context: Context) {
 
     fun fileFor(item: OfflineItem): File = File(directory, item.fileName)
 
-    private fun buildRequest(
-        cleanUrl: String,
-        outputTemplate: String,
-        preset: QualityPreset,
-        cookieFile: File?
-    ) = YoutubeDLRequest(cleanUrl).apply {
-        addOption("--no-playlist")
-        addOption("--no-check-certificates")
-        addOption("-o", outputTemplate)
-        addOption("-f", preset.formatSelector)
-        addOption("-S", preset.sortOrder)
-        if (preset.isAudioOnly) addOption("-x").addOption("--audio-format", "m4a")
-        else addOption("--merge-output-format", "mp4")
-        cookieFile?.takeIf(File::exists)?.let { addOption("--cookies", it.absolutePath) }
-        webViewUserAgent.takeIf { it.isNotBlank() }?.let { addOption("--user-agent", it) }
+    /** A certificate failure is usually the network's doing (a VPN, a proxy, a sign-in page), so the log says which one was in use. */
+    private fun logCertificateProblem(id: String) {
+        runCatching {
+            val network = DiagInfo.networkState(context)
+            Diag.e(
+                "download",
+                "id=$id: yt-dlp could not verify a certificate; network ${network.kind}, validated ${network.validated}, " +
+                    "VPN ${network.vpn}. The HTTPS to YouTube line under Run checks shows the phone's own view of the same connection"
+            )
+        }
+    }
+
+    /**
+     * The options come from [DownloadOptions], which has no certificate bypass (removed in M05); a download that fails on a
+     * certificate is reported by the failure handler in the download function.
+     */
+    private fun buildRequest(cleanUrl: String, options: List<YtDlpOption>) = YoutubeDLRequest(cleanUrl).apply {
+        options.forEach { option ->
+            val value = option.value
+            if (value == null) addOption(option.name) else addOption(option.name, value)
+        }
+    }
+
+    /** Every address that is accepted or refused is logged with the reason; the log never holds the text that was refused. */
+    private fun logUrlVerdict(where: String, verdict: UrlVerdict) {
+        if (verdict.accepted) Diag.i("download", "address accepted ($where): ${verdict.reason}")
+        else Diag.w("download", "address refused ($where): ${verdict.reason}")
     }
 
     private fun readMediaInfo(file: File, preset: QualityPreset): Pair<String, String> {
-        val sizeMb = String.format(java.util.Locale.US, "%.1f MB", file.length() / (1024.0 * 1024.0))
+        val sizeMb = sizeText(file)
         if (preset.isAudioOnly) return "Audio (M4A)" to sizeMb
         val retriever = MediaMetadataRetriever()
         return try {
@@ -358,6 +408,55 @@ class OfflineRepository private constructor(private val context: Context) {
             else "$width x $height" to sizeMb
         } finally {
             retriever.release()
+        }
+    }
+
+    /** The picture size is a nicety for the card: a file yt-dlp finished is not failed because Android could not read its header. */
+    private fun readMediaInfoOrUnknown(file: File, preset: QualityPreset): Pair<String, String> =
+        try {
+            readMediaInfo(file, preset)
+        } catch (error: Exception) {
+            Diag.w("download", "could not read the picture size of a finished file; the card shows Unknown", error)
+            Counters.inc("download.mediainfo.failed")
+            "Unknown" to sizeText(file)
+        }
+
+    private fun sizeText(file: File): String = String.format(java.util.Locale.US, "%.1f MB", file.length() / (1024.0 * 1024.0))
+
+    /**
+     * The download service's last resort. [downloadItem] handles every failure it expects, so anything that reaches the service is a
+     * bug or a rare Android error. The item ends as Failed instead of staying Downloading; the service logs the exception itself.
+     */
+    fun failAfterCrash(id: String, error: Throwable) {
+        controls.remove(id)
+        _downloadProgress.update { it - id }
+        Counters.inc("download.failed.${DownloadFailure.INTERNAL.key}")
+        runCatching {
+            updateItem(id) {
+                if (it.status == "DOWNLOADING" || it.status == "QUEUED") {
+                    it.status = "FAILED"
+                    it.errorReason = DownloadFailure.INTERNAL.plain
+                }
+            }
+        }.onFailure { Diag.e("download", "id=$id: could not mark the item as failed (${error.javaClass.simpleName} came first)", it) }
+    }
+
+    /** Items that were waiting behind the running download when the service went away: Paused now (resumable), not Queued until the next launch. */
+    fun pauseWaiting(ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        synchronized(lock) {
+            val values = itemsLocked().toMutableList()
+            var changed = false
+            values.forEach {
+                if (it.id in ids && it.status == "QUEUED") {
+                    it.status = "PAUSED"
+                    changed = true
+                }
+            }
+            if (changed) {
+                save(values)
+                publishItemsLocked()
+            }
         }
     }
 
@@ -375,19 +474,6 @@ class OfflineRepository private constructor(private val context: Context) {
             }
         }
         return file
-    }
-
-    fun normalizeYoutubeUrl(rawUrl: String): String {
-        val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return rawUrl
-        val host = uri.host.orEmpty().lowercase()
-        val id = when {
-            host.contains("youtu.be") -> uri.pathSegments.lastOrNull()
-            uri.getQueryParameter("v").orEmpty().isNotBlank() -> uri.getQueryParameter("v")
-            uri.pathSegments.firstOrNull() in listOf("shorts", "embed") ->
-                uri.pathSegments.getOrNull(1)
-            else -> null
-        }
-        return if (!id.isNullOrBlank()) "https://www.youtube.com/watch?v=${Uri.encode(id)}" else rawUrl
     }
 
     private fun save(values: List<OfflineItem>) {

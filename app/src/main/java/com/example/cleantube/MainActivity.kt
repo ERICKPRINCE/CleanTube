@@ -15,11 +15,15 @@ import android.net.NetworkCapabilities
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Rational
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -47,6 +51,14 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.media3.common.Player
+import com.example.cleantube.diag.AudioSampler
+import com.example.cleantube.diag.Diag
+import com.example.cleantube.diag.DiagActions
+import com.example.cleantube.diag.DiagnosticsDialog
+import com.example.cleantube.diag.EventBudget
+import com.example.cleantube.diag.MemorySampler
+import com.example.cleantube.diag.PlaybackDiag
+import com.example.cleantube.diag.WebDiag
 import kotlinx.coroutines.launch
 import java.io.ByteArrayInputStream
 
@@ -92,6 +104,13 @@ class MainActivity : AppCompatActivity() {
     private var pipSourceRect: Rect? = null
     private var webVideoBounds: RectF? = null
     private var webVideoAspectRatio = 16f / 9f
+    // read by the page's bridge thread as well as the main thread
+    @Volatile
+    private var screenStarted = false
+    private var pendingWebPageUrl: String? = null
+    private var recoveryStartedAt = 0L
+    private val webReloadLimiter = ReloadLimiter()
+    private val mediaEventBudget = EventBudget(max = 40, windowMs = 60_000L)
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -106,7 +125,7 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.BLACK)
             visibility = View.GONE
         }
-        webView = BackgroundWebView(this) { !isFinishing && !isDestroyed }
+        webView = createWebView()
         contentContainer = FrameLayout(this)
         rootContainer = FrameLayout(this).apply {
             addView(contentContainer, FrameLayout.LayoutParams(-1, -1).apply {
@@ -138,125 +157,20 @@ class MainActivity : AppCompatActivity() {
         ViewCompat.requestApplyInsets(rootContainer)
         addOfflineControls()
 
-        webView.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            mediaPlaybackRequiresUserGesture = false
-            cacheMode = WebSettings.LOAD_DEFAULT
-        }
         offlineRepository.webViewUserAgent = webView.settings.userAgentString
         lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             runCatching { offlineRepository.initialize() }
                 .onFailure { DiagnosticLog.error(this@MainActivity, "yt-dlp initialization failed", it) }
         }
-        webView.addJavascriptInterface(CleanTubeBridge(), "CleanTubeBridge")
         CookieManager.getInstance().setAcceptCookie(true)
-        webView.webViewClient = object : WebViewClient() {
-            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
-                super.onPageStarted(view, url, favicon)
-                playbackState.browserPlaying = false
-                webVideoBounds = null
-                webVideoAspectRatio = 16f / 9f
-                updatePictureInPictureParams()
-                updateCurrentPage(url)
-                view.evaluateJavascript(CLEANUP_SCRIPT, null)
-            }
-
-            override fun onPageFinished(view: WebView, url: String) {
-                super.onPageFinished(view, url)
-                updateCurrentPage(url)
-                view.evaluateJavascript(CLEANUP_SCRIPT, null)
-            }
-
-            override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
-                super.doUpdateVisitedHistory(view, url, isReload)
-                updateCurrentPage(url.orEmpty())
-            }
-
-            override fun onReceivedError(
-                view: WebView,
-                request: WebResourceRequest,
-                error: android.webkit.WebResourceError
-            ) {
-                super.onReceivedError(view, request, error)
-                DiagnosticLog.error(
-                    this@MainActivity,
-                    "WebView error ${error.errorCode}: ${error.description} url=${request.url}"
-                )
-                if (
-                    request.isForMainFrame && !isOnline() &&
-                    AppNavigationState.shouldOpenOfflineLibraryOnNetworkLoss(
-                        navigationState.destination,
-                        isVideoPlaying,
-                        isFullscreen,
-                        pipUiActive || isInPictureInPictureMode
-                    )
-                ) showOfflineLibrary()
-            }
-
-            override fun shouldInterceptRequest(
-                view: WebView,
-                request: WebResourceRequest
-            ): WebResourceResponse? {
-                val url = request.url.toString().lowercase()
-                val blockedHost = listOf(
-                    "doubleclick.net",
-                    "googlesyndication.com",
-                    "googleadservices.com"
-                ).any(url::contains)
-                val blockedPath = listOf(
-                    "/pagead/",
-                    "/api/stats/ads",
-                    "/ptracking",
-                    "/get_midroll_info"
-                ).any(url::contains)
-                return if (blockedHost || blockedPath) {
-                    WebResourceResponse(
-                        "text/plain",
-                        "UTF-8",
-                        200,
-                        "OK",
-                        emptyMap(),
-                        ByteArrayInputStream(ByteArray(0))
-                    )
-                } else {
-                    super.shouldInterceptRequest(view, request)
-                }
-            }
-        }
-        webView.webChromeClient = object : WebChromeClient() {
-            override fun onShowCustomView(view: View, callback: CustomViewCallback) {
-                if (customView != null) {
-                    callback.onCustomViewHidden()
-                    return
-                }
-                customView = view
-                customViewCallback = callback
-                fullscreenContainer.addView(
-                    view,
-                    ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                )
-                fullscreenContainer.visibility = View.VISIBLE
-                webView.visibility = View.GONE
-                enterFullscreen()
-            }
-
-            override fun onHideCustomView() {
-                hideCustomView()
-            }
-        }
+        DiagActions.crashWebProcess = ::scheduleWebProcessCrash
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 handleAppBack()
             }
         })
-        if (savedInstanceState == null) {
-            webView.loadUrl("https://m.youtube.com")
-        } else {
-            webView.restoreState(savedInstanceState)
+        if (savedInstanceState == null || webView.restoreState(savedInstanceState) == null) {
+            webView.loadUrl(WebRecovery.START_URL)
         }
         restoreNavigation(savedInstanceState)
         requestNotificationPermission()
@@ -277,24 +191,44 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        ContextCompat.startForegroundService(
-            this,
-            Intent(this, AudioKeepAliveService::class.java)
-        )
+        screenStarted = true
+        startAudioKeepAlive("onStart")
+        loadPendingWebPage()
+        if (isVideoPlaying) logPlaybackStateSoon("back on screen", 500L)
+    }
+
+    /** Starts the keep-alive service. Android 12 and later can refuse that from the background; a refusal must not crash the app. */
+    private fun startAudioKeepAlive(reason: String) {
+        try {
+            ContextCompat.startForegroundService(this, Intent(this, AudioKeepAliveService::class.java))
+        } catch (e: RuntimeException) {
+            Diag.e("service", "could not start the audio service ($reason)", e)
+        }
     }
 
     override fun onStop() {
         super.onStop()
-        if (pipUiActive && !isChangingConfigurations) {
-            offlinePlayer?.pause()
-            pauseWebPlayback()
-            setPipPresentation(false)
+        screenStarted = false
+        val screenOn = isScreenOn()
+        val playingWhenLeft = isVideoPlaying || offlinePlayer?.isPlaying == true
+        Diag.i("playback", "screen stopped: " + playbackSummary() + ", picture-in-picture window: " + isInPictureInPictureMode + ", screen on: " + screenOn)
+        // Leaving the app must not silence it: only a closed floating window (screen on) pauses the video
+        when (LeavePolicy.onStop(pipUiActive, isChangingConfigurations, isInPictureInPictureMode, screenOn)) {
+            StopAction.PAUSE_AND_RESET -> {
+                Diag.i("playback", "the picture-in-picture window was closed: pausing the video")
+                offlinePlayer?.pause()
+                pauseWebPlayback()
+                setPipPresentation(false)
+            }
+            StopAction.RESET_ONLY -> setPipPresentation(false)
+            StopAction.NOTHING -> {}
+        }
+        if (playingWhenLeft && !isFinishing) {
+            logPlaybackStateSoon("2 s after leaving", 2_000L)
+            logPlaybackStateSoon("12 s after leaving", 12_000L)
         }
         if (!isFinishing) {
-            ContextCompat.startForegroundService(
-                this,
-                Intent(this, AudioKeepAliveService::class.java)
-            )
+            startAudioKeepAlive("onStop")
         } else {
             stopService(Intent(this, AudioKeepAliveService::class.java))
         }
@@ -302,6 +236,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        Diag.i("playback", "leaving the app: " + playbackSummary())
         if (!canEnterPictureInPicture()) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             preparePictureInPicture()
@@ -333,22 +268,22 @@ class MainActivity : AppCompatActivity() {
     @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
     override fun onPictureInPictureUiStateChanged(pipState: PictureInPictureUiState) {
         super.onPictureInPictureUiStateChanged(pipState)
-        if (pipState.isTransitioningToPip) preparePictureInPicture()
+        if (pipState.isTransitioningToPip && canEnterPictureInPicture()) preparePictureInPicture()
     }
 
     private fun handleAppBack() {
-        when (navigationState.backAction(isFullscreen, webView.canGoBack(), canEnterPictureInPicture())) {
-            BackAction.ENTER_PICTURE_IN_PICTURE -> {
-                if (!requestPictureInPicture()) {
-                    Toast.makeText(this, R.string.player_pip_unavailable, Toast.LENGTH_SHORT).show()
-                }
-            }
+        val action = navigationState.backAction(
+            isFullscreen, webView.canGoBack(), AppNavigationState.isVideoPage(currentPageUrl)
+        )
+        Diag.i("playback", "Back pressed: " + action.name + ", " + playbackSummary())
+        when (action) {
             BackAction.EXIT_FULLSCREEN -> {
                 if (customView != null) hideCustomView() else exitFullscreen()
             }
             BackAction.CLOSE_OFFLINE_PLAYER -> showOfflineLibrary()
             BackAction.SHOW_BROWSER -> showDestination(AppDestination.BROWSER)
             BackAction.WEB_HISTORY -> webView.goBack()
+            BackAction.LOAD_START_PAGE -> webView.loadUrl(WebRecovery.START_URL)
             BackAction.FINISH -> finish()
         }
     }
@@ -358,7 +293,39 @@ class MainActivity : AppCompatActivity() {
             packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
 
     private fun canEnterPictureInPicture(): Boolean =
-        supportsPictureInPicture() && isVideoPlaying && !isFinishing && !isDestroyed
+        supportsPictureInPicture() && !isFinishing && !isDestroyed &&
+            playbackState.canEnterPictureInPicture(navigationState.destination, WEB_PICTURE_IN_PICTURE)
+
+    private fun isScreenOn(): Boolean =
+        getSystemService(PowerManager::class.java)?.isInteractive ?: true
+
+    /** One short line about what is playing and what the Back and Home buttons would do, for the event log. */
+    private fun playbackSummary(): String {
+        val destination = navigationState.destination.name
+        val offline = offlinePlayer?.isPlaying == true
+        val picture = canEnterPictureInPicture()
+        return "destination " + destination + ", video playing " + isVideoPlaying + ", offline player playing " + offline +
+            ", fullscreen " + isFullscreen + ", picture-in-picture allowed " + picture
+    }
+
+    /** After [delayMs], writes what Android says about sound and what the page's video says about itself. */
+    private fun logPlaybackStateSoon(label: String, delayMs: Long) {
+        rootContainer.postDelayed({
+            if (isDestroyed) return@postDelayed
+            AudioSampler.snapshot(this, "audio $label")
+            logPageVideoState(label)
+        }, delayMs)
+    }
+
+    private fun logPageVideoState(label: String) {
+        try {
+            webView.evaluateJavascript(VIDEO_STATE_SCRIPT) { value ->
+                Diag.i("playback", "page video " + label + ": " + PlaybackDiag.cleanDetail(value))
+            }
+        } catch (e: RuntimeException) {
+            Diag.w("playback", "could not read the page video ($label)", e)
+        }
+    }
 
     private fun requestPictureInPicture(): Boolean {
         if (isInPictureInPictureMode || pipUiActive) return true
@@ -482,6 +449,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        DiagActions.crashWebProcess = null
         hideCustomView()
         unregisterNetworkListener()
         releaseOfflinePlayer()
@@ -512,26 +480,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showDiagnostics() {
-        val content = android.widget.TextView(this).apply {
-            text = DiagnosticLog.read(this@MainActivity).ifBlank { "No diagnostics recorded yet." }
-            setTextIsSelectable(true)
-            setPadding(24, 16, 24, 16)
-            typeface = android.graphics.Typeface.MONOSPACE
-            textSize = 12f
-        }
-        val scroll = android.widget.ScrollView(this).apply { addView(content) }
-        android.app.AlertDialog.Builder(this)
-            .setTitle("CleanTube diagnostics")
-            .setView(scroll)
-            .setPositiveButton("Close", null)
-            .setNeutralButton("Copy") { _, _ ->
-                val clipboard = getSystemService(android.content.ClipboardManager::class.java)
-                clipboard.setPrimaryClip(
-                    android.content.ClipData.newPlainText("CleanTube diagnostics", content.text)
-                )
-                Toast.makeText(this, "Diagnostics copied", Toast.LENGTH_SHORT).show()
-            }
-            .show()
+        DiagnosticsDialog.show(this)
     }
 
     private fun updateCurrentPage(url: String) {
@@ -540,18 +489,26 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startDownloadFlow(rawUrl: String) {
-        val targetUrl = offlineRepository.normalizeYoutubeUrl(rawUrl.ifBlank { currentPageUrl })
-        DiagnosticLog.info(this, "Download requested for $targetUrl")
-        if (targetUrl.isBlank()) {
-            DiagnosticLog.error(this, "Download rejected because target URL is blank")
-            Toast.makeText(this, "No video page is open", Toast.LENGTH_SHORT).show()
+        val verdict = DownloadUrl.check(rawUrl.ifBlank { currentPageUrl })
+        val targetUrl = verdict.url
+        if (targetUrl == null) {
+            Diag.w("download", "address refused (tap): ${verdict.reason}")
+            Toast.makeText(this, verdict.reason, Toast.LENGTH_LONG).show()
             return
         }
+        Diag.i("download", "address accepted (tap): ${verdict.reason}")
         val labels = QualityPreset.values().map { it.label }.toTypedArray()
         android.app.AlertDialog.Builder(this)
             .setTitle("Choose download quality")
             .setItems(labels) { _, which ->
                 val preset = QualityPreset.values()[which]
+                // already queued, running or paused at this quality: say so instead of adding it a second time
+                val duplicate = QueueRules.openDuplicate(offlineRepository.itemsFlow.value, targetUrl, preset.name)
+                if (duplicate != null) {
+                    Diag.w("download", "refused (tap): ${QueueRules.logLine(duplicate)}")
+                    Toast.makeText(this, QueueRules.message(duplicate), Toast.LENGTH_LONG).show()
+                    return@setItems
+                }
                 OfflineDownloadService.enqueue(
                     this,
                     targetUrl,
@@ -629,6 +586,7 @@ class MainActivity : AppCompatActivity() {
         when (destination) {
             AppDestination.BROWSER -> {
                 webView.visibility = View.VISIBLE
+                loadPendingWebPage()
                 if (::offlineLibraryView.isInitialized) offlineLibraryView.visibility = View.GONE
                 offlinePlayerScreen?.visibility = View.GONE
             }
@@ -651,8 +609,7 @@ class MainActivity : AppCompatActivity() {
     private fun updateNavigationBar() {
         if (!::navigationBar.isInitialized) return
         val browser = navigationState.destination == AppDestination.BROWSER && customView == null
-        val showSave = browser &&
-            (currentPageUrl.contains("/watch") || currentPageUrl.contains("/shorts/"))
+        val showSave = browser && AppNavigationState.isVideoPage(currentPageUrl)
         saveButton.visibility = if (showSave) View.VISIBLE else View.GONE
         navigationBar.visibility = if (isFullscreen || pipUiActive || isInPictureInPictureMode) View.GONE else View.VISIBLE
         val home = navigationBar.findViewById<TextView>(R.id.navigation_home)
@@ -725,7 +682,7 @@ class MainActivity : AppCompatActivity() {
         }
         contentContainer.addView(offlinePlayerScreen, FrameLayout.LayoutParams(-1, -1))
         showDestination(AppDestination.OFFLINE_PLAYER)
-        ContextCompat.startForegroundService(this, Intent(this, AudioKeepAliveService::class.java))
+        startAudioKeepAlive("offline player")
     }
 
     private fun releaseOfflinePlayer() {
@@ -816,6 +773,209 @@ class MainActivity : AppCompatActivity() {
         networkCallback = null
     }
 
+    /** Builds a WebView with every setting, client and bridge the app needs. Used at start and again after the web process is lost. */
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createWebView(): BackgroundWebView {
+        val created = BackgroundWebView(this) { !isFinishing && !isDestroyed }
+        created.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            mediaPlaybackRequiresUserGesture = false
+            cacheMode = WebSettings.LOAD_DEFAULT
+        }
+        created.addJavascriptInterface(CleanTubeBridge(), "CleanTubeBridge")
+        created.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                WebDiag.page("started", url)
+                playbackState.browserPlaying = false
+                webVideoBounds = null
+                webVideoAspectRatio = 16f / 9f
+                updatePictureInPictureParams()
+                updateCurrentPage(url)
+                view.evaluateJavascript(CLEANUP_SCRIPT, null)
+            }
+
+            override fun onPageFinished(view: WebView, url: String) {
+                super.onPageFinished(view, url)
+                WebDiag.page("finished", url)
+                if (recoveryStartedAt != 0L) {
+                    Diag.i("web", "page back ${SystemClock.elapsedRealtime() - recoveryStartedAt} ms after the web process was lost")
+                    recoveryStartedAt = 0L
+                }
+                updateCurrentPage(url)
+                view.evaluateJavascript(CLEANUP_SCRIPT, null)
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                if (url != null && url != currentPageUrl) WebDiag.page("navigated", url)
+                updateCurrentPage(url.orEmpty())
+            }
+
+            override fun onReceivedError(
+                view: WebView,
+                request: WebResourceRequest,
+                error: android.webkit.WebResourceError
+            ) {
+                super.onReceivedError(view, request, error)
+                WebDiag.loadError(error.errorCode, error.description?.toString(), request.url.toString(), request.isForMainFrame)
+                if (
+                    request.isForMainFrame && !isOnline() &&
+                    AppNavigationState.shouldOpenOfflineLibraryOnNetworkLoss(
+                        navigationState.destination,
+                        isVideoPlaying,
+                        isFullscreen,
+                        pipUiActive || isInPictureInPictureMode
+                    )
+                ) showOfflineLibrary()
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView,
+                request: WebResourceRequest,
+                errorResponse: WebResourceResponse
+            ) {
+                super.onReceivedHttpError(view, request, errorResponse)
+                WebDiag.httpError(errorResponse.statusCode, request.method, request.url.toString(), request.isForMainFrame)
+            }
+
+            @RequiresApi(Build.VERSION_CODES.O)
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                // Returning true says "handled". Without it Android ends the whole app when the web page's process is ended.
+                try {
+                    handleWebProcessGone(view, detail.didCrash(), detail.rendererPriorityAtExit())
+                } catch (t: Throwable) {
+                    Diag.e("web", "recovering from the lost web process failed", t)
+                }
+                return true
+            }
+
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest
+            ): WebResourceResponse? {
+                val url = request.url.toString().lowercase()
+                val blockedHost = listOf(
+                    "doubleclick.net",
+                    "googlesyndication.com",
+                    "googleadservices.com"
+                ).any(url::contains)
+                val blockedPath = listOf(
+                    "/pagead/",
+                    "/api/stats/ads",
+                    "/ptracking",
+                    "/get_midroll_info"
+                ).any(url::contains)
+                return if (blockedHost || blockedPath) {
+                    WebResourceResponse(
+                        "text/plain",
+                        "UTF-8",
+                        200,
+                        "OK",
+                        emptyMap(),
+                        ByteArrayInputStream(ByteArray(0))
+                    )
+                } else {
+                    super.shouldInterceptRequest(view, request)
+                }
+            }
+        }
+        created.webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
+                WebDiag.console(
+                    consoleMessage.messageLevel().name,
+                    consoleMessage.message(),
+                    consoleMessage.sourceId(),
+                    consoleMessage.lineNumber()
+                )
+                return super.onConsoleMessage(consoleMessage)
+            }
+
+            override fun onShowCustomView(view: View, callback: CustomViewCallback) {
+                if (customView != null) {
+                    callback.onCustomViewHidden()
+                    return
+                }
+                customView = view
+                customViewCallback = callback
+                fullscreenContainer.addView(
+                    view,
+                    ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+                fullscreenContainer.visibility = View.VISIBLE
+                webView.visibility = View.GONE
+                enterFullscreen()
+            }
+
+            override fun onHideCustomView() {
+                hideCustomView()
+            }
+        }
+        return created
+    }
+
+    /**
+     * The WebView's own process is gone: Android ended it for memory, or it crashed. A WebView in that state cannot be used,
+     * and an app that does not handle it is ended by Android too (the reports show that in the background). So the dead view
+     * is thrown away, a fresh one takes its place, and the page loads again once it can be seen.
+     */
+    private fun handleWebProcessGone(gone: WebView, didCrash: Boolean, priorityAtExit: Int) {
+        WebDiag.processGone(didCrash, priorityAtExit, screenStarted)
+        MemorySampler.snapshot(this, "web process lost")
+        if (gone !== webView) return // a view that was already replaced
+        playbackState.browserPlaying = false
+        webVideoBounds = null
+        webVideoAspectRatio = 16f / 9f
+        if (customView != null) runCatching { hideCustomView() }
+        val visibility = gone.visibility
+        contentContainer.removeView(gone)
+        runCatching { gone.destroy() }
+        val replacement = createWebView()
+        replacement.visibility = visibility
+        contentContainer.addView(replacement, 0, FrameLayout.LayoutParams(-1, -1))
+        webView = replacement
+        pendingWebPageUrl = WebRecovery.reloadUrl(currentPageUrl)
+        if (screenStarted) loadPendingWebPage() else stopAudioServiceIfIdle()
+    }
+
+    /** Loads the page again after a lost web process, once it can be seen: the app is on screen and the browser is the open screen. */
+    private fun loadPendingWebPage() {
+        val url = pendingWebPageUrl ?: return
+        if (!screenStarted || navigationState.destination != AppDestination.BROWSER) return
+        val now = SystemClock.elapsedRealtime()
+        if (!webReloadLimiter.tryReload(now)) {
+            Diag.e("web", "the web page's process was lost three times in two minutes; not loading it again for now")
+            Toast.makeText(this, R.string.web_stopped_repeatedly, Toast.LENGTH_LONG).show()
+            return
+        }
+        pendingWebPageUrl = null
+        recoveryStartedAt = now
+        Diag.i("web", "loading the page again after the web process was lost")
+        webView.loadUrl(url)
+    }
+
+    /** With no web page there is nothing for the keep-alive service to keep alive, unless the offline player is playing. */
+    private fun stopAudioServiceIfIdle() {
+        if (offlinePlayer?.isPlaying == true) return
+        Diag.i("service", "web page process lost with the app in the background: stopping the audio service")
+        stopService(Intent(this, AudioKeepAliveService::class.java))
+    }
+
+    /** Debug tool: ends the web page's process after 10 seconds, which leaves time to press Home first. Opening this address makes Chromium crash it. */
+    private fun scheduleWebProcessCrash(): String {
+        Diag.w("tool", "web page process crash requested: it happens in 10 seconds")
+        rootContainer.postDelayed({
+            if (isDestroyed) return@postDelayed
+            Diag.w("tool", "ending the web page's process now")
+            webView.loadUrl("chrome://crash")
+        }, 10_000L)
+        return "In 10 seconds the web page's process ends. Stay on screen to watch the page load again, or press Home and come back after a minute."
+    }
+
     private fun hideCustomView() {
         val callback = customViewCallback
         customView?.let(fullscreenContainer::removeView)
@@ -845,6 +1005,7 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
                 playbackState.browserPlaying = playing
+                Diag.i("playback", "browser video playing: " + playing)
                 updatePictureInPictureParams()
             }
         }
@@ -881,12 +1042,34 @@ class MainActivity : AppCompatActivity() {
         fun onUrlChanged(url: String) {
             runOnUiThread { updateCurrentPage(url) }
         }
+
+        /** True while the app's screen is stopped: the page uses it to tell a change it should not undo from one the person made. */
+        @JavascriptInterface
+        @Keep
+        fun isAppInBackground(): Boolean = !screenStarted
+
+        /** What the page's video did, for the event log. Counted and cleaned before it is written: the page is not trusted with the log. */
+        @JavascriptInterface
+        @Keep
+        fun onMediaEvent(kind: String, detail: String) {
+            if (!mediaEventBudget.tryTake(SystemClock.elapsedRealtime())) return
+            val line = PlaybackDiag.mediaEventLine(kind, detail) ?: return
+            Diag.i("playback", line)
+        }
     }
 
     companion object {
         private const val STATE_DESTINATION = "app_destination"
         private const val STATE_OFFLINE_ITEM_ID = "offline_item_id"
         private const val STATE_OFFLINE_POSITION = "offline_position"
+
+        /** The floating window for a video inside the YouTube page did not work on the phone (12 Dec); false keeps it off. */
+        private const val WEB_PICTURE_IN_PICTURE = false
+
+        private const val VIDEO_STATE_SCRIPT =
+            "(function(){var v=document.querySelector('video');if(!v)return 'no video';" +
+                "return 'paused='+v.paused+' muted='+v.muted+' volume='+v.volume.toFixed(2)+" +
+                "' t='+v.currentTime.toFixed(1)+' ready='+v.readyState;})()"
 
         private val CLEANUP_SCRIPT = """
             (() => {
@@ -929,6 +1112,29 @@ class MainActivity : AppCompatActivity() {
               const recordUserTap = () => { lastUserTap = Date.now(); };
               window.addEventListener('pointerdown', recordUserTap, true);
               window.addEventListener('touchstart', recordUserTap, true);
+              const appInBackground = () => {
+                try { return Boolean(window.CleanTubeBridge && window.CleanTubeBridge.isAppInBackground()); } catch (_) { return false; }
+              };
+              let mediaReports = [];
+              const reportMedia = (kind, video) => {
+                try {
+                  const now = Date.now();
+                  mediaReports = mediaReports.filter(time => now - time < 60000);
+                  if (mediaReports.length >= 30) return;
+                  mediaReports.push(now);
+                  window.CleanTubeBridge?.onMediaEvent(kind, 't=' + video.currentTime.toFixed(1) + ' muted=' + video.muted +
+                    ' volume=' + video.volume.toFixed(2) + ' ready=' + video.readyState + ' net=' + video.networkState +
+                    ' app=' + (appInBackground() ? 'background' : 'screen'));
+                } catch (_) {}
+              };
+              let guardActions = [];
+              const guardMayAct = () => {
+                const now = Date.now();
+                guardActions = guardActions.filter(time => now - time < 30000);
+                if (guardActions.length >= 3) return false;
+                guardActions.push(now);
+                return true;
+              };
               const playingVideo = () => Array.from(document.querySelectorAll('video'))
                 .find(video => !video.paused && !video.ended);
               let lastReportedPlaying;
@@ -956,9 +1162,22 @@ class MainActivity : AppCompatActivity() {
               const attachVideo = video => {
                 if (video.__cleanTubePlaybackAttached) return;
                 video.__cleanTubePlaybackAttached = true;
-                ['play', 'playing', 'pause', 'ended', 'emptied', 'loadedmetadata', 'resize'].forEach(eventName => {
+                ['play', 'playing', 'pause', 'ended', 'emptied', 'loadedmetadata', 'resize', 'volumechange', 'error', 'stalled'].forEach(eventName => {
                   video.addEventListener(eventName, () => {
                     reportPlaybackState(video);
+                    if (['play', 'pause', 'ended', 'volumechange', 'error', 'stalled'].includes(eventName)) reportMedia(eventName, video);
+                    // a volume the person just set is the one to keep; a mute the page sets on its own while the app is left is undone
+                    if (eventName === 'volumechange' && Date.now() - lastUserTap < 1500) {
+                      transitionAudio.set(video, { muted: video.muted, volume: video.volume });
+                    }
+                    if (eventName === 'volumechange' && appInBackground() && Date.now() - lastUserTap > 1500) {
+                      const saved = transitionAudio.get(video);
+                      if (saved && !saved.muted && saved.volume > 0 && (video.muted || video.volume === 0) && guardMayAct()) {
+                        reportMedia('guard-volume', video);
+                        video.muted = false;
+                        video.volume = saved.volume;
+                      }
+                    }
                     if (eventName === 'playing') {
                       transitionAudio.set(video, { muted: video.muted, volume: video.volume });
                     }
@@ -967,6 +1186,7 @@ class MainActivity : AppCompatActivity() {
                       Date.now() - lastUserTap > 1000 &&
                       Date.now() - lastFocusLoss < 1500
                     ) {
+                      reportMedia('guard-resume', video);
                       const audio = transitionAudio.get(video);
                       if (audio && !audio.muted) {
                         video.muted = false;

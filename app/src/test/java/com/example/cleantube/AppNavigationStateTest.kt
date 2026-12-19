@@ -7,12 +7,31 @@ import org.junit.Test
 
 class AppNavigationStateTest {
     @Test
-    fun backMinimizesPlayingVideoBeforeFullscreenOrNavigation() {
-        for (destination in listOf(AppDestination.BROWSER, AppDestination.OFFLINE_PLAYER)) {
-            val navigation = AppNavigationState(destination)
-            assertEquals(BackAction.ENTER_PICTURE_IN_PICTURE, navigation.backAction(true, true, true))
-            assertEquals(BackAction.ENTER_PICTURE_IN_PICTURE, navigation.backAction(false, true, true))
-        }
+    fun backNeverStartsPictureInPictureAndGoesBackOneStep() {
+        // a playing video no longer changes what Back does: it exits fullscreen, then goes back, then leaves
+        val browser = AppNavigationState(AppDestination.BROWSER)
+        assertEquals(BackAction.EXIT_FULLSCREEN, browser.backAction(isFullscreen = true, webCanGoBack = true, onVideoPage = true))
+        assertEquals(BackAction.WEB_HISTORY, browser.backAction(isFullscreen = false, webCanGoBack = true, onVideoPage = true))
+        val player = AppNavigationState(AppDestination.OFFLINE_PLAYER)
+        assertEquals(BackAction.EXIT_FULLSCREEN, player.backAction(isFullscreen = true, webCanGoBack = true, onVideoPage = true))
+        assertEquals(BackAction.CLOSE_OFFLINE_PLAYER, player.backAction(isFullscreen = false, webCanGoBack = true, onVideoPage = true))
+    }
+
+    @Test
+    fun backFromAVideoPageWithNoHistoryShowsTheStartPageInsteadOfLeaving() {
+        val browser = AppNavigationState(AppDestination.BROWSER)
+
+        assertEquals(BackAction.LOAD_START_PAGE, browser.backAction(isFullscreen = false, webCanGoBack = false, onVideoPage = true))
+        assertEquals(BackAction.FINISH, browser.backAction(isFullscreen = false, webCanGoBack = false, onVideoPage = false))
+    }
+
+    @Test
+    fun aVideoPageIsAWatchPageOrAShort() {
+        assertTrue(AppNavigationState.isVideoPage("https://m.youtube.com/watch?v=abc"))
+        assertTrue(AppNavigationState.isVideoPage("https://m.youtube.com/shorts/abc"))
+        assertFalse(AppNavigationState.isVideoPage("https://m.youtube.com/"))
+        assertFalse(AppNavigationState.isVideoPage("https://m.youtube.com/results?search_query=a"))
+        assertFalse(AppNavigationState.isVideoPage(""))
     }
 
     @Test

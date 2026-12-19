@@ -10,7 +10,9 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
+import com.example.cleantube.diag.Diag
 
 class AudioKeepAliveService : Service() {
     companion object {
@@ -23,39 +25,67 @@ class AudioKeepAliveService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        Diag.i("service", "audio service created")
+        ServiceStatus.shared.audioCreated()
         createNotificationChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        Diag.i("service", "audio service start command action=${intent?.action} startId=$startId flags=$flags")
         if (intent?.action == ACTION_STOP) {
+            Diag.i("service", "audio service stop requested")
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
 
-        acquireWakeLock()
-        val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        if (intent == null) {
+            // Android starts a sticky service again after its process was killed, with no intent. Nothing is playing any more,
+            // and an app in the background may not go foreground (the phone's first reports show that crash), so stop.
+            Diag.w("service", "audio service restarted by the system with no intent: stopping")
+            stopSelf(startId)
+            return START_NOT_STICKY
         }
-        return START_STICKY
+
+        val notification = buildNotification()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: RuntimeException) {
+            // Android 12 and later refuse this while the app is in the background (ForegroundServiceStartNotAllowedException).
+            // A service that cannot go foreground has no job, so it stops instead of taking the app down.
+            Diag.e("service", "Android refused startForeground; stopping the audio service", e)
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        Diag.i("service", "audio service: startForeground ok (media playback)")
+        acquireWakeLock()
+        // Not sticky: after a kill the player in the web page is gone, so a restarted service would only hold a wake lock.
+        return START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        val held = audioWakeLock?.isHeld == true
         audioWakeLock?.let { wakeLock ->
             if (wakeLock.isHeld) {
                 wakeLock.release()
             }
         }
         audioWakeLock = null
+        // how long the lock was held goes to the log, and Run checks warns about a lock that outlives the service
+        val heldMs = ServiceStatus.shared.audioWakeLockReleased(SystemClock.elapsedRealtime())
+        if (heldMs != null) Diag.i("service", "audio wake lock released after ${ServiceRules.duration(heldMs)}")
+        ServiceStatus.shared.audioDestroyed()
+        Diag.i("service", "audio service destroyed (wake lock was held: $held)")
         super.onDestroy()
     }
 
@@ -69,6 +99,8 @@ class AudioKeepAliveService : Service() {
             setReferenceCounted(false)
             acquire()
         }
+        ServiceStatus.shared.audioWakeLockAcquired(SystemClock.elapsedRealtime())
+        Diag.i("service", "audio wake lock acquired")
     }
 
     private fun buildNotification(): Notification {

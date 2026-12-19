@@ -1,0 +1,654 @@
+diff --git a/README.md b/README.md
+index bebd006..5fb9ae8 100644
+--- a/README.md
++++ b/README.md
+@@ -27,7 +27,7 @@ folder, wait for the sync, and press Run.
+ 
+ The debug build installs as **CleanTube debug** (`com.example.cleantube.debug`). It sits beside a release build or any
+ older installed copy and has its own sign-in, library and downloads. Its version name carries the milestone, for example
+-`1.9.0-m21-debug`; Settings > Apps shows it, and so does the title of the Diagnostics screen.
++`1.9.0-m05-debug`; Settings > Apps shows it, and so does the title of the Diagnostics screen.
+ 
+ **Install the debug build while testing milestones.** In Android Studio choose Build > Select Build Variant > `debug`
+ before Build > Build APK(s). The release build has the same app ID as an original CleanTube (so it cannot sit beside it),
+@@ -40,7 +40,8 @@ Every build records what happens inside the app and can export it as one text fi
+ - **Share report** builds the report and opens the share sheet, so the file can go to a chat or a cloud drive.
+ - **Save to Downloads** puts the same file in `Downloads/CleanTube/` (Android 10 and later). Attach it from the Files app.
+ - **Add a note** writes a sentence of yours into the report at that moment, for example "tapped Save, nothing happened".
+-- **Run checks** shows storage, network, battery limits, notifications, WebView, the log store and the download engine
++- **Run checks** shows storage, network, an HTTPS connection to YouTube (TLS version, certificate issuer and expiry, the
++  phone's clock against the server's), battery limits, notifications, WebView, the log store and the download engine
+   (which yt-dlp is installed and which JavaScript engine it found; this one takes a few seconds), and logs the result.
+ - **Debug tools** (debug build only) are a test crash, a six second freeze, a burst of 1,000 log lines, a process kill that
+   imitates Android's low-memory kill, and a crash of the web page's own process (10 seconds after you tap it, so there is
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 2561776..c3ad068 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -27,7 +27,9 @@ android {
+         minSdk = 24
+         targetSdk = 35
+         // Every milestone build keeps this version code, so any build installs over any other without an uninstall.
+-        versionCode = 8
++        // It was 8 up to M04; the phone's installed M04 build reported 9, and Android will not install a lower code over a
++        // higher one, so M05 and later carry 9. To install an earlier zip over these, change its code to 9 first.
++        versionCode = 9
+         versionName = "1.9.0-$milestone"
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+         ndk {
+diff --git a/app/src/main/java/com/example/cleantube/CertificateErrors.kt b/app/src/main/java/com/example/cleantube/CertificateErrors.kt
+new file mode 100644
+index 0000000..6d707b0
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/CertificateErrors.kt
+@@ -0,0 +1,35 @@
++package com.example.cleantube
++
++import java.util.Locale
++
++/**
++ * Tells a certificate problem from other download failures, so the person sees one plain sentence instead of a Python
++ * error, and the event log says which network the phone was on. The wording of yt-dlp's errors changes between versions,
++ * so this looks for the few phrases that only a certificate problem produces and leaves everything else alone.
++ */
++object CertificateErrors {
++    private val MARKERS = listOf(
++        "certificate_verify_failed",
++        "certificate verify failed",
++        "certificateverifyerror",
++        "sslcertverificationerror",
++        "unable to get local issuer certificate",
++        "unable to get issuer certificate",
++        "self signed certificate",
++        "self-signed certificate",
++        "certificate has expired",
++        "certificate is not yet valid",
++        "certpathvalidatorexception",
++        "trust anchor for certification path",
++        "no subjectaltnames"
++    )
++
++    /** What the Offline tab shows for a download that failed on a certificate; short enough for its 140-character limit. */
++    const val PLAIN_REASON = "Certificate check failed. Check the phone's date, time and VPN, then retry. Details: Logs."
++
++    fun isCertificateError(message: String?): Boolean {
++        if (message.isNullOrBlank()) return false
++        val text = message.lowercase(Locale.ROOT)
++        return MARKERS.any(text::contains)
++    }
++}
+diff --git a/app/src/main/java/com/example/cleantube/OfflineRepository.kt b/app/src/main/java/com/example/cleantube/OfflineRepository.kt
+index 2ad8815..46deeb3 100644
+--- a/app/src/main/java/com/example/cleantube/OfflineRepository.kt
++++ b/app/src/main/java/com/example/cleantube/OfflineRepository.kt
+@@ -6,6 +6,7 @@ import android.net.Uri
+ import android.os.Environment
+ import android.webkit.CookieManager
+ import com.example.cleantube.diag.Diag
++import com.example.cleantube.diag.DiagInfo
+ import com.yausername.ffmpeg.FFmpeg
+ import com.yausername.youtubedl_android.YoutubeDL
+ import com.yausername.youtubedl_android.YoutubeDLRequest
+@@ -164,11 +165,13 @@ class OfflineRepository private constructor(private val context: Context) {
+                 DownloadControl.PAUSE -> markPaused(id)
+                 DownloadControl.CANCEL -> removeDownload(id)
+                 else -> {
++                    val certificateProblem = CertificateErrors.isCertificateError(error.message)
+                     updateItem(id) {
+                         it.status = "FAILED"
+-                        it.errorReason = error.message?.take(140) ?: "Download failed"
++                        it.errorReason = if (certificateProblem) CertificateErrors.PLAIN_REASON else error.message?.take(140) ?: "Download failed"
+                     }
+                     DiagnosticLog.error(context, "yt-dlp failed id=$id", error)
++                    if (certificateProblem) logCertificateProblem(id)
+                 }
+             }
+         } finally {
+@@ -304,6 +307,18 @@ class OfflineRepository private constructor(private val context: Context) {
+ 
+     fun fileFor(item: OfflineItem): File = File(directory, item.fileName)
+ 
++    /** A certificate failure is usually the network's doing (a VPN, a proxy, a sign-in page), so the log says which one was in use. */
++    private fun logCertificateProblem(id: String) {
++        runCatching {
++            val network = DiagInfo.networkState(context)
++            Diag.e(
++                "download",
++                "id=$id: yt-dlp could not verify a certificate; network ${network.kind}, validated ${network.validated}, " +
++                    "VPN ${network.vpn}. The HTTPS to YouTube line under Run checks shows the phone's own view of the same connection"
++            )
++        }
++    }
++
+     private fun buildRequest(
+         cleanUrl: String,
+         outputTemplate: String,
+@@ -311,7 +326,8 @@ class OfflineRepository private constructor(private val context: Context) {
+         cookieFile: File?
+     ) = YoutubeDLRequest(cleanUrl).apply {
+         addOption("--no-playlist")
+-        addOption("--no-check-certificates")
++        // yt-dlp checks the server's certificate (the option that switched the check off was removed in M05); a download that
++        // fails on one is reported by the failure handler in the download function
+         // YouTube's n challenge needs a JavaScript engine (the library supplies one) and the solver scripts it runs; a yt-dlp
+         // that does not carry the scripts fetches them from GitHub, one that does ignores this
+         addOption("--remote-components", "ejs:github")
+diff --git a/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt b/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt
+index 1fe1f87..6851a99 100644
+--- a/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt
++++ b/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt
+@@ -1,5 +1,6 @@
+ package com.example.cleantube.diag
+ 
++import android.net.TrafficStats
+ import android.os.Build
+ import android.os.Handler
+ import android.os.Looper
+@@ -16,10 +17,13 @@ import java.util.UUID
+ object DiagBuiltins {
+     private const val GB = 1024L * 1024L * 1024L
+     private const val MB = 1024L * 1024L
++    private const val DIAG_TRAFFIC_TAG = 0x4449
+ 
+     fun register() {
+         DiagRegistry.addCheck(DiagCheck("storage", "Storage") { storage() })
+         DiagRegistry.addCheck(DiagCheck("network", "Network") { network() })
++        // one real HTTPS connection (a few seconds when the network is slow), so it gets more time than the quick checks
++        DiagRegistry.addCheck(DiagCheck("tls", "HTTPS to YouTube", timeoutMs = 20_000) { tls() })
+         DiagRegistry.addCheck(DiagCheck("battery", "Battery and background limits") { battery() })
+         DiagRegistry.addCheck(DiagCheck("notifications", "Notifications") { notifications() })
+         DiagRegistry.addCheck(DiagCheck("webview", "WebView") { webView() })
+@@ -94,6 +98,16 @@ object DiagBuiltins {
+         }
+     }
+ 
++    private fun tls(): CheckResult {
++        // a tagged socket is not reported as untagged traffic by StrictMode in debug builds
++        TrafficStats.setThreadStatsTag(DIAG_TRAFFIC_TAG)
++        try {
++            return TlsProbe.run()
++        } finally {
++            TrafficStats.clearThreadStatsTag()
++        }
++    }
++
+     private fun battery(): CheckResult {
+         val ctx = context()
+         val problems = ArrayList<String>()
+diff --git a/app/src/main/java/com/example/cleantube/diag/TlsProbe.kt b/app/src/main/java/com/example/cleantube/diag/TlsProbe.kt
+new file mode 100644
+index 0000000..eb817d2
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/diag/TlsProbe.kt
+@@ -0,0 +1,160 @@
++package com.example.cleantube.diag
++
++import com.example.cleantube.CertificateErrors
++import java.net.InetSocketAddress
++import java.net.Socket
++import java.security.cert.CertPathValidatorException
++import java.security.cert.CertificateException
++import java.security.cert.X509Certificate
++import java.time.Instant
++import java.time.ZoneOffset
++import java.time.ZonedDateTime
++import java.time.format.DateTimeFormatter
++import javax.net.ssl.SSLSocket
++import javax.net.ssl.SSLSocketFactory
++import kotlin.math.abs
++
++/** Why an HTTPS connection failed, in one line, and whether the cause was the server's certificate. */
++class TlsFailure(val text: String, val certificate: Boolean) {
++    companion object {
++        /** Reads up to three links of the exception chain; messages are cut so one line stays one line. */
++        fun of(error: Throwable): TlsFailure {
++            val chain = generateSequence(error) { it.cause?.takeIf { cause -> cause !== it } }.take(6).toList()
++            val certificate = chain.any {
++                it is CertificateException || it is CertPathValidatorException || CertificateErrors.isCertificateError(it.message)
++            }
++            val text = chain.take(3).joinToString(" <- ") {
++                "${it.javaClass.simpleName}: ${it.message.orEmpty().replace('\n', ' ').take(120)}"
++            }
++            return TlsFailure(text, certificate)
++        }
++    }
++}
++
++/** What one HTTPS connection showed. Plain data, so the verdict can be tested without a network. */
++class TlsObservation(
++    val host: String,
++    val protocol: String? = null,
++    val cipherSuite: String? = null,
++    val issuer: String? = null,
++    val notAfterMs: Long? = null,
++    /** The server's clock, from the Date header of its answer; null when it was not read. */
++    val serverTimeMs: Long? = null,
++    /** The phone's clock when that answer arrived. */
++    val deviceTimeMs: Long = 0L,
++    val failure: TlsFailure? = null
++)
++
++object TlsVerdict {
++    /** A certificate is checked against the phone's clock, so a clock this far off makes good certificates look bad. */
++    const val CLOCK_WARN_MS = 5 * 60_000L
++    private const val CLOCK_CLOSE_MS = 2_000L
++
++    fun evaluate(o: TlsObservation): CheckResult {
++        o.failure?.let { failure ->
++            return if (failure.certificate) {
++                CheckResult(
++                    CheckStatus.FAIL,
++                    "the phone does not trust the certificate of ${o.host} (${failure.text}). " +
++                        "A VPN or proxy, a wrong date or an old system can cause this; downloads need it"
++                )
++            } else {
++                CheckResult(CheckStatus.WARN, "could not make an HTTPS connection to ${o.host}: ${failure.text}")
++            }
++        }
++        val skew = o.serverTimeMs?.let { o.deviceTimeMs - it }
++        val parts = ArrayList<String>()
++        parts += buildString {
++            append(o.host).append(": ").append(o.protocol ?: "TLS version unknown")
++            o.cipherSuite?.let { append(" (").append(it).append(')') }
++        }
++        o.issuer?.let { parts += "certificate issued by $it" }
++        o.notAfterMs?.let { parts += "valid until ${dateOf(it)}" }
++        parts += if (skew != null) "phone clock is ${describeSkew(skew)}" else "server time not read"
++        val text = parts.joinToString(", ")
++        return if (skew != null && abs(skew) > CLOCK_WARN_MS) {
++            CheckResult(CheckStatus.WARN, "$text: a wrong clock makes certificates look expired or not yet valid")
++        } else {
++            CheckResult(CheckStatus.OK, text)
++        }
++    }
++
++    fun describeSkew(skewMs: Long): String {
++        val size = abs(skewMs)
++        if (size < CLOCK_CLOSE_MS) return "within 2 s of the server's"
++        val direction = if (skewMs > 0) "ahead of" else "behind"
++        val amount = when {
++            size < 120_000L -> "${size / 1000} s"
++            size < 120 * 60_000L -> "${size / 60_000L} min"
++            else -> "${size / 3_600_000L} h"
++        }
++        return "$amount $direction the server's"
++    }
++
++    private fun dateOf(epochMs: Long): String = Instant.ofEpochMilli(epochMs).atZone(ZoneOffset.UTC).toLocalDate().toString()
++
++    /** "Sun, 06 Nov 1994 08:49:37 GMT" as an HTTP Date header carries it. */
++    fun parseHttpDate(value: String): Long? = runCatching {
++        ZonedDateTime.parse(value.trim(), DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
++    }.getOrNull()
++}
++
++/**
++ * One HTTPS connection from the app itself, the way the web view and the download list make them: the phone's own list of
++ * trusted authorities, the host name checked, the phone's clock compared with the server's. yt-dlp has its own copy of the
++ * authorities, so this cannot prove a download works; it shows whether the phone's side of the connection is sound when a
++ * download fails on a certificate. Sends nothing but a HEAD request for an empty page.
++ */
++object TlsProbe {
++    private const val PORT = 443
++
++    fun run(host: String = "www.youtube.com", timeoutMs: Int = 6_000): CheckResult =
++        TlsVerdict.evaluate(observe(host, timeoutMs))
++
++    /** [port] is only ever changed to try the probe against a server of my own. */
++    fun observe(host: String, timeoutMs: Int, port: Int = PORT): TlsObservation {
++        var open: Socket? = null
++        return try {
++            val plain = Socket()
++            open = plain
++            plain.connect(InetSocketAddress(host, port), timeoutMs)
++            plain.soTimeout = timeoutMs
++            val ssl = (SSLSocketFactory.getDefault() as SSLSocketFactory).createSocket(plain, host, port, true) as SSLSocket
++            open = ssl
++            // a bare SSLSocket does not look at the host name unless it is told to
++            val parameters = ssl.sslParameters
++            parameters.endpointIdentificationAlgorithm = "HTTPS"
++            ssl.sslParameters = parameters
++            ssl.startHandshake()
++            val session = ssl.session
++            val certificate = session.peerCertificates.firstOrNull() as? X509Certificate
++            val serverTime = runCatching { readServerTime(ssl, host) }.getOrNull()
++            TlsObservation(
++                host = host,
++                protocol = session.protocol,
++                cipherSuite = session.cipherSuite,
++                issuer = certificate?.issuerX500Principal?.name,
++                notAfterMs = certificate?.notAfter?.time,
++                serverTimeMs = serverTime,
++                deviceTimeMs = System.currentTimeMillis()
++            )
++        } catch (t: Throwable) {
++            TlsObservation(host = host, deviceTimeMs = System.currentTimeMillis(), failure = TlsFailure.of(t))
++        } finally {
++            runCatching { open?.close() }
++        }
++    }
++
++    private fun readServerTime(ssl: SSLSocket, host: String): Long? {
++        val request = "HEAD /generate_204 HTTP/1.1\r\nHost: $host\r\nUser-Agent: CleanTube-diagnostics\r\nConnection: close\r\n\r\n"
++        ssl.outputStream.write(request.toByteArray(Charsets.ISO_8859_1))
++        ssl.outputStream.flush()
++        val reader = ssl.inputStream.bufferedReader(Charsets.ISO_8859_1)
++        repeat(40) {
++            val line = reader.readLine() ?: return null
++            if (line.isEmpty()) return null
++            if (line.startsWith("Date:", ignoreCase = true)) return TlsVerdict.parseHttpDate(line.substring(5))
++        }
++        return null
++    }
++}
+diff --git a/app/src/test/java/com/example/cleantube/CertificateErrorsTest.kt b/app/src/test/java/com/example/cleantube/CertificateErrorsTest.kt
+new file mode 100644
+index 0000000..f777f92
+--- /dev/null
++++ b/app/src/test/java/com/example/cleantube/CertificateErrorsTest.kt
+@@ -0,0 +1,55 @@
++package com.example.cleantube
++
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class CertificateErrorsTest {
++    @Test
++    fun ytDlpsCertificateFailuresAreRecognised() {
++        val messages = listOf(
++            "ERROR: [youtube] dj_zUJNv_zc: Unable to download webpage: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: " +
++                "unable to get local issuer certificate (_ssl.c:1006) (caused by SSLError(\"[SSL: CERTIFICATE_VERIFY_FAILED]\"))",
++            "ERROR: Unable to download JSON metadata: certificate verify failed: self signed certificate in certificate chain",
++            "ERROR: Unable to download webpage: CertificateVerifyError: certificate has expired",
++            "ssl.SSLCertVerificationError: hostname mismatch",
++            "javax.net.ssl.SSLHandshakeException: java.security.cert.CertPathValidatorException: Trust anchor for certification path not found.",
++            "certificate is not yet valid",
++            "No subjectAltNames on the certificate match"
++        )
++        messages.forEach { assertTrue(it, CertificateErrors.isCertificateError(it)) }
++    }
++
++    @Test
++    fun theMatchIgnoresCase() {
++        assertTrue(CertificateErrors.isCertificateError("certificate_verify_failed"))
++        assertTrue(CertificateErrors.isCertificateError("CERTIFICATE VERIFY FAILED"))
++    }
++
++    @Test
++    fun otherFailuresAreNotCertificateProblems() {
++        val messages = listOf(
++            "ERROR: [youtube] abc: Sign in to confirm you're not a bot",
++            "ERROR: Unable to download webpage: HTTP Error 403: Forbidden",
++            "ERROR: Unable to download webpage: <urlopen error [Errno 111] Connection refused>",
++            "ERROR: Unable to download webpage: <urlopen error [Errno 7] No address associated with hostname>",
++            "[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:2406)",
++            "ERROR: Requested format is not available",
++            "yt-dlp completed without producing a media file"
++        )
++        messages.forEach { assertFalse(it, CertificateErrors.isCertificateError(it)) }
++    }
++
++    @Test
++    fun nothingToMatchIsNotAnError() {
++        assertFalse(CertificateErrors.isCertificateError(null))
++        assertFalse(CertificateErrors.isCertificateError(""))
++        assertFalse(CertificateErrors.isCertificateError("   "))
++    }
++
++    @Test
++    fun thePlainReasonFitsTheOfflineTabsLimit() {
++        assertTrue(CertificateErrors.PLAIN_REASON.length <= 140)
++        assertTrue(CertificateErrors.PLAIN_REASON.contains("Logs"))
++    }
++}
+diff --git a/app/src/test/java/com/example/cleantube/diag/TlsVerdictTest.kt b/app/src/test/java/com/example/cleantube/diag/TlsVerdictTest.kt
+new file mode 100644
+index 0000000..31aad32
+--- /dev/null
++++ b/app/src/test/java/com/example/cleantube/diag/TlsVerdictTest.kt
+@@ -0,0 +1,144 @@
++package com.example.cleantube.diag
++
++import java.net.UnknownHostException
++import java.security.cert.CertPathValidatorException
++import java.time.Instant
++import javax.net.ssl.SSLHandshakeException
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class TlsVerdictTest {
++    private val serverNow = Instant.parse("2026-12-15T10:00:00Z").toEpochMilli()
++    private val expiry = Instant.parse("2027-02-02T08:00:00Z").toEpochMilli()
++
++    private fun healthy(deviceOffsetMs: Long = 0L, serverTime: Long? = serverNow) = TlsObservation(
++        host = "www.youtube.com",
++        protocol = "TLSv1.3",
++        cipherSuite = "TLS_AES_128_GCM_SHA256",
++        issuer = "CN=WR2,O=Google Trust Services,C=US",
++        notAfterMs = expiry,
++        serverTimeMs = serverTime,
++        deviceTimeMs = serverNow + deviceOffsetMs
++    )
++
++    @Test
++    fun aSoundConnectionIsOkAndNamesVersionIssuerExpiryAndClock() {
++        val result = TlsVerdict.evaluate(healthy(deviceOffsetMs = 1_500L))
++        assertEquals(CheckStatus.OK, result.status)
++        assertTrue(result.detail, result.detail.contains("TLSv1.3 (TLS_AES_128_GCM_SHA256)"))
++        assertTrue(result.detail, result.detail.contains("certificate issued by CN=WR2,O=Google Trust Services,C=US"))
++        assertTrue(result.detail, result.detail.contains("valid until 2027-02-02"))
++        assertTrue(result.detail, result.detail.contains("phone clock is within 2 s of the server's"))
++    }
++
++    @Test
++    fun aClockAnHourAheadIsAWarningThatExplainsWhy() {
++        val result = TlsVerdict.evaluate(healthy(deviceOffsetMs = 3_600_000L))
++        assertEquals(CheckStatus.WARN, result.status)
++        assertTrue(result.detail, result.detail.contains("phone clock is 60 min ahead of the server's"))
++        assertTrue(result.detail, result.detail.contains("expired or not yet valid"))
++    }
++
++    @Test
++    fun aClockBehindIsSaidToBeBehind() {
++        val result = TlsVerdict.evaluate(healthy(deviceOffsetMs = -10 * 60_000L))
++        assertEquals(CheckStatus.WARN, result.status)
++        assertTrue(result.detail, result.detail.contains("10 min behind the server's"))
++    }
++
++    @Test
++    fun aSmallClockDifferenceIsOkButStillShown() {
++        val result = TlsVerdict.evaluate(healthy(deviceOffsetMs = 90_000L))
++        assertEquals(CheckStatus.OK, result.status)
++        assertTrue(result.detail, result.detail.contains("90 s ahead of the server's"))
++    }
++
++    @Test
++    fun theLimitIsFiveMinutes() {
++        assertEquals(CheckStatus.OK, TlsVerdict.evaluate(healthy(deviceOffsetMs = TlsVerdict.CLOCK_WARN_MS)).status)
++        assertEquals(CheckStatus.WARN, TlsVerdict.evaluate(healthy(deviceOffsetMs = TlsVerdict.CLOCK_WARN_MS + 1_000L)).status)
++    }
++
++    @Test
++    fun withoutTheServersTimeTheConnectionIsStillOk() {
++        val result = TlsVerdict.evaluate(healthy(serverTime = null))
++        assertEquals(CheckStatus.OK, result.status)
++        assertTrue(result.detail, result.detail.contains("server time not read"))
++    }
++
++    @Test
++    fun describeSkewRoundsDownAndNamesTheDirection() {
++        assertEquals("within 2 s of the server's", TlsVerdict.describeSkew(0))
++        assertEquals("within 2 s of the server's", TlsVerdict.describeSkew(-1_999))
++        assertEquals("2 s ahead of the server's", TlsVerdict.describeSkew(2_000))
++        assertEquals("119 s behind the server's", TlsVerdict.describeSkew(-119_999))
++        assertEquals("2 min ahead of the server's", TlsVerdict.describeSkew(120_000))
++        assertEquals("119 min ahead of the server's", TlsVerdict.describeSkew(119 * 60_000L + 59_000L))
++        assertEquals("2 h behind the server's", TlsVerdict.describeSkew(-2 * 3_600_000L))
++    }
++
++    @Test
++    fun aCertificateFailureIsAFailWithTheLikelyCauses() {
++        val cause = CertPathValidatorException("Trust anchor for certification path not found.")
++        val error = SSLHandshakeException("Chain validation failed").apply { initCause(cause) }
++        val failure = TlsFailure.of(error)
++        assertTrue(failure.certificate)
++        val result = TlsVerdict.evaluate(TlsObservation(host = "www.youtube.com", failure = failure))
++        assertEquals(CheckStatus.FAIL, result.status)
++        assertTrue(result.detail, result.detail.contains("does not trust the certificate of www.youtube.com"))
++        assertTrue(result.detail, result.detail.contains("VPN or proxy"))
++        assertTrue(result.detail, result.detail.contains("Trust anchor for certification path not found"))
++    }
++
++    @Test
++    fun aMessageWithACertificatePhraseCountsEvenWithoutACertificateClass() {
++        assertTrue(TlsFailure.of(SSLHandshakeException("certificate has expired")).certificate)
++    }
++
++    @Test
++    fun aNetworkFailureIsAWarningAndNotACertificateProblem() {
++        val failure = TlsFailure.of(UnknownHostException("Unable to resolve host \"www.youtube.com\": No address associated with hostname"))
++        assertFalse(failure.certificate)
++        val result = TlsVerdict.evaluate(TlsObservation(host = "www.youtube.com", failure = failure))
++        assertEquals(CheckStatus.WARN, result.status)
++        assertTrue(result.detail, result.detail.contains("could not make an HTTPS connection to www.youtube.com"))
++        assertTrue(result.detail, result.detail.contains("UnknownHostException"))
++        assertFalse(result.detail, result.detail.contains("trust"))
++    }
++
++    @Test
++    fun theFailureTextKeepsThreeLinksAndShortensLongMessages() {
++        val deep = RuntimeException("d".repeat(500), IllegalStateException("e".repeat(500)))
++        val error = RuntimeException("a".repeat(500), RuntimeException("b".repeat(500), RuntimeException("c".repeat(500), deep)))
++        val text = TlsFailure.of(error).text
++        assertEquals(2, " <- ".toRegex().findAll(text).count())
++        assertTrue(text.length < 500)
++        assertFalse(text.contains("d"))
++    }
++
++    @Test
++    fun theFailureTextIsOneLine() {
++        val text = TlsFailure.of(RuntimeException("first\nsecond\nthird")).text
++        assertFalse(text.contains('\n'))
++    }
++
++    @Test
++    fun anExceptionThatIsItsOwnCauseDoesNotLoopForever() {
++        val loop = object : RuntimeException("loop") {
++            override val cause: Throwable get() = this
++        }
++        // an anonymous class has no simple name, so only the message is left in front of the colon
++        assertEquals(": loop", TlsFailure.of(loop).text)
++    }
++
++    @Test
++    fun httpDatesAreReadAsHeadersWriteThem() {
++        assertEquals(784111777000L, TlsVerdict.parseHttpDate("Sun, 06 Nov 1994 08:49:37 GMT"))
++        assertEquals(784111777000L, TlsVerdict.parseHttpDate("  Sun, 06 Nov 1994 08:49:37 GMT "))
++        assertNull(TlsVerdict.parseHttpDate("yesterday"))
++        assertNull(TlsVerdict.parseHttpDate(""))
++    }
++}
+diff --git a/docs/milestones/M05.md b/docs/milestones/M05.md
+new file mode 100644
+index 0000000..62563af
+--- /dev/null
++++ b/docs/milestones/M05.md
+@@ -0,0 +1,84 @@
++# M05 tls-on
++
++Next in the plan after M04. Your m04 report (14 Dec, 20:45, note "Sizes shown") is read. The download showed its sizes on
++every one of its 148 progress lines, pause and resume worked, and the finished video played from the Offline tab. Two things
++in it are in the plan and not in this build: on 13 Dec the web view's replacement was created in the background and ended again
++four times in under a minute (M09), and the start-up yt-dlp update failed once because the phone could not look up api.github.com
++(M07 and M08).
++
++This build is the whole M04 app plus milestone M05. It turns certificate checking back on for downloads and adds a way to see
++why it fails if it does.
++
++## What changed
++
++- **yt-dlp checks the server's certificate.** The `--no-check-certificates` option is gone from the download request in
++  `OfflineRepository`. Until now a download accepted any certificate, so a network that rewrote the connection could have
++  handed the app any file.
++- **A download that fails on a certificate says so plainly.** The Offline tab shows "Certificate check failed. Check the
++  phone's date, time and VPN, then retry. Details: Logs." instead of a long Python error. The event log still holds the full
++  yt-dlp error, and one new line says which network was in use: `download: id=…: yt-dlp could not verify a certificate;
++  network Wi-Fi, validated true, VPN false`.
++- **A new check, "HTTPS to YouTube"**, under Logs > Run checks and in the report's Checks. It makes one HTTPS connection from
++  the app itself to www.youtube.com (a HEAD request for an empty page) and reports the TLS version, who issued the
++  certificate, when it expires, and how far the phone's clock is from the server's. A clock more than 5 minutes off is a
++  WARN, because a wrong clock makes good certificates look expired. A certificate the phone does not trust is a FAIL. This
++  is the phone's own view of the connection; yt-dlp keeps its own list of trusted authorities, so the check cannot prove a
++  download works. The download itself is that test.
++- **Version code 9.** Your m04 report says version code 9, and the m04 zip has 8. If you changed it yourself, you no longer
++  need to: this build carries 9, so it installs over yours. A zip with a lower code (M04 and earlier) will not install over
++  this one unless its code is changed to 9 first, or the app is uninstalled, which deletes the downloaded videos.
++- 19 new unit tests, 157 in all: the verdict for a good connection, a wrong clock, an untrusted certificate and a network
++  failure, and the recognition of certificate errors in yt-dlp's wording.
++- Version name `1.9.0-m05` (debug: `1.9.0-m05-debug`).
++
++Not changed: everything else behaves as in M04.
++
++Files: `gradle.properties`, `app/build.gradle.kts`, `OfflineRepository.kt`, `CertificateErrors.kt` (new), `diag/TlsProbe.kt`
++(new), `diag/DiagBuiltins.kt`, and the tests `CertificateErrorsTest.kt` and `diag/TlsVerdictTest.kt` (new).
++
++## What I ran here
++
++- **157 unit tests** pass with the real Kotlin compiler (138 in M04).
++- The new connection code ran against a test server of my own on the real Java TLS stack: a trusted certificate (OK, TLS 1.3,
++  issuer, expiry, clock), a server clock 20 minutes off (WARN), an untrusted certificate (FAIL), and a trusted certificate for
++  the wrong host name (FAIL). This is not Android's TLS library, but it uses the same calls.
++- Static checks (26 XML files, 303 resource references) and the missing-import check: clean apart from the same false alarms
++  as before (`RegexOption`, `CustomViewCallback`).
++- The before/after compile without the Android SDK, against M04: no syntax errors; the only new messages come from the one new
++  Android name (`TrafficStats`).
++- I read the whole diff.
++
++## What only your laptop and phone can confirm
++
++- That the build compiles. The only new Android call is the traffic tag around the check in `DiagBuiltins`.
++- That `./gradlew testDebugUnitTest` passes on your laptop (if it prints FAILED, send me the first lines).
++- **That yt-dlp on your phone accepts YouTube's certificate with checking on.** This is the point of the build. I expect it to,
++  but it is the first time the app runs without the bypass.
++
++## Test on the phone
++
++1. Build the **debug** variant and install it over M04. The title of Logs reads `Diagnostics 1.9.0-m05-debug`.
++2. From the browser, download a video of a few minutes at 720p. It should finish as it did before.
++3. Open Logs and tap **Run checks**. It takes up to half a minute. Look for the line `HTTPS to YouTube`.
++4. Tap **Add a note** and write "download worked" or "download failed" with what the Offline tab said.
++5. Tap **Share report** (or **Save to Downloads**) and send me the file.
++
++## What the report should show
++
++- In Checks: `[OK  ] HTTPS to YouTube: www.youtube.com: TLSv1.3 (…), certificate issued by …, valid until …, phone clock is
++  within 2 s of the server's`.
++- A `download: id=…` summary line for the download, as in M04.
++- If the download failed on a certificate: the line `yt-dlp could not verify a certificate; network …`, with the network type
++  and VPN state, next to the full error.
++
++## If it fails
++
++- **The download fails with the certificate message:** send the report. The Checks line says whether the phone itself trusts
++  the connection, and I decide the fix from that (the phone's clock, a VPN or proxy, or yt-dlp's own list of authorities).
++- **A compile error:** send me the first lines. **A test fails in Gradle:** send the first lines of the failure.
++- To keep downloading meanwhile, build M04 again with the `versionCode` line in `app/build.gradle.kts` set to 9.
++
++## Revert
++
++Build M04 with `versionCode = 9` and install it over this one, or uninstall "CleanTube debug" (that removes its downloaded
++videos). Nothing outside this folder was touched.
+diff --git a/gradle.properties b/gradle.properties
+index 5ddadb1..5861874 100644
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -2,4 +2,4 @@ android.useAndroidX=true
+ kotlin.code.style=official
+ org.gradle.jvmargs=-Xmx2048m
+ # Changes with every milestone zip; part of the version name
+-cleantube.milestone=m04
++cleantube.milestone=m05

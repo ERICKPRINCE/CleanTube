@@ -4,3 +4,12 @@ app/build/
 local.properties
 .idea/
 *.iml
+# Signing material never goes into the repository
+*.keystore
+*.jks
+keystore.properties
+# Tool output
+.kotlin/
+.DS_Store
+captures/
+*.apk

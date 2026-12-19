@@ -1,7 +1,22 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+// gradle.properties holds one line, "cleantube.milestone=mNN", that changes with every milestone zip. It becomes part
+// of the version name, so the installed build can be told apart in Settings > Apps.
+val milestone = providers.gradleProperty("cleantube.milestone").getOrElse("dev")
+
+// Release signing comes from keystore.properties (not committed, see README.md) or, in CI, from environment variables.
+val keystoreProps = Properties().apply {
+    val file = rootProject.file("keystore.properties")
+    if (file.exists()) file.inputStream().use { load(it) }
+}
+
+fun signingValue(property: String, environment: String): String? =
+    (keystoreProps.getProperty(property) ?: System.getenv(environment))?.takeIf { it.isNotBlank() }
 
 android {
     namespace = "com.example.cleantube"
@@ -11,33 +26,46 @@ android {
         applicationId = "com.example.cleantube"
         minSdk = 24
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.8"
+        // Every milestone build keeps this version code, so any build installs over any other without an uninstall.
+        // It was 8 up to M04; the phone's installed M04 build reported 9, and Android will not install a lower code over a
+        // higher one, so M05 and later carry 9. To install an earlier zip over these, change its code to 9 first.
+        versionCode = 9
+        versionName = "1.9.0-$milestone"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
-        packaging {
-            jniLibs {
-                useLegacyPackaging = true
-            }
+    }
+
+    // yt-dlp, Python and FFmpeg run as executables, so the native libraries must be extracted to disk.
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
         }
     }
 
     signingConfigs {
         create("release") {
-            val keystorePath = System.getenv("KEYSTORE_PATH")
-            if (!keystorePath.isNullOrBlank()) {
-                storeFile = file(keystorePath)
-                storePassword = System.getenv("KEYSTORE_PASSWORD")
-                keyAlias = System.getenv("KEY_ALIAS")
-                keyPassword = System.getenv("KEY_PASSWORD")
+            val storePath = signingValue("storeFile", "KEYSTORE_PATH")
+            if (storePath != null) {
+                storeFile = rootProject.file(storePath)
+                storePassword = signingValue("storePassword", "KEYSTORE_PASSWORD")
+                keyAlias = signingValue("keyAlias", "KEY_ALIAS")
+                keyPassword = signingValue("keyPassword", "KEY_PASSWORD")
             }
         }
     }
 
     buildTypes {
+        debug {
+            // A different application ID lets a debug build sit beside the installed release build, with its own
+            // sign-in, library and downloads.
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+            manifestPlaceholders["appLabel"] = "CleanTube debug"
+        }
         release {
+            manifestPlaceholders["appLabel"] = "CleanTube"
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -58,13 +86,28 @@ android {
     }
 }
 
+// Stop a release build with a clear message when no signing key is configured.
+val releaseSigning = android.signingConfigs.getByName("release")
+tasks.configureEach {
+    if (name == "validateSigningRelease") {
+        doFirst {
+            if (releaseSigning.storeFile == null) {
+                throw GradleException(
+                    "Release signing is not configured. Create keystore.properties (see README.md) " +
+                        "or set KEYSTORE_PATH, KEYSTORE_PASSWORD, KEY_ALIAS and KEY_PASSWORD."
+                )
+            }
+        }
+    }
+}
+
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.activity:activity-ktx:1.9.3")
-    implementation("io.github.junkfood02.youtubedl-android:library:0.17.2")
-    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.17.2")
+    implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
+    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")

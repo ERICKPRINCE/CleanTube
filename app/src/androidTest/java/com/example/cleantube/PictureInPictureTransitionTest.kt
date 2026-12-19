@@ -1,7 +1,6 @@
 package com.example.cleantube
 
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
@@ -13,7 +12,6 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -28,44 +26,34 @@ class PictureInPictureTransitionTest {
         onMain { activity?.finishAndRemoveTask() }
     }
 
+    // A video inside the YouTube page has no floating window (MainActivity.WEB_PICTURE_IN_PICTURE is false), and Back
+    // only ever goes back a step or leaves; neither one may start picture-in-picture.
     @Test
-    fun backEntersPipAndReturnKeepsTheSamePlayingVideo() {
+    fun backNeverStartsPictureInPicture() {
         val player = startVideo()
-        val browser = onMain { findWebView(player.window.decorView)!! }
-        val before = evaluate(browser, "document.querySelector('video').currentTime").toDouble()
 
         onMain { player.onBackPressedDispatcher.onBackPressed() }
-        waitUntil("Back did not enter PiP") { player.isInPictureInPictureMode }
-        assertFalse(onMain { player.isFinishing || player.isDestroyed })
+        SystemClock.sleep(SETTLE_MS)
 
-        instrumentation.targetContext.startActivity(playerIntent())
-        waitUntil("Player did not return from PiP") {
-            !player.isInPictureInPictureMode && player.hasWindowFocus()
-        }
-        assertEquals("false", evaluate(browser, "document.querySelector('video').paused"))
-        assertTrue(evaluate(browser, "document.querySelector('video').currentTime").toDouble() > before)
-        assertEquals(View.VISIBLE, onMain { player.findViewById<View>(R.id.navigation_home).visibility })
+        assertFalse("Back must not start picture-in-picture", onMain { player.isInPictureInPictureMode })
     }
 
     @Test
-    fun homeAutoEntersPipWithoutRecreatingThePlayer() {
+    fun homeLeavesAWebVideoPlayingWithoutAFloatingWindow() {
         val player = startVideo()
+        val browser = onMain { findWebView(player.window.decorView)!! }
 
         ParcelFileDescriptor.AutoCloseInputStream(
             instrumentation.uiAutomation.executeShellCommand("input keyevent KEYCODE_HOME")
         ).use { it.readBytes() }
+        SystemClock.sleep(SETTLE_MS)
 
-        waitUntil("Home did not enter PiP") { player.isInPictureInPictureMode }
+        assertFalse("A video in the page must not float", onMain { player.isInPictureInPictureMode })
         assertFalse(onMain { player.isFinishing || player.isDestroyed })
-        assertEquals(View.GONE, onMain {
-            (player.findViewById<View>(R.id.navigation_home).parent as View).visibility
-        })
+        assertEquals("false", evaluate(browser, "document.querySelector('video').paused"))
     }
 
     private fun startVideo(): MainActivity {
-        assumeTrue(Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
-        assumeTrue(instrumentation.targetContext.packageManager
-            .hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ParcelFileDescriptor.AutoCloseInputStream(
                 instrumentation.uiAutomation.executeShellCommand(
@@ -83,7 +71,7 @@ class PictureInPictureTransitionTest {
         val playback = MainActivity::class.java.getDeclaredField("playbackState").apply {
             isAccessible = true
         }.get(player) as VideoPlaybackState
-        waitUntil("The local video did not enable auto PiP") {
+        waitUntil("The local video did not start playing") {
             playback.isVideoPlaying(AppDestination.BROWSER)
         }
         return player
@@ -131,6 +119,8 @@ class PictureInPictureTransitionTest {
     }
 
     companion object {
+        private const val SETTLE_MS = 2_500L
+
         private val VIDEO_PAGE = """
             <!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
             <body style="margin:0;background:black">

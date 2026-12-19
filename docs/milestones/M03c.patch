@@ -1,0 +1,806 @@
+diff --git a/README.md b/README.md
+index 9e63155..f22c756 100644
+--- a/README.md
++++ b/README.md
+@@ -27,7 +27,7 @@ folder, wait for the sync, and press Run.
+ 
+ The debug build installs as **CleanTube debug** (`com.example.cleantube.debug`). It sits beside a release build or any
+ older installed copy and has its own sign-in, library and downloads. Its version name carries the milestone, for example
+-`1.9.0-m03b-debug`; Settings > Apps shows it, and so does the title of the Diagnostics screen.
++`1.9.0-m03c-debug`; Settings > Apps shows it, and so does the title of the Diagnostics screen.
+ 
+ **Install the debug build while testing milestones.** In Android Studio choose Build > Select Build Variant > `debug`
+ before Build > Build APK(s). The release build has the same app ID as an original CleanTube (so it cannot sit beside it),
+@@ -42,8 +42,9 @@ Every build records what happens inside the app and can export it as one text fi
+ - **Add a note** writes a sentence of yours into the report at that moment, for example "tapped Save, nothing happened".
+ - **Run checks** shows storage, network, battery limits, notifications, WebView, the log store and the download engine
+   (which yt-dlp is installed and which JavaScript engine it found; this one takes a few seconds), and logs the result.
+-- **Debug tools** (debug build only) are a test crash, a six second freeze, a burst of 1,000 log lines and a process kill that
+-  imitates Android's low-memory kill, to prove the report catches them.
++- **Debug tools** (debug build only) are a test crash, a six second freeze, a burst of 1,000 log lines, a process kill that
++  imitates Android's low-memory kill, and a crash of the web page's own process (10 seconds after you tap it, so there is
++  time to press Home), to prove the report catches them and that the app survives the last one.
+ - The text area shows the newest events; **Copy text** copies what it shows.
+ 
+ The report has the build and device, crashes, freezes of the main thread, why earlier runs of the app ended (Android's
+diff --git a/app/src/main/java/com/example/cleantube/MainActivity.kt b/app/src/main/java/com/example/cleantube/MainActivity.kt
+index f579229..bfd5b6f 100644
+--- a/app/src/main/java/com/example/cleantube/MainActivity.kt
++++ b/app/src/main/java/com/example/cleantube/MainActivity.kt
+@@ -15,12 +15,14 @@ import android.net.NetworkCapabilities
+ import android.graphics.Color
+ import android.os.Build
+ import android.os.Bundle
++import android.os.SystemClock
+ import android.util.Rational
+ import android.view.View
+ import android.view.ViewGroup
+ import android.view.WindowManager
+ import android.webkit.ConsoleMessage
+ import android.webkit.JavascriptInterface
++import android.webkit.RenderProcessGoneDetail
+ import android.webkit.CookieManager
+ import android.webkit.WebChromeClient
+ import android.webkit.WebResourceRequest
+@@ -49,7 +51,9 @@ import androidx.lifecycle.Lifecycle
+ import androidx.lifecycle.repeatOnLifecycle
+ import androidx.media3.common.Player
+ import com.example.cleantube.diag.Diag
++import com.example.cleantube.diag.DiagActions
+ import com.example.cleantube.diag.DiagnosticsDialog
++import com.example.cleantube.diag.MemorySampler
+ import com.example.cleantube.diag.WebDiag
+ import kotlinx.coroutines.launch
+ import java.io.ByteArrayInputStream
+@@ -96,6 +100,10 @@ class MainActivity : AppCompatActivity() {
+     private var pipSourceRect: Rect? = null
+     private var webVideoBounds: RectF? = null
+     private var webVideoAspectRatio = 16f / 9f
++    private var screenStarted = false
++    private var pendingWebPageUrl: String? = null
++    private var recoveryStartedAt = 0L
++    private val webReloadLimiter = ReloadLimiter()
+ 
+     private val notificationPermissionLauncher =
+         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+@@ -110,7 +118,7 @@ class MainActivity : AppCompatActivity() {
+             setBackgroundColor(Color.BLACK)
+             visibility = View.GONE
+         }
+-        webView = BackgroundWebView(this) { !isFinishing && !isDestroyed }
++        webView = createWebView()
+         contentContainer = FrameLayout(this)
+         rootContainer = FrameLayout(this).apply {
+             addView(contentContainer, FrameLayout.LayoutParams(-1, -1).apply {
+@@ -142,144 +150,20 @@ class MainActivity : AppCompatActivity() {
+         ViewCompat.requestApplyInsets(rootContainer)
+         addOfflineControls()
+ 
+-        webView.settings.apply {
+-            javaScriptEnabled = true
+-            domStorageEnabled = true
+-            mediaPlaybackRequiresUserGesture = false
+-            cacheMode = WebSettings.LOAD_DEFAULT
+-        }
+         offlineRepository.webViewUserAgent = webView.settings.userAgentString
+         lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+             runCatching { offlineRepository.initialize() }
+                 .onFailure { DiagnosticLog.error(this@MainActivity, "yt-dlp initialization failed", it) }
+         }
+-        webView.addJavascriptInterface(CleanTubeBridge(), "CleanTubeBridge")
+         CookieManager.getInstance().setAcceptCookie(true)
+-        webView.webViewClient = object : WebViewClient() {
+-            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+-                super.onPageStarted(view, url, favicon)
+-                WebDiag.page("started", url)
+-                playbackState.browserPlaying = false
+-                webVideoBounds = null
+-                webVideoAspectRatio = 16f / 9f
+-                updatePictureInPictureParams()
+-                updateCurrentPage(url)
+-                view.evaluateJavascript(CLEANUP_SCRIPT, null)
+-            }
+-
+-            override fun onPageFinished(view: WebView, url: String) {
+-                super.onPageFinished(view, url)
+-                WebDiag.page("finished", url)
+-                updateCurrentPage(url)
+-                view.evaluateJavascript(CLEANUP_SCRIPT, null)
+-            }
+-
+-            override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+-                super.doUpdateVisitedHistory(view, url, isReload)
+-                if (url != null && url != currentPageUrl) WebDiag.page("navigated", url)
+-                updateCurrentPage(url.orEmpty())
+-            }
+-
+-            override fun onReceivedError(
+-                view: WebView,
+-                request: WebResourceRequest,
+-                error: android.webkit.WebResourceError
+-            ) {
+-                super.onReceivedError(view, request, error)
+-                WebDiag.loadError(error.errorCode, error.description?.toString(), request.url.toString(), request.isForMainFrame)
+-                if (
+-                    request.isForMainFrame && !isOnline() &&
+-                    AppNavigationState.shouldOpenOfflineLibraryOnNetworkLoss(
+-                        navigationState.destination,
+-                        isVideoPlaying,
+-                        isFullscreen,
+-                        pipUiActive || isInPictureInPictureMode
+-                    )
+-                ) showOfflineLibrary()
+-            }
+-
+-            override fun onReceivedHttpError(
+-                view: WebView,
+-                request: WebResourceRequest,
+-                errorResponse: WebResourceResponse
+-            ) {
+-                super.onReceivedHttpError(view, request, errorResponse)
+-                WebDiag.httpError(errorResponse.statusCode, request.method, request.url.toString(), request.isForMainFrame)
+-            }
+-
+-            override fun shouldInterceptRequest(
+-                view: WebView,
+-                request: WebResourceRequest
+-            ): WebResourceResponse? {
+-                val url = request.url.toString().lowercase()
+-                val blockedHost = listOf(
+-                    "doubleclick.net",
+-                    "googlesyndication.com",
+-                    "googleadservices.com"
+-                ).any(url::contains)
+-                val blockedPath = listOf(
+-                    "/pagead/",
+-                    "/api/stats/ads",
+-                    "/ptracking",
+-                    "/get_midroll_info"
+-                ).any(url::contains)
+-                return if (blockedHost || blockedPath) {
+-                    WebResourceResponse(
+-                        "text/plain",
+-                        "UTF-8",
+-                        200,
+-                        "OK",
+-                        emptyMap(),
+-                        ByteArrayInputStream(ByteArray(0))
+-                    )
+-                } else {
+-                    super.shouldInterceptRequest(view, request)
+-                }
+-            }
+-        }
+-        webView.webChromeClient = object : WebChromeClient() {
+-            override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
+-                WebDiag.console(
+-                    consoleMessage.messageLevel().name,
+-                    consoleMessage.message(),
+-                    consoleMessage.sourceId(),
+-                    consoleMessage.lineNumber()
+-                )
+-                return super.onConsoleMessage(consoleMessage)
+-            }
+-
+-            override fun onShowCustomView(view: View, callback: CustomViewCallback) {
+-                if (customView != null) {
+-                    callback.onCustomViewHidden()
+-                    return
+-                }
+-                customView = view
+-                customViewCallback = callback
+-                fullscreenContainer.addView(
+-                    view,
+-                    ViewGroup.LayoutParams(
+-                        ViewGroup.LayoutParams.MATCH_PARENT,
+-                        ViewGroup.LayoutParams.MATCH_PARENT
+-                    )
+-                )
+-                fullscreenContainer.visibility = View.VISIBLE
+-                webView.visibility = View.GONE
+-                enterFullscreen()
+-            }
+-
+-            override fun onHideCustomView() {
+-                hideCustomView()
+-            }
+-        }
++        DiagActions.crashWebProcess = ::scheduleWebProcessCrash
+         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+             override fun handleOnBackPressed() {
+                 handleAppBack()
+             }
+         })
+-        if (savedInstanceState == null) {
+-            webView.loadUrl("https://m.youtube.com")
+-        } else {
+-            webView.restoreState(savedInstanceState)
++        if (savedInstanceState == null || webView.restoreState(savedInstanceState) == null) {
++            webView.loadUrl(WebRecovery.START_URL)
+         }
+         restoreNavigation(savedInstanceState)
+         requestNotificationPermission()
+@@ -300,7 +184,9 @@ class MainActivity : AppCompatActivity() {
+ 
+     override fun onStart() {
+         super.onStart()
++        screenStarted = true
+         startAudioKeepAlive("onStart")
++        loadPendingWebPage()
+     }
+ 
+     /** Starts the keep-alive service. Android 12 and later can refuse that from the background; a refusal must not crash the app. */
+@@ -314,6 +200,7 @@ class MainActivity : AppCompatActivity() {
+ 
+     override fun onStop() {
+         super.onStop()
++        screenStarted = false
+         if (pipUiActive && !isChangingConfigurations) {
+             offlinePlayer?.pause()
+             pauseWebPlayback()
+@@ -508,6 +395,7 @@ class MainActivity : AppCompatActivity() {
+     }
+ 
+     override fun onDestroy() {
++        DiagActions.crashWebProcess = null
+         hideCustomView()
+         unregisterNetworkListener()
+         releaseOfflinePlayer()
+@@ -636,6 +524,7 @@ class MainActivity : AppCompatActivity() {
+         when (destination) {
+             AppDestination.BROWSER -> {
+                 webView.visibility = View.VISIBLE
++                loadPendingWebPage()
+                 if (::offlineLibraryView.isInitialized) offlineLibraryView.visibility = View.GONE
+                 offlinePlayerScreen?.visibility = View.GONE
+             }
+@@ -823,6 +712,209 @@ class MainActivity : AppCompatActivity() {
+         networkCallback = null
+     }
+ 
++    /** Builds a WebView with every setting, client and bridge the app needs. Used at start and again after the web process is lost. */
++    @SuppressLint("SetJavaScriptEnabled")
++    private fun createWebView(): BackgroundWebView {
++        val created = BackgroundWebView(this) { !isFinishing && !isDestroyed }
++        created.settings.apply {
++            javaScriptEnabled = true
++            domStorageEnabled = true
++            mediaPlaybackRequiresUserGesture = false
++            cacheMode = WebSettings.LOAD_DEFAULT
++        }
++        created.addJavascriptInterface(CleanTubeBridge(), "CleanTubeBridge")
++        created.webViewClient = object : WebViewClient() {
++            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
++                super.onPageStarted(view, url, favicon)
++                WebDiag.page("started", url)
++                playbackState.browserPlaying = false
++                webVideoBounds = null
++                webVideoAspectRatio = 16f / 9f
++                updatePictureInPictureParams()
++                updateCurrentPage(url)
++                view.evaluateJavascript(CLEANUP_SCRIPT, null)
++            }
++
++            override fun onPageFinished(view: WebView, url: String) {
++                super.onPageFinished(view, url)
++                WebDiag.page("finished", url)
++                if (recoveryStartedAt != 0L) {
++                    Diag.i("web", "page back ${SystemClock.elapsedRealtime() - recoveryStartedAt} ms after the web process was lost")
++                    recoveryStartedAt = 0L
++                }
++                updateCurrentPage(url)
++                view.evaluateJavascript(CLEANUP_SCRIPT, null)
++            }
++
++            override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
++                super.doUpdateVisitedHistory(view, url, isReload)
++                if (url != null && url != currentPageUrl) WebDiag.page("navigated", url)
++                updateCurrentPage(url.orEmpty())
++            }
++
++            override fun onReceivedError(
++                view: WebView,
++                request: WebResourceRequest,
++                error: android.webkit.WebResourceError
++            ) {
++                super.onReceivedError(view, request, error)
++                WebDiag.loadError(error.errorCode, error.description?.toString(), request.url.toString(), request.isForMainFrame)
++                if (
++                    request.isForMainFrame && !isOnline() &&
++                    AppNavigationState.shouldOpenOfflineLibraryOnNetworkLoss(
++                        navigationState.destination,
++                        isVideoPlaying,
++                        isFullscreen,
++                        pipUiActive || isInPictureInPictureMode
++                    )
++                ) showOfflineLibrary()
++            }
++
++            override fun onReceivedHttpError(
++                view: WebView,
++                request: WebResourceRequest,
++                errorResponse: WebResourceResponse
++            ) {
++                super.onReceivedHttpError(view, request, errorResponse)
++                WebDiag.httpError(errorResponse.statusCode, request.method, request.url.toString(), request.isForMainFrame)
++            }
++
++            @RequiresApi(Build.VERSION_CODES.O)
++            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
++                // Returning true says "handled". Without it Android ends the whole app when the web page's process is ended.
++                try {
++                    handleWebProcessGone(view, detail.didCrash(), detail.rendererPriorityAtExit())
++                } catch (t: Throwable) {
++                    Diag.e("web", "recovering from the lost web process failed", t)
++                }
++                return true
++            }
++
++            override fun shouldInterceptRequest(
++                view: WebView,
++                request: WebResourceRequest
++            ): WebResourceResponse? {
++                val url = request.url.toString().lowercase()
++                val blockedHost = listOf(
++                    "doubleclick.net",
++                    "googlesyndication.com",
++                    "googleadservices.com"
++                ).any(url::contains)
++                val blockedPath = listOf(
++                    "/pagead/",
++                    "/api/stats/ads",
++                    "/ptracking",
++                    "/get_midroll_info"
++                ).any(url::contains)
++                return if (blockedHost || blockedPath) {
++                    WebResourceResponse(
++                        "text/plain",
++                        "UTF-8",
++                        200,
++                        "OK",
++                        emptyMap(),
++                        ByteArrayInputStream(ByteArray(0))
++                    )
++                } else {
++                    super.shouldInterceptRequest(view, request)
++                }
++            }
++        }
++        created.webChromeClient = object : WebChromeClient() {
++            override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
++                WebDiag.console(
++                    consoleMessage.messageLevel().name,
++                    consoleMessage.message(),
++                    consoleMessage.sourceId(),
++                    consoleMessage.lineNumber()
++                )
++                return super.onConsoleMessage(consoleMessage)
++            }
++
++            override fun onShowCustomView(view: View, callback: CustomViewCallback) {
++                if (customView != null) {
++                    callback.onCustomViewHidden()
++                    return
++                }
++                customView = view
++                customViewCallback = callback
++                fullscreenContainer.addView(
++                    view,
++                    ViewGroup.LayoutParams(
++                        ViewGroup.LayoutParams.MATCH_PARENT,
++                        ViewGroup.LayoutParams.MATCH_PARENT
++                    )
++                )
++                fullscreenContainer.visibility = View.VISIBLE
++                webView.visibility = View.GONE
++                enterFullscreen()
++            }
++
++            override fun onHideCustomView() {
++                hideCustomView()
++            }
++        }
++        return created
++    }
++
++    /**
++     * The WebView's own process is gone: Android ended it for memory, or it crashed. A WebView in that state cannot be used,
++     * and an app that does not handle it is ended by Android too (the reports show that in the background). So the dead view
++     * is thrown away, a fresh one takes its place, and the page loads again once it can be seen.
++     */
++    private fun handleWebProcessGone(gone: WebView, didCrash: Boolean, priorityAtExit: Int) {
++        WebDiag.processGone(didCrash, priorityAtExit, screenStarted)
++        MemorySampler.snapshot(this, "web process lost")
++        if (gone !== webView) return // a view that was already replaced
++        playbackState.browserPlaying = false
++        webVideoBounds = null
++        webVideoAspectRatio = 16f / 9f
++        if (customView != null) runCatching { hideCustomView() }
++        val visibility = gone.visibility
++        contentContainer.removeView(gone)
++        runCatching { gone.destroy() }
++        val replacement = createWebView()
++        replacement.visibility = visibility
++        contentContainer.addView(replacement, 0, FrameLayout.LayoutParams(-1, -1))
++        webView = replacement
++        pendingWebPageUrl = WebRecovery.reloadUrl(currentPageUrl)
++        if (screenStarted) loadPendingWebPage() else stopAudioServiceIfIdle()
++    }
++
++    /** Loads the page again after a lost web process, once it can be seen: the app is on screen and the browser is the open screen. */
++    private fun loadPendingWebPage() {
++        val url = pendingWebPageUrl ?: return
++        if (!screenStarted || navigationState.destination != AppDestination.BROWSER) return
++        val now = SystemClock.elapsedRealtime()
++        if (!webReloadLimiter.tryReload(now)) {
++            Diag.e("web", "the web page's process was lost three times in two minutes; not loading it again for now")
++            Toast.makeText(this, R.string.web_stopped_repeatedly, Toast.LENGTH_LONG).show()
++            return
++        }
++        pendingWebPageUrl = null
++        recoveryStartedAt = now
++        Diag.i("web", "loading the page again after the web process was lost")
++        webView.loadUrl(url)
++    }
++
++    /** With no web page there is nothing for the keep-alive service to keep alive, unless the offline player is playing. */
++    private fun stopAudioServiceIfIdle() {
++        if (offlinePlayer?.isPlaying == true) return
++        Diag.i("service", "web page process lost with the app in the background: stopping the audio service")
++        stopService(Intent(this, AudioKeepAliveService::class.java))
++    }
++
++    /** Debug tool: ends the web page's process after 10 seconds, which leaves time to press Home first. Opening this address makes Chromium crash it. */
++    private fun scheduleWebProcessCrash(): String {
++        Diag.w("tool", "web page process crash requested: it happens in 10 seconds")
++        rootContainer.postDelayed({
++            if (isDestroyed) return@postDelayed
++            Diag.w("tool", "ending the web page's process now")
++            webView.loadUrl("chrome://crash")
++        }, 10_000L)
++        return "In 10 seconds the web page's process ends. Stay on screen to watch the page load again, or press Home and come back after a minute."
++    }
++
+     private fun hideCustomView() {
+         val callback = customViewCallback
+         customView?.let(fullscreenContainer::removeView)
+diff --git a/app/src/main/java/com/example/cleantube/WebRecovery.kt b/app/src/main/java/com/example/cleantube/WebRecovery.kt
+new file mode 100644
+index 0000000..9fda322
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/WebRecovery.kt
+@@ -0,0 +1,36 @@
++package com.example.cleantube
++
++/**
++ * The rules for coming back after the web page's own process (the WebView "renderer") is gone, either because Android ended
++ * it to get memory back or because it crashed. No Android classes, so the rules are unit-tested.
++ */
++object WebRecovery {
++    const val START_URL = "https://m.youtube.com"
++
++    /**
++     * The page to load again: the one that was open, if it is an ordinary web address. Anything else (empty, or a
++     * debug address such as the one the "crash the web page" tool opens) goes back to the start page, so a lost
++     * process can never lead to loading the very address that killed it.
++     */
++    fun reloadUrl(currentPageUrl: String): String {
++        val url = currentPageUrl.trim()
++        val ordinary = url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true)
++        return if (ordinary) url else START_URL
++    }
++}
++
++/**
++ * Allows at most [maxReloads] reloads inside any window of [windowMs]. Without it, a page that kills its process again and
++ * again would reload for ever. Times come from the caller (a monotonic clock), so the tests need no clock.
++ */
++class ReloadLimiter(private val maxReloads: Int = 3, private val windowMs: Long = 120_000L) {
++    private val times = ArrayDeque<Long>()
++
++    /** True, and the reload is counted, when it is allowed; false, and nothing is counted, when the limit is reached. */
++    fun tryReload(nowMs: Long): Boolean {
++        while (times.isNotEmpty() && nowMs - times.first() > windowMs) times.removeFirst()
++        if (times.size >= maxReloads) return false
++        times.addLast(nowMs)
++        return true
++    }
++}
+diff --git a/app/src/main/java/com/example/cleantube/diag/DiagActions.kt b/app/src/main/java/com/example/cleantube/diag/DiagActions.kt
+new file mode 100644
+index 0000000..d1e14c5
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/diag/DiagActions.kt
+@@ -0,0 +1,11 @@
++package com.example.cleantube.diag
++
++/**
++ * Things only the app's main screen can do, offered to the debug tools without the tools holding on to the screen.
++ * The screen sets a hook when it opens and clears it when it closes.
++ */
++object DiagActions {
++    /** Ends the web page's process after a delay and returns what to tell the person; null while no screen is open. */
++    @Volatile
++    var crashWebProcess: (() -> String)? = null
++}
+diff --git a/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt b/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt
+index 0f46e27..1fe1f87 100644
+--- a/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt
++++ b/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt
+@@ -58,6 +58,14 @@ object DiagBuiltins {
+                         "Reopen it later; the report's exit records then show a kill by signal."
+                 ) { kill() }
+             )
++            DiagRegistry.addTool(
++                DiagTool(
++                    "webcrash",
++                    "Crash the web page's process (in 10 s)",
++                    "Ends the web view's own process, as Android does when memory is short. The app should stay open and load the page " +
++                        "again. Stay on screen to watch it, or press Home and come back after a minute."
++                ) { DiagActions.crashWebProcess?.invoke() ?: "The main screen is not open." }
++            )
+         }
+     }
+ 
+diff --git a/app/src/main/java/com/example/cleantube/diag/Probes.kt b/app/src/main/java/com/example/cleantube/diag/Probes.kt
+index 36acd6c..1fc36fa 100644
+--- a/app/src/main/java/com/example/cleantube/diag/Probes.kt
++++ b/app/src/main/java/com/example/cleantube/diag/Probes.kt
+@@ -468,6 +468,22 @@ object WebDiag {
+         Diag.w("web", "load error $code ${description.orEmpty()} mainFrame=$mainFrame url=${url.orEmpty()}")
+     }
+ 
++    /** The WebView's own process ended. [didCrash] tells a crash from Android ending it; [priorityAtExit] is the WebView's renderer priority number. */
++    fun processGone(didCrash: Boolean, priorityAtExit: Int, appOnScreen: Boolean) {
++        Counters.inc(if (didCrash) "web.processGone.crashed" else "web.processGone.endedByAndroid")
++        val how = if (didCrash) "it crashed" else "it did not crash, Android ended it (usually for memory)"
++        val onScreen = if (appOnScreen) "yes" else "no"
++        Diag.w("web", "web page process lost: $how; priority at exit: ${rendererPriorityName(priorityAtExit)}; app on screen: $onScreen")
++    }
++
++    /** Names for the WebView renderer priorities 0, 1 and 2. */
++    fun rendererPriorityName(priority: Int): String = when (priority) {
++        0 -> "waived (lowest)"
++        1 -> "bound"
++        2 -> "important (same as the app)"
++        else -> "unknown ($priority)"
++    }
++
+     /** `sourceId:line` for a console message, with the script's URL cut to host and path by the redactor later. */
+     fun source(sourceId: String?, line: Int): String {
+         if (sourceId.isNullOrBlank()) return ""
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index e8f0144..3e62fe2 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -31,6 +31,7 @@
+     <string name="download_cancel">Cancel</string>
+     <string name="download_queued">Waiting to download</string>
+     <string name="download_added">Download added to your offline library</string>
++    <string name="web_stopped_repeatedly">The web page stopped again and again. Close CleanTube and open it again.</string>
+     <string name="navigation_home">Home</string>
+     <string name="navigation_home_description">Open the video browser</string>
+     <string name="navigation_offline">Offline</string>
+diff --git a/app/src/test/java/com/example/cleantube/WebRecoveryTest.kt b/app/src/test/java/com/example/cleantube/WebRecoveryTest.kt
+new file mode 100644
+index 0000000..16f512e
+--- /dev/null
++++ b/app/src/test/java/com/example/cleantube/WebRecoveryTest.kt
+@@ -0,0 +1,78 @@
++package com.example.cleantube
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class WebRecoveryTest {
++    // ---- which page to load again -------------------------------------------------------------------------------
++
++    @Test
++    fun anOrdinaryPageIsLoadedAgain() {
++        assertEquals("https://m.youtube.com/watch?v=abc", WebRecovery.reloadUrl("https://m.youtube.com/watch?v=abc"))
++        assertEquals("http://example.test/", WebRecovery.reloadUrl("  http://example.test/  "))
++        assertEquals("HTTPS://M.YOUTUBE.COM/", WebRecovery.reloadUrl("HTTPS://M.YOUTUBE.COM/"))
++    }
++
++    @Test
++    fun anythingElseGoesBackToTheStartPage() {
++        assertEquals(WebRecovery.START_URL, WebRecovery.reloadUrl(""))
++        assertEquals(WebRecovery.START_URL, WebRecovery.reloadUrl("   "))
++        assertEquals(WebRecovery.START_URL, WebRecovery.reloadUrl("chrome://crash"))
++        assertEquals(WebRecovery.START_URL, WebRecovery.reloadUrl("about:blank"))
++        assertEquals(WebRecovery.START_URL, WebRecovery.reloadUrl("javascript:void(0)"))
++        assertEquals(WebRecovery.START_URL, WebRecovery.reloadUrl("file:///sdcard/page.html"))
++    }
++
++    // ---- how often a reload is allowed --------------------------------------------------------------------------
++
++    @Test
++    fun threeReloadsInTheWindowAreAllowedAndTheFourthIsNot() {
++        val limiter = ReloadLimiter(maxReloads = 3, windowMs = 120_000L)
++        assertTrue(limiter.tryReload(0L))
++        assertTrue(limiter.tryReload(10_000L))
++        assertTrue(limiter.tryReload(20_000L))
++        assertFalse(limiter.tryReload(30_000L))
++    }
++
++    @Test
++    fun theWindowSlidesAndTheEdgeStillCounts() {
++        val limiter = ReloadLimiter(maxReloads = 3, windowMs = 120_000L)
++        assertTrue(limiter.tryReload(0L))
++        assertTrue(limiter.tryReload(1_000L))
++        assertTrue(limiter.tryReload(2_000L))
++        assertFalse(limiter.tryReload(120_000L))   // exactly one window after the first: it still counts
++        assertTrue(limiter.tryReload(120_001L))    // one millisecond later it has expired
++    }
++
++    @Test
++    fun aRefusedReloadIsNotCounted() {
++        val limiter = ReloadLimiter(maxReloads = 3, windowMs = 120_000L)
++        assertTrue(limiter.tryReload(0L))
++        assertTrue(limiter.tryReload(50_000L))
++        assertTrue(limiter.tryReload(100_000L))
++        repeat(5) { assertFalse(limiter.tryReload(110_000L)) }
++        assertTrue(limiter.tryReload(120_001L))    // the one at 0 expired; refusals left no trace
++        assertFalse(limiter.tryReload(150_000L))   // 50,000 / 100,000 / 120,001 are inside the window
++        assertTrue(limiter.tryReload(170_001L))    // 50,000 expired
++    }
++
++    @Test
++    fun theLimitsCanBeChosen() {
++        val limiter = ReloadLimiter(maxReloads = 1, windowMs = 1_000L)
++        assertTrue(limiter.tryReload(0L))
++        assertFalse(limiter.tryReload(500L))
++        assertTrue(limiter.tryReload(1_001L))
++    }
++
++    @Test
++    fun theDefaultsAreThreeReloadsInTwoMinutes() {
++        val limiter = ReloadLimiter()
++        assertTrue(limiter.tryReload(0L))
++        assertTrue(limiter.tryReload(1L))
++        assertTrue(limiter.tryReload(2L))
++        assertFalse(limiter.tryReload(3L))
++        assertTrue(limiter.tryReload(120_001L))
++    }
++}
+diff --git a/app/src/test/java/com/example/cleantube/diag/ProbesTest.kt b/app/src/test/java/com/example/cleantube/diag/ProbesTest.kt
+index ba7e9da..66e5729 100644
+--- a/app/src/test/java/com/example/cleantube/diag/ProbesTest.kt
++++ b/app/src/test/java/com/example/cleantube/diag/ProbesTest.kt
+@@ -375,4 +375,13 @@ class ProbesTest {
+         assertEquals("", WebDiag.source("", 3))
+         assertEquals("", WebDiag.source(null, 3))
+     }
++
++    @Test
++    fun theWebViewsProcessPrioritiesHaveNames() {
++        assertEquals("waived (lowest)", WebDiag.rendererPriorityName(0))
++        assertEquals("bound", WebDiag.rendererPriorityName(1))
++        assertEquals("important (same as the app)", WebDiag.rendererPriorityName(2))
++        assertEquals("unknown (7)", WebDiag.rendererPriorityName(7))
++        assertEquals("unknown (-1)", WebDiag.rendererPriorityName(-1))
++    }
+ }
+diff --git a/docs/milestones/M03c.md b/docs/milestones/M03c.md
+new file mode 100644
+index 0000000..a627388
+--- /dev/null
++++ b/docs/milestones/M03c.md
+@@ -0,0 +1,105 @@
++# M03c renderer-recovery
++
++Follow-up to M03b, built from the report you sent on 11 Dec (18:42, debug build `1.9.0-m03b-debug`). It is the whole M03b app
++and diagnostics kit plus the first half of milestone M09: the part that stops Android ending the app in the background.
++M04 waits for your report on this build.
++
++## What the report showed
++
++1. **The M03b fix held.** The kill tool at 18:36:41 left one signal record and no crash record. After the real end at 18:37:50
++   (the app was in the background) nothing restarted and nothing crashed in the four minutes until you reopened the app; the
++   event log has no `audio service created` line in that window. (M03a crashed after 5 minutes 23 seconds.)
++2. **Why the app keeps being ended in the background: found.** All four endings in the background (M03a 12:47:47 and 12:55:09,
++   M03b 18:24:08 and 18:37:50) come 0.3 to 0.5 seconds after Android ended the web view's own process, the "WebView sandbox"
++   that draws the page (it shows in the exit records just before the app's own). Android's documentation says what follows:
++   an app that does not handle the loss of that process "will exit too". CleanTube did not handle it, so every time memory ran
++   short the page's process went first and took the app with it. At 18:23 and 18:37 the phone had 510 to 650 MB free.
++   The two endings that came from the kill tool and the Test crash show the opposite order (the app first, the web process
++   after), which is how the two cases can be told apart.
++3. **Downloads still work** (36 MB, 3.5 minutes, "Download succeeded."), the engine check is unchanged, Power saver was off.
++   Because the app was installed again, Data Saver ("restricts this app in the background") and battery optimisation ("not
++   exempt") are back to their defaults; set them again in Settings > Apps > CleanTube debug if downloads should go on with
++   the screen off.
++4. **The kit**: the 1,000-line tool kept the older log (it starts at your first launch, 18:21); the crash trace in the system
++   log tail is whole; Test crash and Freeze worked again.
++5. **StrictMode (debug)**: the same two as before (a disk read when the library object is created, an untagged network socket
++   in the yt-dlp update) plus main-thread reads of the library file when a download is queued and when an offline video opens.
++   They belong to M07 and M10. Reads inside Android's own Toast are not ours and are ignored.
++
++## What changed
++
++- **`MainActivity`**: Android calls `onRenderProcessGone` when the web page's process is gone; the app now answers "handled".
++  The dead view is removed and destroyed, a fresh one takes its place, and the page loads again:
++  - **App on screen**: at once, the page that was open (a debug or empty address goes back to the start page). At most
++    3 times in 2 minutes; after that you get "The web page stopped again and again. Close CleanTube and open it again." and
++    the next visit tries once more.
++  - **App in the background**: nothing is loaded (it would start a video behind your back). The audio keep-alive service is
++    stopped, unless the offline player is playing, so no wake lock is held for a page that is gone. The page loads when you
++    come back. If the library or the offline player was the open screen, the page waits for Home.
++  - Fullscreen is closed, and the playing state is reset.
++- The web view is now built by one function, `createWebView()`; its settings, bridge and clients moved there unchanged. At
++  start, if the saved page state cannot be restored, the start page loads (it used to stay blank).
++- **`WebRecovery.kt`**: the page to reload and the reload limit, as plain Kotlin with unit tests.
++- **Debug tool** *Crash the web page's process (in 10 s)*: Android documents opening `chrome://crash` as the way to test this.
++  The 10 seconds leave time to press Home first.
++- **Log**: `web page process lost: …` (crashed or ended by Android, its priority, whether the app was on screen), a memory
++  line `web process lost: …`, `page back N ms after the web process was lost`, and the counters `web.processGone.crashed` and
++  `web.processGone.endedByAndroid`.
++- Version name `1.9.0-m03c` (debug: `1.9.0-m03c-debug`); the version code stays 8.
++
++Not changed on purpose: when the page's process is lost while a video plays in the background, the sound stops (the player
++lived in that process) and the app stays open; keeping the sound going is M12. LeakCanary stays in M09 itself.
++
++Files: `gradle.properties`, `MainActivity.kt`, `WebRecovery.kt` (new), `diag/Probes.kt`, `diag/DiagActions.kt` (new),
++`diag/DiagBuiltins.kt`, `res/values/strings.xml`, `README.md`, and the tests `WebRecoveryTest.kt` (new) and `ProbesTest.kt`.
++
++## What I ran here
++
++- **98 unit tests** pass with the real Kotlin compiler (90 in M03b): 7 for the reload rules (which page, the limit and its
++  sliding window, refused reloads not counted) and 1 for the priority names.
++- Static checks (26 XML files, 304 resource references) and the missing-import check: clean apart from the same false alarms
++  as before (`RegexOption`, `CustomViewCallback`).
++- The before/after compile without the Android SDK, against M03b: no syntax errors; the new messages are `onRenderProcessGone
++  overrides nothing` and two "cannot infer type" messages that follow from the unresolved Android classes. As before, this
++  cannot prove that the Android-bound files compile.
++- I read the whole `MainActivity` diff line by line. I checked Android's page on WebView termination.
++
++## What only your laptop and phone can confirm
++
++- That the build compiles (new Android calls: `RenderProcessGoneDetail`, `didCrash()`, `rendererPriorityAtExit()`,
++  `addView(view, 0, params)`, `postDelayed`, `stopService`). If a line is rejected, send me the first lines of the error.
++- That opening `chrome://crash` ends the page's process on your WebView, and that the replacement view shows the page, still
++  signed in, and plays video.
++- That a real memory ending in the background now leaves the app open.
++
++## Test on the phone
++
++1. Build the **debug** variant and install it. Android replaces your M03b debug build and keeps its data. The title of Logs
++   reads `Diagnostics 1.9.0-m03c-debug`.
++2. Open any video in the app. Logs > **Debug tools** > *Crash the web page's process (in 10 s)*. Go back to the video and stay on
++   screen. After 10 seconds the page goes blank and comes back within a few seconds. The app must stay open.
++3. Do it once more, but press **Home** right after tapping, wait a minute, and come back. The page loads when you return, the
++   app was not closed, and the "CleanTube Background Audio" notification was gone while you were away.
++4. Use the app as usual for a few minutes, including leaving it for 2 to 3 minutes while you use another app, as in your last
++   test. If Android ends the page's process now, the app stays and reloads.
++5. Logs > **Add a note** with what you saw, then **Share report** (or **Save to Downloads**), and send me the file.
++
++## What the report should show
++
++- Event log: `tool: ending the web page's process now`, then `web page process lost: it crashed; … app on screen: yes` (or
++  `no` for the second test), then `loading the page again…` and `page back … ms after the web process was lost`.
++- Counters: `web.processGone.crashed`, and `web.processGone.endedByAndroid` if Android ended it by itself.
++- Under "Why earlier processes ended": no `SIGNALED` or `CRASH` record for the app at those times.
++
++## If it fails
++
++- **A compile error**: send me the first lines. To carry on meanwhile, build M03b again.
++- **The tool does nothing** (no `web page process lost` line after `ending the web page's process now`): this WebView ignores
++  that address. Then the real thing is the test: use the app as in step 4 and send the report.
++- **The page stays blank or the app closes**: send the report; the log lines above show how far recovery got.
++- **The toast "The web page stopped again and again"** appears: send the report.
++
++## Revert
++
++Install the M03b build (same version code, so it replaces this one), or uninstall "CleanTube debug". Nothing outside this
++folder was touched.
+diff --git a/gradle.properties b/gradle.properties
+index d102228..0c91838 100644
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -2,4 +2,4 @@ android.useAndroidX=true
+ kotlin.code.style=official
+ org.gradle.jvmargs=-Xmx2048m
+ # Changes with every milestone zip; part of the version name
+-cleantube.milestone=m03b
++cleantube.milestone=m03c

@@ -1,0 +1,689 @@
+diff --git a/app/src/androidTest/java/com/example/cleantube/OfflineLibraryProgressTest.kt b/app/src/androidTest/java/com/example/cleantube/OfflineLibraryProgressTest.kt
+index fb06c17..87f936e 100644
+--- a/app/src/androidTest/java/com/example/cleantube/OfflineLibraryProgressTest.kt
++++ b/app/src/androidTest/java/com/example/cleantube/OfflineLibraryProgressTest.kt
+@@ -6,7 +6,6 @@ import android.widget.ProgressBar
+ import android.widget.TextView
+ import androidx.test.platform.app.InstrumentationRegistry
+ import org.junit.Assert.assertEquals
+-import org.junit.Assert.assertFalse
+ import org.junit.Assert.assertTrue
+ import org.junit.Test
+ 
+@@ -35,7 +34,8 @@ class OfflineLibraryProgressTest {
+         assertEquals(View.VISIBLE, progress.visibility)
+         assertEquals(9, progress.progress)
+         assertTrue(progressLabel.text.contains("9%"))
+-        assertFalse(play.isEnabled)
++        // For a running download this button is the Pause control, so it must be enabled.
++        assertTrue(play.isEnabled)
+         assertEquals(context.getString(R.string.download_pause), play.text)
+         assertEquals(context.getString(R.string.download_cancel), cancel.text)
+ 
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 8f983e5..cdf1483 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -37,13 +37,6 @@
+             android:name=".OfflineDownloadService"
+             android:exported="false"
+             android:foregroundServiceType="dataSync" />
+-        <receiver
+-            android:name=".OfflineDownloadReceiver"
+-            android:exported="false">
+-            <intent-filter>
+-                <action android:name="android.intent.action.DOWNLOAD_COMPLETE" />
+-            </intent-filter>
+-        </receiver>
+ 
+         <!-- Lets the share sheet read the diagnostic report. Only the cache folder named in diag_file_paths.xml. -->
+         <provider
+diff --git a/app/src/main/java/com/example/cleantube/DownloadProgress.kt b/app/src/main/java/com/example/cleantube/DownloadProgress.kt
+index 1a23bef..f7793a6 100644
+--- a/app/src/main/java/com/example/cleantube/DownloadProgress.kt
++++ b/app/src/main/java/com/example/cleantube/DownloadProgress.kt
+@@ -99,14 +99,42 @@ data class DownloadProgress(
+     }
+ }
+ 
+-class DownloadProgressParser {
++/**
++ * What the progress parser saw during one download: counts and a few cleaned sample lines, nothing else, so it can go into
++ * the diagnostic report. It shows on real yt-dlp output whether sizes, speeds and times are being read (REL-17).
++ */
++data class ProgressLineStats(
++    val lines: Int,
++    val progressLines: Int,
++    val withTotalSize: Int,
++    val withSpeed: Int,
++    val withEta: Int,
++    val knownTotalBytes: Long?
++) {
++    fun summary(): String = buildString {
++        append("$progressLines progress lines in $lines lines read; total size in $withTotalSize of $progressLines, ")
++        append("speed in $withSpeed of $progressLines, time left in $withEta of $progressLines; total size known: ")
++        append(knownTotalBytes?.let { DownloadProgress.formatBytes(it) } ?: "no")
++    }
++}
++
++class DownloadProgressParser(private val sampleLimit: Int = 3) {
++    private var lines = 0
++    private var progressLines = 0
++    private var withTotalSize = 0
++    private var withSpeed = 0
++    private var withEta = 0
++    private var samplesKept = 0
++    private var sampleToTake: String? = null
+     private var previousPercent: Double? = null
+     private var completedBytes = 0L
+     private var completedTotal = 0L
+     private var streamBytes = 0L
+     private var streamTotal: Long? = null
+ 
++    @Synchronized
+     fun parse(progress: Float, etaSeconds: Long, line: String): DownloadProgress {
++        lines++
+         if (isProcessingLine(line)) {
+             return DownloadProgress(
+                 percent = 100,
+@@ -122,7 +150,9 @@ class DownloadProgressParser {
+             ?.coerceIn(0.0, 100.0)
+         val parsedTotal = TOTAL_BYTES.find(line)?.groupValues?.getOrNull(1)?.let(::parseBytes)
+         val parsedSpeed = SPEED.find(line)?.groupValues?.getOrNull(1)?.let(::parseBytes)
+-        val eta = ETA.find(line)?.groupValues?.getOrNull(1)?.let(::parseEta) ?: etaSeconds
++        val lineEta = ETA.find(line)?.groupValues?.getOrNull(1)?.let(::parseEta)
++        val eta = lineEta ?: etaSeconds
++        noteLine(line, parsedTotal, parsedSpeed, lineEta)
+ 
+         if (currentPercent != null && previousPercent != null && currentPercent + 8.0 < previousPercent!!) {
+             streamTotal?.let { total ->
+@@ -156,6 +186,39 @@ class DownloadProgressParser {
+         )
+     }
+ 
++    /** Counts and totals so far; safe to call from another thread than the one parsing. */
++    @Synchronized
++    fun stats() = ProgressLineStats(
++        lines = lines,
++        progressLines = progressLines,
++        withTotalSize = withTotalSize,
++        withSpeed = withSpeed,
++        withEta = withEta,
++        knownTotalBytes = (completedTotal + (streamTotal ?: 0L)).takeIf { it > 0L }
++    )
++
++    /**
++     * A cleaned progress line that gave no total size, once, the first few times it happens; null otherwise. The caller logs
++     * it, so a download whose sizes are not read leaves its first lines in the report.
++     */
++    @Synchronized
++    fun takeNewSample(): String? = sampleToTake.also { sampleToTake = null }
++
++    private fun noteLine(line: String, total: Long?, speed: Long?, lineEta: Long?) {
++        if (!(line.contains("[download]") && PERCENT.containsMatchIn(line))) return
++        progressLines++
++        if (total != null) withTotalSize++
++        else if (samplesKept < sampleLimit) {
++            samplesKept++
++            sampleToTake = cleanSample(line)
++        }
++        if (speed != null) withSpeed++
++        if (lineEta != null) withEta++
++    }
++
++    private fun cleanSample(line: String): String =
++        line.trim().replace(WHITESPACE, " ").take(SAMPLE_LENGTH).replace(UNSAFE, "?")
++
+     private fun isProcessingLine(line: String): Boolean {
+         val value = line.lowercase(Locale.ROOT)
+         return listOf("[merger]", "[extractaudio]", "post-process", "postprocess", "fixup:", "merging formats")
+@@ -190,9 +253,13 @@ class DownloadProgressParser {
+     private companion object {
+         val PERCENT = Regex("([0-9]+(?:\\.[0-9]+)?)%")
+         val SIZE = Regex("([0-9]+(?:\\.[0-9]+)?)\\s*([KMGT]?i?B)", RegexOption.IGNORE_CASE)
+-        val TOTAL_BYTES = Regex("\\bof\\s+~?([0-9]+(?:\\.[0-9]+)?\\s*[KMGT]?i?B)", RegexOption.IGNORE_CASE)
+-        val SPEED = Regex("\\bat\\s+~?([0-9]+(?:\\.[0-9]+)?\\s*[KMGT]?i?B)/s", RegexOption.IGNORE_CASE)
++        // yt-dlp pads an estimated size as "~ 54.00MiB" (a tilde, then spaces), so allow whitespace after the tilde.
++        val TOTAL_BYTES = Regex("\\bof\\s+~?\\s*([0-9]+(?:\\.[0-9]+)?\\s*[KMGT]?i?B)", RegexOption.IGNORE_CASE)
++        val SPEED = Regex("\\bat\\s+~?\\s*([0-9]+(?:\\.[0-9]+)?\\s*[KMGT]?i?B)/s", RegexOption.IGNORE_CASE)
+         val ETA = Regex("\\bETA\\s+([0-9:]+)", RegexOption.IGNORE_CASE)
++        val WHITESPACE = Regex("\\s+")
++        val UNSAFE = Regex("[^A-Za-z0-9 .,:/%()\\[\\]~=_-]")
++        const val SAMPLE_LENGTH = 140
+ 
+         private fun Double.pow(exponent: Int): Double {
+             var result = 1.0
+diff --git a/app/src/main/java/com/example/cleantube/OfflineDownloadReceiver.kt b/app/src/main/java/com/example/cleantube/OfflineDownloadReceiver.kt
+deleted file mode 100644
+index 9391d33..0000000
+--- a/app/src/main/java/com/example/cleantube/OfflineDownloadReceiver.kt
++++ /dev/null
+@@ -1,39 +0,0 @@
+-package com.example.cleantube
+-
+-import android.content.BroadcastReceiver
+-import android.content.Context
+-import android.content.Intent
+-import android.app.DownloadManager
+-
+-class OfflineDownloadReceiver : BroadcastReceiver() {
+-    override fun onReceive(context: Context, intent: Intent) {
+-        if (intent.action == "android.intent.action.DOWNLOAD_COMPLETE") {
+-            val id = intent.getLongExtra("extra_download_id", -1L)
+-            DiagnosticLog.info(context, "DownloadManager completed broadcast id=$id")
+-            if (id >= 0) {
+-                val manager = context.getSystemService(DownloadManager::class.java)
+-                manager.query(DownloadManager.Query().setFilterById(id))?.use { cursor ->
+-                    if (cursor.moveToFirst()) {
+-                        val status = cursor.getInt(
+-                            cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)
+-                        )
+-                        val reason = cursor.getInt(
+-                            cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON)
+-                        )
+-                        val uri = cursor.getString(
+-                            cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_URI)
+-                        )
+-                        DiagnosticLog.info(
+-                            context,
+-                            "DownloadManager result id=$id status=$status reason=$reason uri=$uri"
+-                        )
+-                        DiagnosticLog.info(
+-                            context,
+-                            "Legacy DownloadManager broadcast ignored; yt-dlp owns offline downloads"
+-                        )
+-                    }
+-                }
+-            }
+-        }
+-    }
+-}
+diff --git a/app/src/main/java/com/example/cleantube/OfflineModels.kt b/app/src/main/java/com/example/cleantube/OfflineModels.kt
+new file mode 100644
+index 0000000..80a518d
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/OfflineModels.kt
+@@ -0,0 +1,35 @@
++package com.example.cleantube
++
++// Plain data types shared by the repository, the services and the screens. Keep this file free of Android
++// imports: it lets JVM unit tests (and the checks that run without the Android SDK) use these types.
++
++enum class QualityPreset(
++    val label: String,
++    val formatSelector: String,
++    val sortOrder: String,
++    val isAudioOnly: Boolean
++) {
++    HD_1080("1080p Full HD (MP4)", "bv*[height<=1080]+ba[ext=m4a]/b[height<=1080]", "res:1080,vcodec:h264,acodec:m4a", false),
++    HD_720("720p HD (MP4)", "bv*[height<=720]+ba[ext=m4a]/b[height<=720]", "res:720,vcodec:h264,acodec:m4a", false),
++    SD_360("360p Data Saver (MP4)", "bv*[height<=360]+ba[ext=m4a]/b[height<=360]", "res:360,vcodec:h264,acodec:m4a", false),
++    AUDIO("Audio Only (M4A)", "ba[ext=m4a]/ba", "abr,acodec:m4a", true)
++}
++
++data class OfflineItem(
++    val id: String,
++    var title: String,
++    var channel: String,
++    var sourceUrl: String,
++    var formatLabel: String,
++    var presetName: String,
++    var fileName: String,
++    var isAudioOnly: Boolean,
++    var isCompleted: Boolean,
++    var status: String,
++    var errorReason: String? = null,
++    var actualResolution: String? = null,
++    var actualSizeMb: String? = null,
++    var progressPercent: Int? = null,
++    var downloadedBytes: Long? = null,
++    var totalBytes: Long? = null
++)
+diff --git a/app/src/main/java/com/example/cleantube/OfflineRepository.kt b/app/src/main/java/com/example/cleantube/OfflineRepository.kt
+index 034cda8..2ad8815 100644
+--- a/app/src/main/java/com/example/cleantube/OfflineRepository.kt
++++ b/app/src/main/java/com/example/cleantube/OfflineRepository.kt
+@@ -5,6 +5,7 @@ import android.media.MediaMetadataRetriever
+ import android.net.Uri
+ import android.os.Environment
+ import android.webkit.CookieManager
++import com.example.cleantube.diag.Diag
+ import com.yausername.ffmpeg.FFmpeg
+ import com.yausername.youtubedl_android.YoutubeDL
+ import com.yausername.youtubedl_android.YoutubeDLRequest
+@@ -21,37 +22,6 @@ import org.json.JSONObject
+ import java.io.File
+ import java.util.concurrent.ConcurrentHashMap
+ 
+-enum class QualityPreset(
+-    val label: String,
+-    val formatSelector: String,
+-    val sortOrder: String,
+-    val isAudioOnly: Boolean
+-) {
+-    HD_1080("1080p Full HD (MP4)", "bv*[height<=1080]+ba[ext=m4a]/b[height<=1080]", "res:1080,vcodec:h264,acodec:m4a", false),
+-    HD_720("720p HD (MP4)", "bv*[height<=720]+ba[ext=m4a]/b[height<=720]", "res:720,vcodec:h264,acodec:m4a", false),
+-    SD_360("360p Data Saver (MP4)", "bv*[height<=360]+ba[ext=m4a]/b[height<=360]", "res:360,vcodec:h264,acodec:m4a", false),
+-    AUDIO("Audio Only (M4A)", "ba[ext=m4a]/ba", "abr,acodec:m4a", true)
+-}
+-
+-data class OfflineItem(
+-    val id: String,
+-    var title: String,
+-    var channel: String,
+-    var sourceUrl: String,
+-    var formatLabel: String,
+-    var presetName: String,
+-    var fileName: String,
+-    var isAudioOnly: Boolean,
+-    var isCompleted: Boolean,
+-    var status: String,
+-    var errorReason: String? = null,
+-    var actualResolution: String? = null,
+-    var actualSizeMb: String? = null,
+-    var progressPercent: Int? = null,
+-    var downloadedBytes: Long? = null,
+-    var totalBytes: Long? = null
+-)
+-
+ class OfflineRepository private constructor(private val context: Context) {
+     private val directory = File(
+         context.getExternalFilesDir(Environment.DIRECTORY_MOVIES),
+@@ -156,6 +126,7 @@ class OfflineRepository private constructor(private val context: Context) {
+                     runCatching { YoutubeDL.getInstance().destroyProcessById(id) }
+                 } else {
+                     val progress = parser.parse(percent, etaSeconds, line.orEmpty())
++                    parser.takeNewSample()?.let { Diag.i("download", "progress line without a total size: $it") }
+                     _downloadProgress.update { it + (id to progress) }
+                 }
+             }
+@@ -203,6 +174,10 @@ class OfflineRepository private constructor(private val context: Context) {
+         } finally {
+             cookieFile?.delete()
+             _downloadProgress.update { it - id }
++            runCatching {
++                val stats = parser.stats()
++                if (stats.lines > 0) Diag.i("download", "id=$id: ${stats.summary()}")
++            }
+         }
+     }
+ 
+diff --git a/app/src/test/java/com/example/cleantube/DownloadProgressParserTest.kt b/app/src/test/java/com/example/cleantube/DownloadProgressParserTest.kt
+index eee6b75..a63efdc 100644
+--- a/app/src/test/java/com/example/cleantube/DownloadProgressParserTest.kt
++++ b/app/src/test/java/com/example/cleantube/DownloadProgressParserTest.kt
+@@ -2,6 +2,7 @@ package com.example.cleantube
+ 
+ import org.junit.Assert.assertEquals
+ import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotNull
+ import org.junit.Assert.assertNull
+ import org.junit.Assert.assertTrue
+ import org.junit.Test
+@@ -103,6 +104,209 @@ class DownloadProgressParserTest {
+         assertFalse(queuedState.canPause)
+     }
+ 
++    @Test
++    fun readsAnEstimatedTotalThatHasSpacesAfterTheTilde() {
++        // yt-dlp pads the estimated size of a fragmented download as "~ 50.00MiB" (REL-17).
++        val progress = DownloadProgressParser().parse(
++            10f,
++            -1L,
++            "[download]  10.0% of ~  50.00MiB at  2.00MiB/s ETA 00:20 (frag 3/30)"
++        )
++
++        assertEquals(50L * 1024L * 1024L, progress.totalBytes)
++        assertEquals(5L * 1024L * 1024L, progress.downloadedBytes)
++        assertEquals(2L * 1024L * 1024L, progress.speedBytesPerSecond)
++        assertEquals(20L, progress.etaSeconds)
++        assertEquals(10, progress.percent)
++    }
++
++    @Test
++    fun readsEstimatesWithoutPaddingAndExactSizesWithPadding() {
++        val tight = DownloadProgressParser().parse(
++            20f,
++            -1L,
++            "[download] 20.0% of ~100.00MiB at 1.00MiB/s ETA 01:20"
++        )
++        assertEquals(100L * 1024L * 1024L, tight.totalBytes)
++        assertEquals(80L, tight.etaSeconds)
++
++        val padded = DownloadProgressParser().parse(
++            20f,
++            -1L,
++            "[download]  20.0% of   100.00MiB at     1.00MiB/s ETA 01:20"
++        )
++        assertEquals(100L * 1024L * 1024L, padded.totalBytes)
++        assertEquals(1024L * 1024L, padded.speedBytesPerSecond)
++    }
++
++    @Test
++    fun unknownSpeedAndEtaStayEmpty() {
++        val progress = DownloadProgressParser().parse(
++            0f,
++            -1L,
++            "[download]   0.0% of ~  35.71MiB at  Unknown B/s ETA Unknown"
++        )
++
++        assertNotNull(progress.totalBytes)
++        assertNull(progress.speedBytesPerSecond)
++        assertNull(progress.etaSeconds)
++        assertEquals(0, progress.percent)
++    }
++
++    @Test
++    fun parsesEtaInMinutesAndHours() {
++        fun eta(text: String) =
++            DownloadProgressParser().parse(5f, -1L, "[download] 5.0% of 10.00MiB ETA $text").etaSeconds
++
++        assertEquals(20L, eta("00:20"))
++        assertEquals(80L, eta("01:20"))
++        assertEquals(3723L, eta("1:02:03"))
++        // Minutes or seconds above 59 are not a time, so the value passed in (-1, unknown) is kept.
++        assertNull(eta("01:75"))
++    }
++
++    @Test
++    fun usesTheProgressArgumentWhenTheLineHasNoPercent() {
++        val progress = DownloadProgressParser().parse(42f, 7L, "some other output")
++
++        assertEquals(42, progress.percent)
++        assertEquals(7L, progress.etaSeconds)
++    }
++
++    @Test
++    fun aFinishedStreamNeverShowsMoreThan99Percent() {
++        val progress = DownloadProgressParser().parse(100f, 0L, "[download] 100.0% of 10.00MiB")
++
++        assertEquals(99, progress.percent)
++    }
++
++    @Test
++    fun summaryJoinsPercentSizeSpeedAndEta() {
++        val summary = DownloadProgress(
++            percent = 50,
++            downloadedBytes = 5L * 1024L * 1024L,
++            totalBytes = 10L * 1024L * 1024L,
++            speedBytesPerSecond = 1024L * 1024L,
++            etaSeconds = 5L
++        ).summary()
++
++        assertEquals("50% \u00b7 5.0 MB / 10.0 MB \u00b7 1.0 MB/s \u00b7 5s left", summary)
++    }
++
++    @Test
++    fun summaryWithoutAPercentSaysDownloading() {
++        assertEquals("Downloading", DownloadProgress(null).summary())
++    }
++
++    @Test
++    fun startingProgressIsIndeterminate() {
++        val starting = DownloadProgress.starting()
++
++        assertTrue(starting.isIndeterminate)
++        assertTrue(starting.summary().startsWith("Starting"))
++    }
++
++    @Test
++    fun formatsByteCountsAtEachUnit() {
++        assertEquals("0 B", DownloadProgress.formatBytes(0L))
++        assertEquals("1023 B", DownloadProgress.formatBytes(1023L))
++        assertEquals("1.0 KB", DownloadProgress.formatBytes(1024L))
++        assertEquals("1.5 GB", DownloadProgress.formatBytes(1536L * 1024L * 1024L))
++        assertEquals("\u2014", DownloadProgress.formatBytes(-1L))
++    }
++
++    @Test
++    fun finishedAndMissingItemsOfferNoControls() {
++        val done = DownloadNotificationState.create(testItem("COMPLETED"), null, "Paused", "Queued", "Starting")
++        assertFalse(done.canPause)
++        assertFalse(done.canResume)
++        assertFalse(done.canCancel)
++
++        val missing = DownloadNotificationState.create(null, null, "Paused", "Queued", "Starting")
++        assertEquals("Starting", missing.text)
++        assertFalse(missing.canCancel)
++        assertTrue(missing.isIndeterminate)
++    }
++
++    @Test
++    fun statsCountProgressLinesAndWhatEachOneGave() {
++        val parser = DownloadProgressParser()
++        parser.parse(0f, -1L, "[youtube] abc: Downloading webpage")
++        parser.parse(0f, -1L, "[download]   0.0% of ~  54.00MiB at  Unknown B/s ETA Unknown (frag 0/20)")
++        parser.parse(50f, 23L, "[download]  50.0% of ~  54.00MiB at    1.20MiB/s ETA 00:23 (frag 10/20)")
++        parser.parse(50f, 23L, "[download] Destination: video.f137.mp4")
++        parser.parse(100f, 0L, "[Merger] Merging formats into \"video.mp4\"")
++
++        val stats = parser.stats()
++
++        assertEquals(5, stats.lines)
++        assertEquals(2, stats.progressLines)
++        assertEquals(2, stats.withTotalSize)
++        assertEquals(1, stats.withSpeed)
++        assertEquals(1, stats.withEta)
++        assertEquals(54L * 1024L * 1024L, stats.knownTotalBytes)
++        assertNull(parser.takeNewSample())
++    }
++
++    @Test
++    fun theTotalKnownCoversEveryStreamOfTheDownload() {
++        val parser = DownloadProgressParser()
++        parser.parse(100f, 0L, "[download] 100.0% of 10.00MiB")
++        parser.parse(0f, -1L, "[download] 0.0% of 5.00MiB")
++
++        assertEquals(15L * 1024L * 1024L, parser.stats().knownTotalBytes)
++    }
++
++    @Test
++    fun aProgressLineWithoutATotalLeavesAFewCleanedSamples() {
++        val parser = DownloadProgressParser(sampleLimit = 2)
++        val taken = mutableListOf<String>()
++        repeat(5) { index ->
++            parser.parse(index.toFloat(), -1L, "[download]  $index.0% of   N/A at  Unknown B/s ETA Unknown")
++            parser.takeNewSample()?.let(taken::add)
++        }
++
++        assertEquals(
++            listOf(
++                "[download] 0.0% of N/A at Unknown B/s ETA Unknown",
++                "[download] 1.0% of N/A at Unknown B/s ETA Unknown"
++            ),
++            taken
++        )
++        assertNull(parser.takeNewSample())
++        assertEquals(5, parser.stats().progressLines)
++        assertEquals(0, parser.stats().withTotalSize)
++        assertNull(parser.stats().knownTotalBytes)
++    }
++
++    @Test
++    fun samplesAreCleanedAndShortened() {
++        val parser = DownloadProgressParser()
++        parser.parse(5f, -1L, "[download]\t 5.0% of\t\"My video: it's 100%\"  <b>" + "x".repeat(300))
++
++        val sample = parser.takeNewSample()!!
++
++        assertTrue(sample.length <= 140)
++        assertFalse(sample.contains("\t"))
++        assertFalse(sample.contains("\""))
++        assertFalse(sample.contains("<"))
++        assertTrue(sample, sample.startsWith("[download] 5.0% of ?My video: it?s 100%?"))
++    }
++
++    @Test
++    fun theSummaryNamesWhatWasRead() {
++        val parser = DownloadProgressParser()
++        parser.parse(10f, -1L, "[download]  10.0% of ~  50.00MiB at  2.00MiB/s ETA 00:20 (frag 3/30)")
++        parser.parse(11f, -1L, "[download]  11.0% of   N/A at  Unknown B/s ETA Unknown")
++
++        assertEquals(
++            "2 progress lines in 2 lines read; total size in 1 of 2, speed in 1 of 2, time left in 1 of 2; " +
++                "total size known: 50.0 MB",
++            parser.stats().summary()
++        )
++        assertTrue(DownloadProgressParser().stats().summary().endsWith("total size known: no"))
++    }
++
+     private fun testItem(status: String) = OfflineItem(
+         id = "notification-test",
+         title = "Video",
+diff --git a/app/src/test/java/com/example/cleantube/OfflineModelsTest.kt b/app/src/test/java/com/example/cleantube/OfflineModelsTest.kt
+new file mode 100644
+index 0000000..3e56e2b
+--- /dev/null
++++ b/app/src/test/java/com/example/cleantube/OfflineModelsTest.kt
+@@ -0,0 +1,59 @@
++package com.example.cleantube
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertSame
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class OfflineModelsTest {
++    @Test
++    fun everyPresetCanBeFoundAgainByItsName() {
++        // The library stores a preset by name (OfflineItem.presetName) and looks it up when a download resumes.
++        QualityPreset.values().forEach { assertSame(it, QualityPreset.valueOf(it.name)) }
++    }
++
++    @Test
++    fun onlyTheAudioPresetIsAudioOnly() {
++        assertEquals(listOf(QualityPreset.AUDIO), QualityPreset.values().filter { it.isAudioOnly })
++    }
++
++    @Test
++    fun presetLabelsAreDistinctSoTheQualityPickerIsUnambiguous() {
++        val labels = QualityPreset.values().map { it.label }
++        assertEquals(labels.size, labels.toSet().size)
++    }
++
++    @Test
++    fun aVideoPresetCapsTheHeightTheSameWayInBothSelectors() {
++        // "bv*[height<=720]" and "res:720" must agree, or a 720p preset could end up with a 1080p file.
++        val heights = mapOf(
++            QualityPreset.HD_1080 to 1080,
++            QualityPreset.HD_720 to 720,
++            QualityPreset.SD_360 to 360
++        )
++        heights.forEach { (preset, height) ->
++            assertTrue("${preset.name} format selector", preset.formatSelector.contains("height<=$height"))
++            assertTrue("${preset.name} sort order", preset.sortOrder.startsWith("res:$height"))
++        }
++    }
++
++    @Test
++    fun anItemStartsWithoutProgressOrError() {
++        val item = OfflineItem(
++            id = "1",
++            title = "t",
++            channel = "",
++            sourceUrl = "https://www.youtube.com/watch?v=abc",
++            formatLabel = QualityPreset.HD_720.label,
++            presetName = QualityPreset.HD_720.name,
++            fileName = "1.mp4",
++            isAudioOnly = false,
++            isCompleted = false,
++            status = "QUEUED"
++        )
++        assertEquals(null, item.errorReason)
++        assertEquals(null, item.progressPercent)
++        assertEquals(null, item.downloadedBytes)
++        assertEquals(null, item.totalBytes)
++    }
++}
+diff --git a/docs/milestones/M04.md b/docs/milestones/M04.md
+new file mode 100644
+index 0000000..b9b6c42
+--- /dev/null
++++ b/docs/milestones/M04.md
+@@ -0,0 +1,76 @@
++# M04 test-seams
++
++Next in the plan after M21. Your m21 report (13 Dec, 16:44, note "All fine") is read: Home and the power button left the sound
++playing, Back went back a page and then left, the offline video floated and came back, and nothing floated for a browser
++video. Two things were not tried (a video in fullscreen with Home, and closing the floating window); they can wait.
++
++This build is the whole M21 app plus milestone M04. It changes little that you can see. Its job is to make more of the code
++testable here, fix one parser bug, and record what the download reader sees on real yt-dlp output.
++
++## What changed
++
++- `OfflineItem` and `QualityPreset` moved out of `OfflineRepository.kt` into `OfflineModels.kt`, which has no Android imports.
++  The download progress code depends on them, so it, and its tests, can now be compiled and run here for the first time.
++- The size reader accepts yt-dlp's estimated sizes. For a video that arrives in fragments yt-dlp writes `of ~  54.00MiB` with
++  spaces after the tilde, and the old pattern did not allow them, so the downloaded and total sizes were missing from the
++  notification and the Offline tab (REL-17).
++- A wrong assertion in the device test `OfflineLibraryProgressTest` is corrected (it said the Pause button must be disabled
++  while a download runs).
++- The old `OfflineDownloadReceiver` and its manifest entry are removed. It listened for Android's DownloadManager, which this
++  app does not use, and only wrote a log line.
++- 27 new unit tests, 138 in all: the progress reader (percent, sizes, speed, time left, several streams, processing lines,
++  the notification text), the models, and the new statistics below.
++- **Event log, new `download` lines.** The first three progress lines of a download that carry no total size are written,
++  cleaned and cut to 140 characters. At the end of every download, finished, paused, cancelled or failed, one summary:
++  `download: id=…: 120 progress lines in 160 lines read; total size in 118 of 120, speed in 115 of 120, time left in 110 of 120;
++  total size known: 54.0 MB`.
++- Version name `1.9.0-m04` (debug: `1.9.0-m04-debug`); the version code stays 8.
++
++Not changed: everything else behaves as in M21. The m21 report also showed 940 main-thread file reads in under six minutes,
++mostly from the download notification reading the library file on every progress update; that is M10.
++
++Files: `gradle.properties`, `AndroidManifest.xml`, `DownloadProgress.kt`, `OfflineModels.kt` (new), `OfflineRepository.kt`,
++`OfflineDownloadReceiver.kt` (removed), and the tests `DownloadProgressParserTest.kt`, `OfflineModelsTest.kt` (new) and the
++device test `OfflineLibraryProgressTest.kt`.
++
++## What I ran here
++
++- **138 unit tests** pass with the real Kotlin compiler (111 in M21). The progress reader's tests and the model tests had
++  not been able to run here before this build.
++- Static checks (26 XML files, 303 resource references) and the missing-import check: clean apart from the same false
++  alarms as before (`RegexOption`, `CustomViewCallback`).
++- The before/after compile without the Android SDK, against M21: no syntax errors and no new errors.
++- I read the whole diff.
++
++## What only your laptop and phone can confirm
++
++- That the build compiles. The only new lines that depend on Android are two `Diag.i(...)` calls in `OfflineRepository`.
++- That `./gradlew testDebugUnitTest` passes on your laptop (Gradle runs the tests against the real Android libraries; if it
++  prints FAILED, send me the first lines).
++- That a real download shows its sizes.
++
++## Test on the phone
++
++1. Build the **debug** variant and install it over M21. The title of Logs reads `Diagnostics 1.9.0-m04-debug`.
++2. From the browser, download a video of a few minutes at 720p.
++3. While it downloads, look at the notification and the Offline tab: there should be a percentage and sizes such as
++   `12.3 MB / 54.0 MB`.
++4. When it has finished, Logs > **Add a note** ("sizes shown" or "no sizes"), then **Share report** (or **Save to
++   Downloads**), and send me the file.
++5. Optional: pause the download once and resume it before the end.
++
++## What the report should show
++
++- One `download: id=…: … progress lines …; total size known: …` line for each download.
++- Up to three `download: progress line without a total size: …` lines. Zero is good.
++
++## If it fails
++
++- **A compile error**: send me the first lines. To carry on meanwhile, build M21 again.
++- **No sizes while downloading**: the sample lines show yt-dlp's exact wording, and I change the reader from that.
++- **A test fails in Gradle**: send the first lines of the failure.
++
++## Revert
++
++Install the M21 build (same version code, so it replaces this one), or uninstall "CleanTube debug". Nothing outside this
++folder was touched.
+diff --git a/gradle.properties b/gradle.properties
+index 06a6d00..5ddadb1 100644
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -2,4 +2,4 @@ android.useAndroidX=true
+ kotlin.code.style=official
+ org.gradle.jvmargs=-Xmx2048m
+ # Changes with every milestone zip; part of the version name
+-cleantube.milestone=m21
++cleantube.milestone=m04

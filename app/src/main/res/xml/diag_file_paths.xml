@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The only folder the diagnostics FileProvider can hand out: the report that is being shared, in the cache folder. -->
+<paths>
+    <cache-path
+        name="diag_reports"
+        path="diag-share/" />
+</paths>

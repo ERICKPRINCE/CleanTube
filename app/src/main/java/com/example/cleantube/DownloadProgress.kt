@@ -99,14 +99,42 @@ data class DownloadProgress(
     }
 }
 
-class DownloadProgressParser {
+/**
+ * What the progress parser saw during one download: counts and a few cleaned sample lines, nothing else, so it can go into
+ * the diagnostic report. It shows on real yt-dlp output whether sizes, speeds and times are being read (REL-17).
+ */
+data class ProgressLineStats(
+    val lines: Int,
+    val progressLines: Int,
+    val withTotalSize: Int,
+    val withSpeed: Int,
+    val withEta: Int,
+    val knownTotalBytes: Long?
+) {
+    fun summary(): String = buildString {
+        append("$progressLines progress lines in $lines lines read; total size in $withTotalSize of $progressLines, ")
+        append("speed in $withSpeed of $progressLines, time left in $withEta of $progressLines; total size known: ")
+        append(knownTotalBytes?.let { DownloadProgress.formatBytes(it) } ?: "no")
+    }
+}
+
+class DownloadProgressParser(private val sampleLimit: Int = 3) {
+    private var lines = 0
+    private var progressLines = 0
+    private var withTotalSize = 0
+    private var withSpeed = 0
+    private var withEta = 0
+    private var samplesKept = 0
+    private var sampleToTake: String? = null
     private var previousPercent: Double? = null
     private var completedBytes = 0L
     private var completedTotal = 0L
     private var streamBytes = 0L
     private var streamTotal: Long? = null
 
+    @Synchronized
     fun parse(progress: Float, etaSeconds: Long, line: String): DownloadProgress {
+        lines++
         if (isProcessingLine(line)) {
             return DownloadProgress(
                 percent = 100,
@@ -122,7 +150,9 @@ class DownloadProgressParser {
             ?.coerceIn(0.0, 100.0)
         val parsedTotal = TOTAL_BYTES.find(line)?.groupValues?.getOrNull(1)?.let(::parseBytes)
         val parsedSpeed = SPEED.find(line)?.groupValues?.getOrNull(1)?.let(::parseBytes)
-        val eta = ETA.find(line)?.groupValues?.getOrNull(1)?.let(::parseEta) ?: etaSeconds
+        val lineEta = ETA.find(line)?.groupValues?.getOrNull(1)?.let(::parseEta)
+        val eta = lineEta ?: etaSeconds
+        noteLine(line, parsedTotal, parsedSpeed, lineEta)
 
         if (currentPercent != null && previousPercent != null && currentPercent + 8.0 < previousPercent!!) {
             streamTotal?.let { total ->
@@ -155,6 +185,39 @@ class DownloadProgressParser {
             etaSeconds = eta.takeIf { it >= 0L }
         )
     }
+
+    /** Counts and totals so far; safe to call from another thread than the one parsing. */
+    @Synchronized
+    fun stats() = ProgressLineStats(
+        lines = lines,
+        progressLines = progressLines,
+        withTotalSize = withTotalSize,
+        withSpeed = withSpeed,
+        withEta = withEta,
+        knownTotalBytes = (completedTotal + (streamTotal ?: 0L)).takeIf { it > 0L }
+    )
+
+    /**
+     * A cleaned progress line that gave no total size, once, the first few times it happens; null otherwise. The caller logs
+     * it, so a download whose sizes are not read leaves its first lines in the report.
+     */
+    @Synchronized
+    fun takeNewSample(): String? = sampleToTake.also { sampleToTake = null }
+
+    private fun noteLine(line: String, total: Long?, speed: Long?, lineEta: Long?) {
+        if (!(line.contains("[download]") && PERCENT.containsMatchIn(line))) return
+        progressLines++
+        if (total != null) withTotalSize++
+        else if (samplesKept < sampleLimit) {
+            samplesKept++
+            sampleToTake = cleanSample(line)
+        }
+        if (speed != null) withSpeed++
+        if (lineEta != null) withEta++
+    }
+
+    private fun cleanSample(line: String): String =
+        line.trim().replace(WHITESPACE, " ").take(SAMPLE_LENGTH).replace(UNSAFE, "?")
 
     private fun isProcessingLine(line: String): Boolean {
         val value = line.lowercase(Locale.ROOT)
@@ -190,9 +253,13 @@ class DownloadProgressParser {
     private companion object {
         val PERCENT = Regex("([0-9]+(?:\\.[0-9]+)?)%")
         val SIZE = Regex("([0-9]+(?:\\.[0-9]+)?)\\s*([KMGT]?i?B)", RegexOption.IGNORE_CASE)
-        val TOTAL_BYTES = Regex("\\bof\\s+~?([0-9]+(?:\\.[0-9]+)?\\s*[KMGT]?i?B)", RegexOption.IGNORE_CASE)
-        val SPEED = Regex("\\bat\\s+~?([0-9]+(?:\\.[0-9]+)?\\s*[KMGT]?i?B)/s", RegexOption.IGNORE_CASE)
+        // yt-dlp pads an estimated size as "~ 54.00MiB" (a tilde, then spaces), so allow whitespace after the tilde.
+        val TOTAL_BYTES = Regex("\\bof\\s+~?\\s*([0-9]+(?:\\.[0-9]+)?\\s*[KMGT]?i?B)", RegexOption.IGNORE_CASE)
+        val SPEED = Regex("\\bat\\s+~?\\s*([0-9]+(?:\\.[0-9]+)?\\s*[KMGT]?i?B)/s", RegexOption.IGNORE_CASE)
         val ETA = Regex("\\bETA\\s+([0-9:]+)", RegexOption.IGNORE_CASE)
+        val WHITESPACE = Regex("\\s+")
+        val UNSAFE = Regex("[^A-Za-z0-9 .,:/%()\\[\\]~=_-]")
+        const val SAMPLE_LENGTH = 140
 
         private fun Double.pow(exponent: Int): Double {
             var result = 1.0

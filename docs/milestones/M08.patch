@@ -1,0 +1,1992 @@
+diff --git a/.github/dependabot.yml b/.github/dependabot.yml
+new file mode 100644
+index 0000000..bbe9fb1
+--- /dev/null
++++ b/.github/dependabot.yml
+@@ -0,0 +1,8 @@
++# Proposes a pull request when a GitHub Action used by .github/workflows/build-apk.yml has a newer release.
++# The workflow pins each action to a commit hash; Dependabot keeps the hash and the version comment in step.
++version: 2
++updates:
++  - package-ecosystem: github-actions
++    directory: /
++    schedule:
++      interval: monthly
+diff --git a/.github/workflows/build-apk.yml b/.github/workflows/build-apk.yml
+index 11163c7..eb4450b 100644
+--- a/.github/workflows/build-apk.yml
++++ b/.github/workflows/build-apk.yml
+@@ -1,44 +1,143 @@
+-name: Build release APK
++name: CleanTube CI
++
++# Every push and pull request runs the unit tests, lint and a debug build.
++# A signed release APK is built only when a tag that starts with "v" is pushed (for example v1.9.0). Its signing key comes
++# from four repository secrets (see README.md, "GitHub Actions"). The key and its passwords are never written into this
++# file and never uploaded; only the APK is.
++#
++# Actions are pinned to full commit hashes. Each comment names the tag the hash was looked up from (17 Dec 2026).
++# setup-java is on v5 because v4 is deprecated; the others stay on the v4 line this file already used.
+ 
+ on:
+   push:
+     branches:
+       - main
+       - master
++    tags:
++      - 'v*'
++  pull_request:
+   workflow_dispatch:
+ 
++permissions:
++  contents: read
++
++concurrency:
++  group: ${{ github.workflow }}-${{ github.ref }}
++  cancel-in-progress: true
++
+ jobs:
+-  build:
++  test:
++    name: Unit tests, lint and debug build
+     runs-on: ubuntu-latest
++    timeout-minutes: 30
+     steps:
+       - name: Check out source
+-        uses: actions/checkout@v4
++        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++        with:
++          persist-credentials: false
+       - name: Set up Java
+-        uses: actions/setup-java@v4
++        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+         with:
+           distribution: temurin
+           java-version: '17'
++      - name: Check the Gradle wrapper
++        uses: gradle/actions/wrapper-validation@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+       - name: Set up Gradle
+-        uses: gradle/actions/setup-gradle@v4
++        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
++      - name: Make the wrapper executable
++        run: chmod +x gradlew
++      - name: Run unit tests
++        run: ./gradlew testDebugUnitTest --no-daemon --stacktrace
++      # Lint has never run in CI before, so it reports without failing the build for now.
++      # Remove "continue-on-error" once it has passed once.
++      - name: Lint
++        run: ./gradlew lintDebug --no-daemon
++        continue-on-error: true
++      - name: Build debug APK
++        run: ./gradlew assembleDebug --no-daemon
++      - name: Read the version name
++        id: version
++        run: echo "name=$(jq -r '.elements[0].versionName' app/build/outputs/apk/debug/output-metadata.json || echo unknown)" >> "$GITHUB_OUTPUT"
++      - name: Upload test and lint reports
++        if: always()
++        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
++        with:
++          name: reports-run${{ github.run_number }}
++          path: |
++            app/build/reports/
++            app/build/test-results/
++          if-no-files-found: ignore
++          retention-days: 14
++          overwrite: true
++      - name: Upload debug APK
++        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+         with:
+-          gradle-version: 8.10.2
+-      - name: Generate signing keystore
++          name: CleanTube-${{ steps.version.outputs.name }}-apk
++          path: app/build/outputs/apk/debug/*.apk
++          if-no-files-found: error
++          retention-days: 14
++          overwrite: true
++
++  release:
++    name: Signed release APK
++    needs: test
++    if: startsWith(github.ref, 'refs/tags/v')
++    runs-on: ubuntu-latest
++    timeout-minutes: 30
++    steps:
++      - name: Check out source
++        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++        with:
++          persist-credentials: false
++      - name: Set up Java
++        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
++        with:
++          distribution: temurin
++          java-version: '17'
++      - name: Check the Gradle wrapper
++        uses: gradle/actions/wrapper-validation@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
++      - name: Set up Gradle
++        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
++      - name: Make the wrapper executable
++        run: chmod +x gradlew
++      - name: Check that the signing secrets are set
++        env:
++          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
++          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
++          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
++          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+         run: |
+-          if [ ! -f release.keystore ]; then
+-            keytool -genkeypair -v -keystore release.keystore -alias cleantube -keyalg RSA -keysize 2048 -validity 10000 -storepass cleantube123 -keypass cleantube123 -dname "CN=CleanTube, OU=App, O=CleanTube, L=City, S=State, C=US"
+-          fi
++          missing=0
++          for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
++            if [ -z "${!name}" ]; then
++              echo "::error::The repository secret $name is not set"
++              missing=1
++            fi
++          done
++          exit $missing
++      - name: Restore the signing key
++        env:
++          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
++        run: |
++          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
++          echo "KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+       - name: Assemble release APK
+-        run: gradle assembleRelease --no-daemon
++        run: ./gradlew assembleRelease --no-daemon
+         env:
+-          KEYSTORE_PATH: ${{ github.workspace }}/release.keystore
+-          KEYSTORE_PASSWORD: cleantube123
+-          KEY_ALIAS: cleantube
+-          KEY_PASSWORD: cleantube123
++          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
++          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
++          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
++      - name: Read the version name
++        id: version
++        run: echo "name=$(jq -r '.elements[0].versionName' app/build/outputs/apk/release/output-metadata.json || echo unknown)" >> "$GITHUB_OUTPUT"
++      # Only the APK is uploaded: the path below does not include the key.
+       - name: Upload release APK
+-        uses: actions/upload-artifact@v4
++        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+         with:
+-          name: CleanTube-release-apk
+-          path: |
+-            app/build/outputs/apk/release/app-release.apk
+-            release.keystore
++          name: CleanTube-${{ steps.version.outputs.name }}-release-apk
++          path: app/build/outputs/apk/release/*.apk
+           if-no-files-found: error
++          overwrite: true
++      - name: Remove the signing key from the runner
++        if: always()
++        run: rm -f "$RUNNER_TEMP/release.keystore"
+diff --git a/README.md b/README.md
+index d17b9f4..e64f7de 100644
+--- a/README.md
++++ b/README.md
+@@ -27,7 +27,7 @@ folder, wait for the sync, and press Run.
+ 
+ The debug build installs as **CleanTube debug** (`com.example.cleantube.debug`). It sits beside a release build or any
+ older installed copy and has its own sign-in, library and downloads. Its version name carries the milestone, for example
+-`1.9.0-m07-debug`; Settings > Apps shows it, and so does the title of the Diagnostics screen.
++`1.9.0-m08-debug`; Settings > Apps shows it, and so does the title of the Diagnostics screen.
+ 
+ **Install the debug build while testing milestones.** In Android Studio choose Build > Select Build Variant > `debug`
+ before Build > Build APK(s). The release build has the same app ID as an original CleanTube (so it cannot sit beside it),
+@@ -42,7 +42,9 @@ Every build records what happens inside the app and can export it as one text fi
+ - **Add a note** writes a sentence of yours into the report at that moment, for example "tapped Save, nothing happened".
+ - **Run checks** shows storage, network, an HTTPS connection to YouTube (TLS version, certificate issuer and expiry, the
+   phone's clock against the server's), battery limits, notifications, WebView, the log store and the download engine
+-  (which yt-dlp is installed and which JavaScript engine it found; this one takes a few seconds), and logs the result.
++  (which yt-dlp is installed and which JavaScript engine it found; this one takes a few seconds), the two background
++  services (running or stopped, why the download service last stopped, how long the audio wake lock was held), and logs
++  the result.
+ - **Update yt-dlp** replaces the download engine on request. The line under the summary says which build is installed
+   (read from the file, for example `nightly@2026.12.14.235905`). The app no longer updates it at launch. The button asks
+   which build, Stable or Nightly, and asks again before it downloads about 3 MB from GitHub. It refuses while a download is
+@@ -51,7 +53,13 @@ Every build records what happens inside the app and can export it as one text fi
+   imitates Android's low-memory kill, and a crash of the web page's own process (10 seconds after you tap it, so there is
+   time to press Home), to prove the report catches them and that the app survives the last one. **Check the address on
+   the clipboard** takes a link you copied and shows whether a download would accept it, the address yt-dlp would get and
+-  its options for 720p, without downloading anything.
++  its options for 720p, without downloading anything. Three more exercise the download service: **Stop the download
++  service now**, **Force a service exception** and **Fail the next download with an exception**. The app must survive
++  each of them, and a download must end as Paused or Failed, never stuck as Downloading.
++- A **failed download** shows one plain sentence on its card, for example "YouTube blocked this download. Update yt-dlp
++  in Logs, then try again." yt-dlp's own text stays in Logs: a line `download: id=...: failed: kind=blocked, ...` names
++  the category (`unclassified` when none fits) and gives the last error line, with signed addresses, e-mail and the
++  video's title removed.
+ - The text area shows the newest events; **Copy text** copies what it shows.
+ 
+ The report has the build and device, crashes, freezes of the main thread, why earlier runs of the app ended (Android's
+@@ -88,6 +96,15 @@ The APK is `app/build/outputs/apk/release/app-release.apk`. Without `keystore.pr
+ variables `KEYSTORE_PATH`, `KEYSTORE_PASSWORD`, `KEY_ALIAS` and `KEY_PASSWORD` (which CI uses), the release build stops
+ with a message that says so.
+ 
++### GitHub Actions
++
++`.github/workflows/build-apk.yml` runs the unit tests, lint and a debug build on every push and pull request, and uploads
++the debug APK named after its version. A signed release APK is built only when a tag that starts with `v` is pushed (for
++example `v1.9.0`). It needs four repository secrets (Settings > Secrets and variables > Actions): `KEYSTORE_BASE64` (the
++key file, from `base64 -w0 cleantube-release.jks`), `KEYSTORE_PASSWORD`, `KEY_ALIAS` and `KEY_PASSWORD`. The key is never
++uploaded or written into the workflow. The earlier workflow made a new throwaway key on every run, so two APKs from it
++could not update each other.
++
+ Back the key file and its passwords up somewhere safe. Android installs an update only when it is signed with the same
+ key as the installed app. If the key is lost, the installed copy can never be updated: it has to be uninstalled first,
+ and that erases its data and its downloaded videos.
+diff --git a/app/src/main/java/com/example/cleantube/AudioKeepAliveService.kt b/app/src/main/java/com/example/cleantube/AudioKeepAliveService.kt
+index 0806ba9..9146a8f 100644
+--- a/app/src/main/java/com/example/cleantube/AudioKeepAliveService.kt
++++ b/app/src/main/java/com/example/cleantube/AudioKeepAliveService.kt
+@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
+ import android.os.Build
+ import android.os.IBinder
+ import android.os.PowerManager
++import android.os.SystemClock
+ import androidx.core.app.NotificationCompat
+ import com.example.cleantube.diag.Diag
+ 
+@@ -25,6 +26,7 @@ class AudioKeepAliveService : Service() {
+     override fun onCreate() {
+         super.onCreate()
+         Diag.i("service", "audio service created")
++        ServiceStatus.shared.audioCreated()
+         createNotificationChannel()
+     }
+ 
+@@ -63,6 +65,7 @@ class AudioKeepAliveService : Service() {
+             stopSelf(startId)
+             return START_NOT_STICKY
+         }
++        Diag.i("service", "audio service: startForeground ok (media playback)")
+         acquireWakeLock()
+         // Not sticky: after a kill the player in the web page is gone, so a restarted service would only hold a wake lock.
+         return START_NOT_STICKY
+@@ -78,6 +81,10 @@ class AudioKeepAliveService : Service() {
+             }
+         }
+         audioWakeLock = null
++        // how long the lock was held goes to the log, and Run checks warns about a lock that outlives the service
++        val heldMs = ServiceStatus.shared.audioWakeLockReleased(SystemClock.elapsedRealtime())
++        if (heldMs != null) Diag.i("service", "audio wake lock released after ${ServiceRules.duration(heldMs)}")
++        ServiceStatus.shared.audioDestroyed()
+         Diag.i("service", "audio service destroyed (wake lock was held: $held)")
+         super.onDestroy()
+     }
+@@ -92,6 +99,7 @@ class AudioKeepAliveService : Service() {
+             setReferenceCounted(false)
+             acquire()
+         }
++        ServiceStatus.shared.audioWakeLockAcquired(SystemClock.elapsedRealtime())
+         Diag.i("service", "audio wake lock acquired")
+     }
+ 
+diff --git a/app/src/main/java/com/example/cleantube/DownloadErrors.kt b/app/src/main/java/com/example/cleantube/DownloadErrors.kt
+new file mode 100644
+index 0000000..2b18026
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/DownloadErrors.kt
+@@ -0,0 +1,186 @@
++package com.example.cleantube
++
++import com.example.cleantube.diag.Redactor
++import java.util.Locale
++
++/**
++ * The kinds of download failure the person is told about in one plain sentence. [key] is what the event log and the counters
++ * use; [plain] is what the failed card shows, kept under the card's old 140-character limit. yt-dlp's own text stays in Logs
++ * (see [DownloadErrors.logLine]).
++ */
++enum class DownloadFailure(val key: String, val plain: String) {
++    CERTIFICATE("certificate", CertificateErrors.PLAIN_REASON),
++    STORAGE("storage", "No room to save this on the phone, or the folder can't be written. Free some space, then retry."),
++    NETWORK_BLOCKED("network-blocked", "Android blocked the app's network access. Check Data Saver and battery limits (Logs > Run checks), then retry."),
++    AGE_RESTRICTED("age-restricted", "This video is age-restricted and needs a signed-in account, so it can't be downloaded."),
++    BLOCKED("blocked", "YouTube blocked this download. Update yt-dlp in Logs, then try again."),
++    RATE_LIMITED("rate-limited", "YouTube is limiting this connection. Wait a few minutes, then try again."),
++    MEMBERS_ONLY("members-only", "This video is for channel members only, so it can't be downloaded."),
++    GEO_BLOCKED("geo-blocked", "This video isn't available in your country."),
++    LIVE("live", "This is a live stream or a premiere that isn't over yet. Try again after it ends."),
++    UNSUPPORTED("unsupported", "yt-dlp does not support this address."),
++    NO_JS_RUNTIME("no-js-runtime", "yt-dlp has no JavaScript runtime here, so YouTube hides this video's files. Details: Logs."),
++    NO_FORMAT("no-format", "YouTube offered no file in this quality. Pick another quality, or update yt-dlp."),
++    UNAVAILABLE("unavailable", "This video is private, removed or unavailable, so it can't be downloaded."),
++    NETWORK("network", "The connection to YouTube dropped or timed out. Check the network, then retry."),
++    SERVER("server", "YouTube had a server problem. Try again later."),
++    PROCESSING("processing", "Joining the video and audio failed. Details: Logs."),
++    ENGINE("engine", "The download engine (yt-dlp) failed to run. Update it in Logs, or reinstall the app."),
++    INTERNAL("internal", "CleanTube hit an unexpected error. Details: Logs."),
++    UNCLASSIFIED("unclassified", "Download failed. The reason is in Logs.")
++}
++
++/**
++ * What [DownloadErrors.classify] found: the category, the last error line of yt-dlp's output (already redacted and cut short,
++ * safe for the log) and whether the output mentioned the JavaScript runtime anywhere.
++ */
++class FailureReport(val kind: DownloadFailure, val detail: String, val jsRuntimeWarning: Boolean) {
++    val plain: String get() = kind.plain
++}
++
++/**
++ * Turns the text of a failed yt-dlp run into a [FailureReport]. The wording of yt-dlp's errors changes between versions, so
++ * each category is a short list of phrases that only that failure produces; an error that fits none is [DownloadFailure.UNCLASSIFIED]
++ * and says so in the log, which is how new wording gets noticed. Plain Kotlin, covered by unit tests with real-looking messages.
++ *
++ * yt-dlp prints warnings and errors together, so the decision is made on the last "ERROR:" line, not on the whole text: the
++ * JavaScript-runtime warning, for one, appears on every YouTube run without a runtime and says nothing about the cause of
++ * an unrelated failure.
++ */
++object DownloadErrors {
++    /** The log keeps this many characters of yt-dlp's last error line. */
++    const val DETAIL_MAX_CHARS = 300
++    private const val MIN_TITLE_CHARS = 5
++    private val SITE_SUFFIX = Regex("""\s*[-|\u2013\u2014]\s*YouTube\s*$""", RegexOption.IGNORE_CASE)
++
++    private class Rule(val kind: DownloadFailure, val markers: List<String>, val pattern: Regex? = null) {
++        fun matches(text: String): Boolean = markers.any(text::contains) || pattern?.containsMatchIn(text) == true
++    }
++
++    private val JS_MARKERS = listOf(
++        "javascript runtime", "js runtime", "challenge solving failed", "signature solving failed", "challenge solver", "wiki/ejs"
++    )
++
++    // The first rule that matches the error line wins, so the specific rules come before the general ones.
++    private val RULES = listOf(
++        Rule(
++            DownloadFailure.STORAGE,
++            listOf(
++                "no space left", "errno 28", "errno 122", "disk quota", "not enough space", "read-only file system", "errno 30",
++                "unable to open for writing", "unable to write", "failed to write"
++            )
++        ),
++        // Android refuses a socket with EACCES when Data Saver or a background limit blocks the app; a file error mentions a path and is caught above
++        Rule(DownloadFailure.NETWORK_BLOCKED, listOf("errno 13")),
++        Rule(DownloadFailure.AGE_RESTRICTED, listOf("confirm your age", "age-restricted", "age restricted", "inappropriate for some users")),
++        Rule(
++            DownloadFailure.BLOCKED,
++            listOf(
++                "not a bot", "confirm you're not", "confirm you are not", "sign in to confirm", "http error 403", "403: forbidden",
++                "po token", "po_token", "not available on this app"
++            )
++        ),
++        Rule(
++            DownloadFailure.RATE_LIMITED,
++            listOf("http error 429", "too many requests", "rate-limited", "rate limited", "rate limit", "isn't available, try again later")
++        ),
++        Rule(DownloadFailure.MEMBERS_ONLY, listOf("members-only", "members only", "join this channel", "channel's members")),
++        Rule(DownloadFailure.GEO_BLOCKED, listOf("in your country", "geo restricted", "geo-restricted", "geoblock")),
++        Rule(DownloadFailure.LIVE, listOf("live event", "live stream recording", "premieres in", "premiere will begin")),
++        Rule(DownloadFailure.UNSUPPORTED, listOf("unsupported url", "is not a valid url")),
++        Rule(DownloadFailure.NO_JS_RUNTIME, JS_MARKERS),
++        Rule(
++            DownloadFailure.NO_FORMAT,
++            listOf("requested format is not available", "only images are available", "no video formats found", "no formats found")
++        ),
++        Rule(
++            DownloadFailure.UNAVAILABLE,
++            listOf(
++                "video unavailable", "this video is unavailable", "this video is not available", "video is not available",
++                "private video", "this video is private", "has been removed", "no longer available", "has been terminated",
++                "http error 404", "does not exist"
++            )
++        ),
++        Rule(
++            DownloadFailure.NETWORK,
++            listOf(
++                "name or service not known", "temporary failure in name resolution", "no address associated with hostname",
++                "nodename nor servname", "gaierror", "unknownhostexception", "unable to resolve host", "network is unreachable",
++                "no route to host", "connection reset", "connection aborted", "connection refused", "connection timed out",
++                "connection error", "failed to establish a new connection", "max retries exceeded", "remote end closed",
++                "incompleteread", "incomplete read", "broken pipe", "timed out", "timeout", "unexpected eof",
++                "eof occurred in violation of protocol", "urlerror", "transporterror",
++                "errno -2", "errno -3", "errno 101", "errno 104", "errno 110", "errno 111", "errno 113"
++            )
++        ),
++        Rule(DownloadFailure.SERVER, emptyList(), Regex("""http error 5\d\d""")),
++        Rule(
++            DownloadFailure.PROCESSING,
++            listOf("postprocessing", "ffmpeg", "ffprobe", "conversion failed", "invalid data found when processing input", "unable to merge")
++        ),
++        Rule(
++            DownloadFailure.ENGINE,
++            listOf(
++                "traceback (most recent call last)", "modulenotfounderror", "no module named", "importerror", "zipimport",
++                "not a zip file", "bad zip", "syntaxerror", "unsatisfiedlinkerror", "not initialized", "not initialised",
++                "failed to initialize", "could not initialize", "exec format error"
++            )
++        )
++    )
++
++    /**
++     * [raw] is the exception text yt-dlp's wrapper gave. [knownTitle] is the title of the item, which is taken out of the log text
++     * if it appears there (an error line should not carry one, but the log must never hold a video title).
++     */
++    fun classify(raw: String?, knownTitle: String? = null): FailureReport {
++        val original = raw.orEmpty()
++        val all = normalise(original)
++        val jsWarning = JS_MARKERS.any(all::contains)
++        val errorLine = lastErrorLine(original)
++        val tail = errorLine ?: lastNonBlankLine(original)
++        val focus = if (errorLine != null) normalise(errorLine) else all
++        return FailureReport(decide(all, focus, jsWarning), detail(tail, knownTitle), jsWarning)
++    }
++
++    /** One line for the event log: the category (or "unclassified"), whether the JavaScript warning was present, and the redacted error line. */
++    fun logLine(id: String, report: FailureReport): String {
++        val note = if (report.kind == DownloadFailure.UNCLASSIFIED) " (unclassified: no category fits this error)" else ""
++        val js = if (report.jsRuntimeWarning) "yes" else "no"
++        return "id=$id: failed: kind=${report.kind.key}$note, js-runtime-warning=$js, error line: ${report.detail}"
++    }
++
++    private fun decide(all: String, focus: String, jsWarning: Boolean): DownloadFailure {
++        if (all.isBlank()) return DownloadFailure.UNCLASSIFIED
++        if (CertificateErrors.isCertificateError(all)) return DownloadFailure.CERTIFICATE
++        val rule = RULES.firstOrNull { it.matches(focus) } ?: return DownloadFailure.UNCLASSIFIED
++        if (rule.kind != DownloadFailure.NO_FORMAT) return rule.kind
++        // "format not available" is what yt-dlp says when YouTube hid the files; the warnings printed before it name the cause
++        return when {
++            jsWarning -> DownloadFailure.NO_JS_RUNTIME
++            all.contains("po token") || all.contains("po_token") || all.contains("http error 403") -> DownloadFailure.BLOCKED
++            else -> DownloadFailure.NO_FORMAT
++        }
++    }
++
++    private fun normalise(text: String): String =
++        text.lowercase(Locale.ROOT).replace('\u2019', '\'').replace('\u2018', '\'')
++
++    private fun lastErrorLine(text: String): String? {
++        val at = text.lastIndexOf("ERROR:")
++        if (at < 0) return null
++        return text.substring(at).lineSequence().first()
++    }
++
++    private fun lastNonBlankLine(text: String): String = text.lineSequence().map(String::trim).lastOrNull { it.isNotEmpty() }.orEmpty()
++
++    private fun detail(tail: String, knownTitle: String?): String {
++        var text = tail.trim()
++        // a page title ends with " - YouTube"; that part is the site's name, not the video's, and "[youtube]" must stay readable
++        val title = knownTitle.orEmpty().replace(SITE_SUFFIX, "").trim()
++        if (title.length >= MIN_TITLE_CHARS && !title.equals("youtube", ignoreCase = true)) {
++            text = text.replace(title, "<title>", ignoreCase = true)
++        }
++        text = Redactor.redact(text).replace(Regex("\\s+"), " ").trim()
++        return if (text.length > DETAIL_MAX_CHARS) text.substring(0, DETAIL_MAX_CHARS) + "..." else text
++    }
++}
+diff --git a/app/src/main/java/com/example/cleantube/OfflineDownloadService.kt b/app/src/main/java/com/example/cleantube/OfflineDownloadService.kt
+index 11c774a..a0cd6c9 100644
+--- a/app/src/main/java/com/example/cleantube/OfflineDownloadService.kt
++++ b/app/src/main/java/com/example/cleantube/OfflineDownloadService.kt
+@@ -12,7 +12,12 @@ import android.os.IBinder
+ import android.os.SystemClock
+ import androidx.core.app.NotificationCompat
+ import androidx.core.app.ServiceCompat
++import com.example.cleantube.diag.Counters
+ import com.example.cleantube.diag.Diag
++import com.example.cleantube.diag.DiagFaults
++import com.example.cleantube.diag.DiagRuntime
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.CoroutineExceptionHandler
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.Job
+@@ -25,7 +30,18 @@ import kotlinx.coroutines.withContext
+ import java.util.ArrayDeque
+ 
+ class OfflineDownloadService : Service() {
+-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
++    /**
++     * A coroutine that throws with no handler takes the whole app down. A download is guarded where it runs (see [startNext]);
++     * this handler is for everything else the service launches. It logs the exception and ends the service if nothing is left to do.
++     */
++    private val failureHandler = CoroutineExceptionHandler { _, error ->
++        runCatching {
++            Diag.e("service", "download service: an exception reached the service's handler (active=$activeItemId)", error)
++            Counters.inc("service.exception")
++            stopIfIdle("an exception in the service")
++        }
++    }
++    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + failureHandler)
+     private val queue = ArrayDeque<String>()
+     private lateinit var repository: OfflineRepository
+     private var activeItemId: String? = null
+@@ -34,9 +50,13 @@ class OfflineDownloadService : Service() {
+     private var lastProgressNotificationAt = 0L
+     private var pendingProgressNotification: Job? = null
+ 
++    /** Why the service ended, for the log and Run checks. The default stands for a stop that came from outside (stopService, Android). */
++    private var stopReason = "stopped from outside (stopService, or Android reclaiming the service)"
++
+     override fun onCreate() {
+         super.onCreate()
+         Diag.i("service", "download service created")
++        ServiceStatus.shared.downloadCreated(SystemClock.elapsedRealtime())
+         repository = OfflineRepository.getInstance(this)
+         createNotificationChannel()
+         serviceScope.launch {
+@@ -53,27 +73,39 @@ class OfflineDownloadService : Service() {
+             "download service start command action=${intent?.action} item=${intent?.getStringExtra(EXTRA_ITEM_ID)} " +
+                 "startId=$startId queued=${queue.size} active=$activeItemId"
+         )
+-        startForegroundNow(buildNotification())
++        // Android wants the foreground notification within seconds of startForegroundService, whatever the command turns out to be
++        if (!startForegroundNow(buildNotification())) {
++            stopSelf()
++            return START_NOT_STICKY
++        }
+         val action = intent?.action
+         val itemId = intent?.getStringExtra(EXTRA_ITEM_ID)
+         when (action) {
+-            ACTION_PAUSE -> itemId?.let(repository::pauseDownload)
+-            ACTION_CANCEL -> itemId?.let { id ->
+-                queue.remove(id)
+-                serviceScope.launch { repository.cancelDownload(id); startNext() }
++            ACTION_PAUSE -> {
++                if (itemId != null) repository.pauseDownload(itemId)
++                // a Pause for an item that is not downloading starts no work; without this the service and its notification would linger
++                if (!workerRunning) stopIfIdle("pause for an item that is not downloading")
++            }
++            ACTION_CANCEL -> if (itemId != null) {
++                queue.remove(itemId)
++                serviceScope.launch { repository.cancelDownload(itemId); startNext() }
++            } else {
++                stopIfIdle("cancel without an item")
+             }
+-            ACTION_RESUME -> itemId?.let { id ->
++            ACTION_RESUME -> if (itemId != null) {
+                 serviceScope.launch {
+                     repository.initialize()
+-                    repository.resumeDownload(id)
+-                    queue.addLast(id)
++                    repository.resumeDownload(itemId)
++                    queue.addLast(itemId)
+                     startNext()
+                 }
++            } else {
++                stopIfIdle("resume without an item")
+             }
+             ACTION_ENQUEUE -> {
+-                val url = intent.getStringExtra(EXTRA_URL).orEmpty()
+-                val title = intent.getStringExtra(EXTRA_TITLE).orEmpty()
+-                val presetName = intent.getStringExtra(EXTRA_PRESET).orEmpty()
++                val url = intent?.getStringExtra(EXTRA_URL).orEmpty()
++                val title = intent?.getStringExtra(EXTRA_TITLE).orEmpty()
++                val presetName = intent?.getStringExtra(EXTRA_PRESET).orEmpty()
+                 serviceScope.launch {
+                     repository.initialize()
+                     val preset = QualityPreset.values().firstOrNull { it.name == presetName }
+@@ -83,51 +115,116 @@ class OfflineDownloadService : Service() {
+                             queue.addLast(item.id)
+                             startNext()
+                         } else {
+-                            stopIfIdle()
++                            stopIfIdle("the address was refused or the download is already in the library")
+                         }
+                     } else {
+-                        stopIfIdle()
++                        stopIfIdle("enqueue without an address or quality")
+                     }
+                 }
+             }
++            ACTION_DEBUG_THROW -> if (DiagRuntime.debuggable) {
++                Diag.w("service", "download service: throwing on purpose (Logs > Debug tools)")
++                serviceScope.launch { throw IllegalStateException("Forced service exception (Logs > Debug tools)") }
++            } else {
++                stopIfIdle("a debug action in a release build")
++            }
++            else -> stopIfIdle("a start command with no work (action=$action)")
+         }
++        reportWork()
+         return START_NOT_STICKY
+     }
+ 
+     override fun onBind(intent: Intent?): IBinder? = null
+ 
+     override fun onDestroy() {
+-        Diag.i("service", "download service destroyed (active=$activeItemId, queued=${queue.size})")
++        Diag.i(
++            "service",
++            "download service destroyed ($stopReason; active=$activeItemId, queued=${queue.size}, worker running=$workerRunning)"
++        )
++        // Whatever is still going when the service goes away ends as Paused (it can be resumed), not stuck as Downloading or Queued
++        runCatching { activeItemId?.takeIf { workerRunning }?.let(repository::pauseDownload) }
++        pauseWaitingItems()
++        ServiceStatus.shared.downloadDestroyed(SystemClock.elapsedRealtime(), stopReason)
+         serviceScope.cancel()
+         super.onDestroy()
+     }
+ 
++    /** Android 15 ends a data-sync foreground service after 6 hours and gives it seconds to stop, or it ends the app with an error. */
+     override fun onTimeout(startId: Int, fgsType: Int) {
+-        Diag.w("service", "download service timed out (startId=$startId, fgsType=$fgsType, active=$activeItemId): pausing it")
+-        activeItemId?.let(repository::pauseDownload)
+-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_DETACH)
+-        stopSelf(startId)
++        Diag.w(
++            "service",
++            "download service timed out (startId=$startId, fgsType=$fgsType, active=$activeItemId, queued=${queue.size}): " +
++                "pausing what is running and stopping"
++        )
++        Counters.inc("service.timeout")
++        stopReason = "Android's time limit for a data-sync service"
++        runCatching { activeItemId?.let(repository::pauseDownload) }
++        pauseWaitingItems()
++        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
++        foregroundStarted = false
++        runCatching { notificationManager().notify(TIMEOUT_NOTIFICATION_ID, timeoutNotification()) }
++        // stopSelf() with no id: stopSelf(startId) does nothing when a newer start command has arrived since
++        stopSelf()
++    }
++
++    /**
++     * Items waiting behind the running download live only in this service's memory. When the service goes away they are marked
++     * Paused at once (resumable from the Offline tab) instead of staying Queued until the next launch.
++     */
++    private fun pauseWaitingItems() {
++        val waiting = queue.toList()
++        queue.clear()
++        if (waiting.isEmpty()) return
++        Thread({ runCatching { repository.pauseWaiting(waiting) } }, "cleantube-pause-waiting").start()
++    }
++
++    private fun reportWork() {
++        ServiceStatus.shared.downloadWork(SystemClock.elapsedRealtime(), activeItemId, queue.size)
+     }
+ 
+     private fun startNext() {
+         if (workerRunning) return
+         val nextId = queue.pollFirst() ?: run {
+-            stopIfIdle()
++            stopIfIdle("the queue is empty")
+             return
+         }
+         workerRunning = true
+         activeItemId = nextId
++        reportWork()
+         serviceScope.launch {
+-            withContext(Dispatchers.IO) { repository.downloadItem(nextId) }
+-            workerRunning = false
+-            activeItemId = null
++            try {
++                withContext(Dispatchers.IO) {
++                    // Logs > Debug tools > "Fail the next download" arms this once; it throws where downloadItem's own handler cannot see it
++                    if (DiagRuntime.debuggable && DiagFaults.consumeWorkerFault()) {
++                        throw IllegalStateException("Injected failure from Logs > Debug tools")
++                    }
++                    repository.downloadItem(nextId)
++                }
++            } catch (cancelled: CancellationException) {
++                throw cancelled
++            } catch (error: Throwable) {
++                // downloadItem handles the failures it expects; anything that gets here is a bug or a rare Android error.
++                // Without this the item would stay Downloading and the exception would end the app.
++                Diag.e("service", "download service: the download of $nextId threw; marking it as failed", error)
++                Counters.inc("service.worker.exception")
++                runCatching { repository.failAfterCrash(nextId, error) }
++            } finally {
++                workerRunning = false
++                activeItemId = null
++                reportWork()
++            }
+             startNext()
+         }
+     }
+ 
+-    private fun stopIfIdle() {
+-        if (workerRunning || queue.isNotEmpty()) return
+-        val paused = repository.items().firstOrNull { it.status == "PAUSED" }
++    private fun stopIfIdle(reason: String) {
++        if (workerRunning || queue.isNotEmpty()) {
++            Diag.i("service", "download service keeps running ($reason): worker running=$workerRunning, queued=${queue.size}")
++            return
++        }
++        val paused = runCatching { repository.items().firstOrNull { it.status == "PAUSED" } }.getOrNull()
++        stopReason = reason
++        Diag.i("service", "download service stopping ($reason); a paused item is waiting: ${paused != null}")
+         if (paused != null) {
+             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_DETACH)
+             notificationManager().notify(NOTIFICATION_ID, buildNotification(paused))
+@@ -138,14 +235,44 @@ class OfflineDownloadService : Service() {
+         stopSelf()
+     }
+ 
+-    private fun startForegroundNow(notification: Notification) {
++    /** False when Android refused: an app in the background may not start a foreground service (Android 12 and later). */
++    private fun startForegroundNow(notification: Notification): Boolean {
+         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+         } else {
+             0
+         }
+-        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
+-        foregroundStarted = true
++        return try {
++            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
++            if (!foregroundStarted) Diag.i("service", "download service: startForeground ok (data sync)")
++            foregroundStarted = true
++            true
++        } catch (error: RuntimeException) {
++            // a service that cannot go foreground has no job, so it stops instead of taking the app down
++            Diag.e("service", "Android refused startForeground for the download service; stopping it", error)
++            Counters.inc("service.startforeground.refused")
++            stopReason = "Android refused startForeground"
++            false
++        }
++    }
++
++    private fun timeoutNotification(): Notification {
++        val contentIntent = PendingIntent.getActivity(
++            this,
++            TIMEOUT_NOTIFICATION_ID,
++            Intent(this, MainActivity::class.java)
++                .putExtra(EXTRA_SHOW_DOWNLOADS, true)
++                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
++            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
++        )
++        return NotificationCompat.Builder(this, CHANNEL_ID)
++            .setSmallIcon(R.drawable.ic_library_download)
++            .setContentTitle(getString(R.string.download_notification_title))
++            .setContentText(getString(R.string.download_timed_out))
++            .setContentIntent(contentIntent)
++            .setAutoCancel(true)
++            .setPriority(NotificationCompat.PRIORITY_LOW)
++            .build()
+     }
+ 
+     private fun updateNotification() {
+@@ -252,6 +379,8 @@ class OfflineDownloadService : Service() {
+         const val ACTION_PAUSE = "com.example.cleantube.download.PAUSE"
+         const val ACTION_RESUME = "com.example.cleantube.download.RESUME"
+         const val ACTION_CANCEL = "com.example.cleantube.download.CANCEL"
++        /** Debug builds only (Logs > Debug tools); a release build ignores it. */
++        const val ACTION_DEBUG_THROW = "com.example.cleantube.download.DEBUG_THROW"
+         const val EXTRA_URL = "download_url"
+         const val EXTRA_TITLE = "download_title"
+         const val EXTRA_PRESET = "download_preset"
+@@ -259,6 +388,7 @@ class OfflineDownloadService : Service() {
+         const val EXTRA_SHOW_DOWNLOADS = "show_downloads"
+         private const val CHANNEL_ID = "offline_downloads"
+         private const val NOTIFICATION_ID = 4012
++        private const val TIMEOUT_NOTIFICATION_ID = 4013
+ 
+         fun enqueue(context: android.content.Context, url: String, title: String, preset: QualityPreset) {
+             val intent = Intent(context, OfflineDownloadService::class.java)
+@@ -275,5 +405,11 @@ class OfflineDownloadService : Service() {
+                 .putExtra(EXTRA_ITEM_ID, itemId)
+             androidx.core.content.ContextCompat.startForegroundService(context, intent)
+         }
++
++        /** Debug tool only: starts the service and makes it throw inside its own coroutine, to show that the app survives. */
++        fun debugThrow(context: android.content.Context) {
++            val intent = Intent(context, OfflineDownloadService::class.java).setAction(ACTION_DEBUG_THROW)
++            androidx.core.content.ContextCompat.startForegroundService(context, intent)
++        }
+     }
+ }
+\ No newline at end of file
+diff --git a/app/src/main/java/com/example/cleantube/OfflineRepository.kt b/app/src/main/java/com/example/cleantube/OfflineRepository.kt
+index 1bea681..49ed74a 100644
+--- a/app/src/main/java/com/example/cleantube/OfflineRepository.kt
++++ b/app/src/main/java/com/example/cleantube/OfflineRepository.kt
+@@ -11,6 +11,7 @@ import com.example.cleantube.diag.DiagInfo
+ import com.yausername.ffmpeg.FFmpeg
+ import com.yausername.youtubedl_android.YoutubeDL
+ import com.yausername.youtubedl_android.YoutubeDLRequest
++import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.delay
+ import kotlinx.coroutines.flow.MutableStateFlow
+@@ -186,7 +187,7 @@ class OfflineRepository private constructor(private val context: Context) {
+                         ?.filter { it.name.startsWith("$id.") && !it.name.endsWith(".part") }
+                         ?.maxByOrNull { it.lastModified() }
+                         ?: error("yt-dlp completed without producing a media file")
+-                    val mediaInfo = readMediaInfo(output, preset)
++                    val mediaInfo = readMediaInfoOrUnknown(output, preset)
+                     synchronized(lock) {
+                         when (controls.remove(id)) {
+                             DownloadControl.PAUSE -> markPaused(id)
+@@ -204,21 +205,33 @@ class OfflineRepository private constructor(private val context: Context) {
+                             }
+                         }
+                     }
+-                    DiagnosticLog.info(context, "yt-dlp completed id=$id file=${output.name}")
++                    DiagnosticLog.info(context, "yt-dlp completed id=$id file=${output.name} (${mediaInfo.first}, ${mediaInfo.second})")
+                 }
+             }
+-        } catch (error: Exception) {
++        } catch (cancelled: CancellationException) {
++            // The service was stopped while this download waited to start (an engine update, a stop from Logs, Android reclaiming the
++            // service). The item is kept so it can be resumed, and the cancellation goes on.
++            when (controls.remove(id)) {
++                DownloadControl.CANCEL -> removeDownload(id)
++                else -> markPaused(id)
++            }
++            Diag.i("download", "id=$id: stopped with the service before it finished; kept as Paused")
++            throw cancelled
++        } catch (error: Throwable) {
+             when (controls.remove(id)) {
+                 DownloadControl.PAUSE -> markPaused(id)
+                 DownloadControl.CANCEL -> removeDownload(id)
+                 else -> {
+-                    val certificateProblem = CertificateErrors.isCertificateError(error.message)
++                    // the card gets one plain sentence; yt-dlp's own text goes to the log, redacted and cut short
++                    val report = DownloadErrors.classify(error.message, item.title)
+                     updateItem(id) {
+                         it.status = "FAILED"
+-                        it.errorReason = if (certificateProblem) CertificateErrors.PLAIN_REASON else error.message?.take(140) ?: "Download failed"
++                        it.errorReason = report.plain
+                     }
++                    Counters.inc("download.failed.${report.kind.key}")
++                    Diag.e("download", DownloadErrors.logLine(id, report))
+                     DiagnosticLog.error(context, "yt-dlp failed id=$id", error)
+-                    if (certificateProblem) logCertificateProblem(id)
++                    if (report.kind == DownloadFailure.CERTIFICATE) logCertificateProblem(id)
+                 }
+             }
+         } finally {
+@@ -384,7 +397,7 @@ class OfflineRepository private constructor(private val context: Context) {
+     }
+ 
+     private fun readMediaInfo(file: File, preset: QualityPreset): Pair<String, String> {
+-        val sizeMb = String.format(java.util.Locale.US, "%.1f MB", file.length() / (1024.0 * 1024.0))
++        val sizeMb = sizeText(file)
+         if (preset.isAudioOnly) return "Audio (M4A)" to sizeMb
+         val retriever = MediaMetadataRetriever()
+         return try {
+@@ -398,6 +411,55 @@ class OfflineRepository private constructor(private val context: Context) {
+         }
+     }
+ 
++    /** The picture size is a nicety for the card: a file yt-dlp finished is not failed because Android could not read its header. */
++    private fun readMediaInfoOrUnknown(file: File, preset: QualityPreset): Pair<String, String> =
++        try {
++            readMediaInfo(file, preset)
++        } catch (error: Exception) {
++            Diag.w("download", "could not read the picture size of a finished file; the card shows Unknown", error)
++            Counters.inc("download.mediainfo.failed")
++            "Unknown" to sizeText(file)
++        }
++
++    private fun sizeText(file: File): String = String.format(java.util.Locale.US, "%.1f MB", file.length() / (1024.0 * 1024.0))
++
++    /**
++     * The download service's last resort. [downloadItem] handles every failure it expects, so anything that reaches the service is a
++     * bug or a rare Android error. The item ends as Failed instead of staying Downloading; the service logs the exception itself.
++     */
++    fun failAfterCrash(id: String, error: Throwable) {
++        controls.remove(id)
++        _downloadProgress.update { it - id }
++        Counters.inc("download.failed.${DownloadFailure.INTERNAL.key}")
++        runCatching {
++            updateItem(id) {
++                if (it.status == "DOWNLOADING" || it.status == "QUEUED") {
++                    it.status = "FAILED"
++                    it.errorReason = DownloadFailure.INTERNAL.plain
++                }
++            }
++        }.onFailure { Diag.e("download", "id=$id: could not mark the item as failed (${error.javaClass.simpleName} came first)", it) }
++    }
++
++    /** Items that were waiting behind the running download when the service went away: Paused now (resumable), not Queued until the next launch. */
++    fun pauseWaiting(ids: Collection<String>) {
++        if (ids.isEmpty()) return
++        synchronized(lock) {
++            val values = itemsLocked().toMutableList()
++            var changed = false
++            values.forEach {
++                if (it.id in ids && it.status == "QUEUED") {
++                    it.status = "PAUSED"
++                    changed = true
++                }
++            }
++            if (changed) {
++                save(values)
++                publishItemsLocked()
++            }
++        }
++    }
++
+     private fun exportWebViewCookies(): File? {
+         val raw = CookieManager.getInstance().getCookie("https://www.youtube.com")
+             ?: return null
+diff --git a/app/src/main/java/com/example/cleantube/ServiceState.kt b/app/src/main/java/com/example/cleantube/ServiceState.kt
+new file mode 100644
+index 0000000..de6c178
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/ServiceState.kt
+@@ -0,0 +1,197 @@
++package com.example.cleantube
++
++import com.example.cleantube.diag.CheckResult
++import com.example.cleantube.diag.CheckStatus
++
++/**
++ * Keeps the time a wake lock is held. The audio service has the only wake lock in the app; this turns "held for how long" into a
++ * line in the log and a number in Run checks instead of something to guess. Times are SystemClock.elapsedRealtime() values.
++ * Plain Kotlin, so ordinary unit tests cover it.
++ */
++class WakeLockTracker {
++    private var heldSince: Long? = null
++
++    var acquisitions: Int = 0
++        private set
++    var longestHeldMs: Long = 0
++        private set
++    var totalHeldMs: Long = 0
++        private set
++
++    val isHeld: Boolean get() = heldSince != null
++
++    /** False when the lock was already held; the second call changes nothing. */
++    fun acquired(now: Long): Boolean {
++        if (heldSince != null) return false
++        heldSince = now
++        acquisitions++
++        return true
++    }
++
++    /** How long it was held, or null when it was not held. */
++    fun released(now: Long): Long? {
++        val since = heldSince ?: return null
++        heldSince = null
++        val held = maxOf(0L, now - since)
++        totalHeldMs += held
++        if (held > longestHeldMs) longestHeldMs = held
++        return held
++    }
++
++    /** How long it has been held so far, or null when it is not held. */
++    fun heldFor(now: Long): Long? = heldSince?.let { maxOf(0L, now - it) }
++}
++
++/**
++ * What the two services are doing, for Run checks and the event log. The services write here (from the main thread) and the
++ * check reads (from a background thread), so every access goes through one lock. [shared] is the instance the app uses.
++ */
++class ServiceStatus {
++    /** Durations are already worked out against one clock reading, so [ServiceRules] needs no clock. */
++    class Snapshot(
++        val downloadRunning: Boolean,
++        val downloadRunningMs: Long,
++        val downloadActiveId: String?,
++        val downloadQueued: Int,
++        /** How long the running service has had nothing to do; null while it works or when it is stopped. */
++        val downloadIdleMs: Long?,
++        /** Why it last stopped; null when it has not run since the app started. */
++        val downloadLastStop: String?,
++        val downloadStoppedMs: Long,
++        val audioRunning: Boolean,
++        val audioWakeLockHeldMs: Long?,
++        val audioWakeLockAcquisitions: Int,
++        val audioWakeLockLongestMs: Long
++    )
++
++    private val lock = Any()
++    private var downloadRunning = false
++    private var downloadSince = 0L
++    private var downloadActiveId: String? = null
++    private var downloadQueued = 0
++    private var downloadIdleSince: Long? = null
++    private var downloadLastStop: String? = null
++    private var downloadLastStopAt = 0L
++    private var audioRunning = false
++    private val audioWakeLock = WakeLockTracker()
++
++    fun downloadCreated(now: Long) {
++        synchronized(lock) {
++            downloadRunning = true
++            downloadSince = now
++            downloadActiveId = null
++            downloadQueued = 0
++            downloadIdleSince = now
++        }
++    }
++
++    fun downloadWork(now: Long, activeId: String?, queued: Int) {
++        synchronized(lock) {
++            downloadActiveId = activeId
++            downloadQueued = queued
++            downloadIdleSince = if (activeId == null && queued == 0) (downloadIdleSince ?: now) else null
++        }
++    }
++
++    fun downloadDestroyed(now: Long, reason: String) {
++        synchronized(lock) {
++            downloadRunning = false
++            downloadActiveId = null
++            downloadQueued = 0
++            downloadIdleSince = null
++            downloadLastStop = reason
++            downloadLastStopAt = now
++        }
++    }
++
++    fun audioCreated() {
++        synchronized(lock) { audioRunning = true }
++    }
++
++    fun audioDestroyed() {
++        synchronized(lock) { audioRunning = false }
++    }
++
++    fun audioWakeLockAcquired(now: Long) {
++        synchronized(lock) { audioWakeLock.acquired(now) }
++    }
++
++    /** How long the wake lock had been held, or null when it was not held. */
++    fun audioWakeLockReleased(now: Long): Long? = synchronized(lock) { audioWakeLock.released(now) }
++
++    fun snapshot(now: Long): Snapshot = synchronized(lock) {
++        Snapshot(
++            downloadRunning = downloadRunning,
++            downloadRunningMs = if (downloadRunning) maxOf(0L, now - downloadSince) else 0L,
++            downloadActiveId = downloadActiveId,
++            downloadQueued = downloadQueued,
++            downloadIdleMs = if (downloadRunning) downloadIdleSince?.let { maxOf(0L, now - it) } else null,
++            downloadLastStop = downloadLastStop,
++            downloadStoppedMs = if (downloadLastStop != null) maxOf(0L, now - downloadLastStopAt) else 0L,
++            audioRunning = audioRunning,
++            audioWakeLockHeldMs = audioWakeLock.heldFor(now),
++            audioWakeLockAcquisitions = audioWakeLock.acquisitions,
++            audioWakeLockLongestMs = audioWakeLock.longestHeldMs
++        )
++    }
++
++    companion object {
++        /** The instance the services write to and the Run checks read. */
++        val shared = ServiceStatus()
++    }
++}
++
++/** Turns a [ServiceStatus.Snapshot] into the line Run checks shows, and decides when it is worth a warning. */
++object ServiceRules {
++    /** A service that has had nothing to do for this long should have stopped itself. */
++    const val IDLE_WARN_MS = 60_000L
++
++    /** Android ends a data-sync foreground service after 6 hours; a service this old is about to be cut off. */
++    const val NEAR_TIMEOUT_MS = 5L * 60 * 60 * 1000 + 30L * 60 * 1000
++
++    const val LONG_WAKE_LOCK_MS = 4L * 60 * 60 * 1000
++
++    fun evaluate(s: ServiceStatus.Snapshot): CheckResult {
++        val problems = ArrayList<String>()
++        val download = when {
++            s.downloadRunning -> {
++                val work = s.downloadActiveId?.let { "downloading $it" } ?: "no download active"
++                "running ${duration(s.downloadRunningMs)} ($work, ${s.downloadQueued} waiting)"
++            }
++            s.downloadLastStop != null -> "stopped ${duration(s.downloadStoppedMs)} ago (${s.downloadLastStop})"
++            else -> "has not run since the app started"
++        }
++        val idle = s.downloadIdleMs
++        if (s.downloadRunning && idle != null && idle > IDLE_WARN_MS) {
++            problems.add("the download service has had nothing to do for ${duration(idle)} but is still running")
++        }
++        if (s.downloadRunning && s.downloadRunningMs > NEAR_TIMEOUT_MS) {
++            problems.add("the download service has run for ${duration(s.downloadRunningMs)}; Android ends a data-sync service after 6 hours")
++        }
++
++        val held = s.audioWakeLockHeldMs
++        val audio = buildString {
++            append(if (s.audioRunning) "running" else "stopped")
++            append(", wake lock ")
++            append(if (held != null) "held ${duration(held)}" else "not held")
++            if (s.audioWakeLockAcquisitions > 0) {
++                append(" (taken ${s.audioWakeLockAcquisitions}x, longest ${duration(s.audioWakeLockLongestMs)})")
++            }
++        }
++        if (!s.audioRunning && held != null) problems.add("a wake lock is held although the audio service is not running")
++        if (held != null && held > LONG_WAKE_LOCK_MS) problems.add("the audio wake lock has been held for ${duration(held)}")
++
++        val text = "download service $download; audio service $audio"
++        return if (problems.isEmpty()) CheckResult(CheckStatus.OK, text) else CheckResult(CheckStatus.WARN, text + "; " + problems.joinToString("; "))
++    }
++
++    /** 45 s, 3 min, 2 h 5 min. */
++    fun duration(ms: Long): String {
++        val seconds = maxOf(0L, ms) / 1000
++        return when {
++            seconds < 90 -> "$seconds s"
++            seconds < 90 * 60 -> "${(seconds + 30) / 60} min"
++            else -> "${seconds / 3600} h ${(seconds % 3600) / 60} min"
++        }
++    }
++}
+diff --git a/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt b/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt
+index 9b42373..bc69ec5 100644
+--- a/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt
++++ b/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt
+@@ -1,15 +1,20 @@
+ package com.example.cleantube.diag
+ 
+ import android.content.ClipboardManager
++import android.content.Intent
+ import android.net.TrafficStats
+ import android.os.Build
+ import android.os.Handler
+ import android.os.Looper
+ import android.os.Process
++import android.os.SystemClock
+ import android.util.Log
+ import com.example.cleantube.DownloadOptions
+ import com.example.cleantube.DownloadUrl
++import com.example.cleantube.OfflineDownloadService
+ import com.example.cleantube.QualityPreset
++import com.example.cleantube.ServiceRules
++import com.example.cleantube.ServiceStatus
+ import java.util.UUID
+ 
+ /**
+@@ -35,6 +40,7 @@ object DiagBuiltins {
+         DiagRegistry.addCheck(DiagCheck("systemlog", "System log access") { systemLog() })
+         // starting yt-dlp (a Python program) takes seconds, so this check gets more time than the others
+         DiagRegistry.addCheck(DiagCheck("engine", "Download engine", timeoutMs = 30_000) { EngineProbe.run(context()) })
++        DiagRegistry.addCheck(DiagCheck("services", "Background services") { services() })
+ 
+         if (DiagRuntime.debuggable) {
+             DiagRegistry.addTool(
+@@ -82,6 +88,30 @@ object DiagBuiltins {
+                         "the address yt-dlp would get and the options for 720p. Nothing is downloaded."
+                 ) { urlCheck() }
+             )
++            DiagRegistry.addTool(
++                DiagTool(
++                    "servicestop",
++                    "Stop the download service now",
++                    "Asks Android to stop the download service, as it does when it reclaims one. A running download should end as Paused " +
++                        "(not stuck as Downloading), and CleanTube should leave Active apps once the service is gone."
++                ) { stopDownloadService() }
++            )
++            DiagRegistry.addTool(
++                DiagTool(
++                    "servicethrow",
++                    "Force a service exception",
++                    "Starts the download service and throws inside it. The app must stay open and the service should stop by itself; " +
++                        "Logs then shows the exception under service."
++                ) { forceServiceException() }
++            )
++            DiagRegistry.addTool(
++                DiagTool(
++                    "failnext",
++                    "Fail the next download with an exception",
++                    "Arms a one-time fault: the next download you start throws inside the service. Its card should end as Failed with " +
++                        "an unexpected-error sentence, the app should stay open, and the download after it should work normally."
++                ) { failNextDownload() }
++            )
+         }
+     }
+ 
+@@ -180,6 +210,9 @@ object DiagBuiltins {
+         }
+     }
+ 
++    /** Whether the download service and the audio service are running, why the download service last stopped, and the wake lock's time held. */
++    private fun services(): CheckResult = ServiceRules.evaluate(ServiceStatus.shared.snapshot(SystemClock.elapsedRealtime()))
++
+     // ---- debug tools -------------------------------------------------------------------------------------------
+ 
+     private fun testCrash(): String {
+@@ -227,4 +260,30 @@ object DiagBuiltins {
+         val options = DownloadOptions.build("<downloads folder>/<id>.%(ext)s", QualityPreset.HD_720, "<cookie file>", "<user agent>")
+         return "Accepted: ${verdict.reason}.\n\nAddress given to yt-dlp:\n${verdict.url}\n\nOptions at 720p:\n${DownloadOptions.describe(options)}"
+     }
++
++    private fun stopDownloadService(): String {
++        val ctx = context()
++        val wasRunning = ctx.stopService(Intent(ctx, OfflineDownloadService::class.java))
++        Diag.w("tool", "Stop the download service requested from Logs (it was running: $wasRunning)")
++        return if (wasRunning) {
++            "Asked Android to stop the download service. A running download should now show Paused. Run checks, Background services, " +
++                "says why the service stopped."
++        } else {
++            "The download service was not running, so nothing was stopped."
++        }
++    }
++
++    private fun forceServiceException(): String {
++        Diag.w("tool", "Force a service exception requested from Logs")
++        OfflineDownloadService.debugThrow(context())
++        return "Started the download service and made it throw inside its own coroutine. The app should stay open and the service " +
++            "should stop by itself; open Logs to see the exception under service."
++    }
++
++    private fun failNextDownload(): String {
++        DiagFaults.armWorkerFault()
++        Diag.w("tool", "Armed: the next download will throw inside the download service")
++        return "Armed once. Start a download now: its card should end as Failed with an unexpected-error sentence, the app should stay open, " +
++            "and the download after that should work normally."
++    }
+ }
+diff --git a/app/src/main/java/com/example/cleantube/diag/DiagFaults.kt b/app/src/main/java/com/example/cleantube/diag/DiagFaults.kt
+new file mode 100644
+index 0000000..098dd3e
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/diag/DiagFaults.kt
+@@ -0,0 +1,22 @@
++package com.example.cleantube.diag
++
++import java.util.concurrent.atomic.AtomicBoolean
++
++/**
++ * One-shot faults that a debug build can arm from Logs > Debug tools, to prove that a recovery path works. Nothing arms them in a
++ * release build (the tools are registered in debug builds only, and the code that consumes a fault also checks for one).
++ * Plain Kotlin, no Android classes.
++ */
++object DiagFaults {
++    private val workerFault = AtomicBoolean(false)
++
++    /** The next download throws inside the download service, outside the download function's own error handling. */
++    fun armWorkerFault() {
++        workerFault.set(true)
++    }
++
++    fun workerFaultArmed(): Boolean = workerFault.get()
++
++    /** True exactly once after [armWorkerFault]; false every other time. */
++    fun consumeWorkerFault(): Boolean = workerFault.compareAndSet(true, false)
++}
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 5889efc..ff631c3 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -26,6 +26,7 @@
+     <string name="download_notification_channel">Offline downloads</string>
+     <string name="download_starting">Starting download…</string>
+     <string name="download_paused">Download paused</string>
++    <string name="download_timed_out">Android stopped downloads after its time limit for background work. Open CleanTube and tap Resume.</string>
+     <string name="download_pause">Pause</string>
+     <string name="download_resume">Resume</string>
+     <string name="download_cancel">Cancel</string>
+diff --git a/app/src/test/java/com/example/cleantube/DownloadErrorsTest.kt b/app/src/test/java/com/example/cleantube/DownloadErrorsTest.kt
+new file mode 100644
+index 0000000..427ec83
+--- /dev/null
++++ b/app/src/test/java/com/example/cleantube/DownloadErrorsTest.kt
+@@ -0,0 +1,289 @@
++package com.example.cleantube
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class DownloadErrorsTest {
++    private fun kind(raw: String?) = DownloadErrors.classify(raw).kind
++
++    private val jsWarning =
++        "WARNING: [youtube] No supported JavaScript runtime could be found. YouTube extraction without a JS runtime has been " +
++            "deprecated, and some formats may be missing. See  https://github.com/yt-dlp/yt-dlp/wiki/EJS  for details on installing one."
++
++    // ---- the sentences themselves ------------------------------------------------------------------------------
++
++    @Test
++    fun everySentenceFitsTheCardAndHidesTheMachinery() {
++        for (failure in DownloadFailure.values()) {
++            assertTrue("${failure.key} is too long: ${failure.plain.length}", failure.plain.length <= 140)
++            assertTrue("${failure.key} should end like a sentence", failure.plain.endsWith("."))
++            for (word in listOf("Traceback", "Exception", "http", "yt_dlp", "Errno")) {
++                assertFalse("${failure.key} mentions $word", failure.plain.contains(word))
++            }
++        }
++    }
++
++    @Test
++    fun keysAreUniqueAndLowerCaseWithDashes() {
++        val keys = DownloadFailure.values().map { it.key }
++        assertEquals(keys.size, keys.toSet().size)
++        assertTrue(keys.all { key -> key.all { it in 'a'..'z' || it == '-' } })
++        assertTrue(keys.contains("unclassified"))
++    }
++
++    // ---- what YouTube says when it blocks the download ----------------------------------------------------------
++
++    @Test
++    fun theBotCheckIsAYouTubeBlockWhichEverApostropheIsUsed() {
++        val curly = "ERROR: [youtube] dQw4w9WgXcQ: Sign in to confirm you\u2019re not a bot. Use --cookies-from-browser or --cookies for " +
++            "the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies."
++        assertEquals(DownloadFailure.BLOCKED, kind(curly))
++        assertEquals(DownloadFailure.BLOCKED, kind(curly.replace('\u2019', '\'')))
++        assertEquals("YouTube blocked this download. Update yt-dlp in Logs, then try again.", DownloadErrors.classify(curly).plain)
++    }
++
++    @Test
++    fun forbiddenAndPoTokenFailuresAreBlocks() {
++        assertEquals(DownloadFailure.BLOCKED, kind("ERROR: unable to download video data: HTTP Error 403: Forbidden"))
++        assertEquals(
++            DownloadFailure.BLOCKED,
++            kind("ERROR: [youtube] abc: The following content is not available on this app. Watch this content on the latest version of YouTube")
++        )
++    }
++
++    @Test
++    fun theAgeCheckIsNotTheBotCheck() {
++        assertEquals(
++            DownloadFailure.AGE_RESTRICTED,
++            kind("ERROR: [youtube] abc: Sign in to confirm your age. This video may be inappropriate for some users.")
++        )
++    }
++
++    @Test
++    fun rateLimitsAreToldApart() {
++        assertEquals(
++            DownloadFailure.RATE_LIMITED,
++            kind(
++                "ERROR: [youtube] abc: This content isn't available, try again later. The current session has been rate-limited by " +
++                    "YouTube for up to an hour."
++            )
++        )
++        assertEquals(DownloadFailure.RATE_LIMITED, kind("ERROR: unable to download video data: HTTP Error 429: Too Many Requests"))
++    }
++
++    // ---- the video itself --------------------------------------------------------------------------------------
++
++    @Test
++    fun membersOnlyGeoLiveAndRemovedVideosGetTheirOwnSentences() {
++        assertEquals(
++            DownloadFailure.MEMBERS_ONLY,
++            kind("ERROR: [youtube] abc: Join this channel to get access to members-only content like this video, and other exclusive perks.")
++        )
++        assertEquals(
++            DownloadFailure.GEO_BLOCKED,
++            kind("ERROR: [youtube] abc: Video unavailable. The uploader has not made this video available in your country")
++        )
++        assertEquals(DownloadFailure.LIVE, kind("ERROR: [youtube] abc: This live event will begin in 2 hours."))
++        assertEquals(DownloadFailure.LIVE, kind("ERROR: [youtube] abc: Premieres in 4 hours"))
++        assertEquals(
++            DownloadFailure.UNAVAILABLE,
++            kind("ERROR: [youtube] abc: Private video. Sign in if you've been granted access to this video")
++        )
++        assertEquals(DownloadFailure.UNAVAILABLE, kind("ERROR: [youtube] abc: Video unavailable. This video has been removed by the uploader"))
++        assertEquals(
++            DownloadFailure.UNAVAILABLE,
++            kind("ERROR: [youtube] abc: This video is no longer available because the YouTube account associated with this video has been terminated.")
++        )
++    }
++
++    @Test
++    fun anAddressYtDlpDoesNotKnowIsSaidSo() {
++        assertEquals(DownloadFailure.UNSUPPORTED, kind("ERROR: Unsupported URL: https://example.com/page"))
++    }
++
++    // ---- the network (airplane mode, dead zones) ---------------------------------------------------------------
++
++    @Test
++    fun aDroppedConnectionIsANetworkFailureHoweverPythonWordsIt() {
++        val messages = listOf(
++            "ERROR: unable to download video data: <urlopen error [Errno 101] Network is unreachable>",
++            "ERROR: [youtube] abc: Unable to download webpage: <urlopen error [Errno -2] Name or service not known> (caused by URLError(gaierror(-2, 'Name or service not known')))",
++            "ERROR: unable to download video data: The read operation timed out",
++            "ERROR: [download] Got error: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))",
++            "ERROR: [youtube] abc: Unable to download API page: HTTPSConnectionPool(host='www.youtube.com', port=443): Max retries exceeded " +
++                "(Caused by NewConnectionError('Failed to establish a new connection: [Errno 7] No address associated with hostname'))",
++            "ERROR: unable to download video data: [Errno 110] Connection timed out"
++        )
++        for (message in messages) assertEquals(message, DownloadFailure.NETWORK, kind(message))
++    }
++
++    @Test
++    fun serverErrorsAreNotTheUsersNetwork() {
++        assertEquals(DownloadFailure.SERVER, kind("ERROR: unable to download video data: HTTP Error 503: Service Unavailable"))
++    }
++
++    @Test
++    fun aSocketRefusedByAndroidIsNotAFileProblem() {
++        assertEquals(
++            DownloadFailure.NETWORK_BLOCKED,
++            kind("ERROR: [youtube] abc: Unable to download webpage: <urlopen error [Errno 13] Permission denied>")
++        )
++        assertEquals(
++            DownloadFailure.STORAGE,
++            kind("ERROR: unable to open for writing: [Errno 13] Permission denied: '/storage/emulated/0/Android/data/x/files/Movies/a.mp4.part'")
++        )
++    }
++
++    @Test
++    fun certificateFailuresKeepTheirM05Sentence() {
++        val report = DownloadErrors.classify(
++            "ERROR: [youtube] abc: Unable to download webpage: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: " +
++                "unable to get local issuer certificate (_ssl.c:1006)"
++        )
++        assertEquals(DownloadFailure.CERTIFICATE, report.kind)
++        assertEquals(CertificateErrors.PLAIN_REASON, report.plain)
++    }
++
++    @Test
++    fun aFullPhoneIsNamed() {
++        assertEquals(DownloadFailure.STORAGE, kind("ERROR: unable to write data: [Errno 28] No space left on device"))
++    }
++
++    // ---- the JavaScript runtime --------------------------------------------------------------------------------
++
++    @Test
++    fun aMissingJavaScriptRuntimeIsNamedWhenTheFormatsAreHidden() {
++        val raw = "$jsWarning\nERROR: [youtube] abc: Requested format is not available. Use --list-formats for a list of available formats"
++        val report = DownloadErrors.classify(raw)
++        assertEquals(DownloadFailure.NO_JS_RUNTIME, report.kind)
++        assertTrue(report.jsRuntimeWarning)
++        assertTrue(report.plain.contains("JavaScript runtime"))
++        assertEquals(DownloadFailure.NO_JS_RUNTIME, kind("WARNING: [youtube] abc: n challenge solving failed: Some formats may be missing.\nERROR: [youtube] abc: Only images are available for download."))
++    }
++
++    @Test
++    fun theSameErrorWithoutTheWarningIsJustNoFormat() {
++        val report = DownloadErrors.classify("ERROR: [youtube] abc: Requested format is not available. Use --list-formats for a list of available formats")
++        assertEquals(DownloadFailure.NO_FORMAT, report.kind)
++        assertFalse(report.jsRuntimeWarning)
++        assertEquals(DownloadFailure.NO_FORMAT, kind("ERROR: [youtube] abc: Only images are available for download. use --list-formats to see them"))
++    }
++
++    @Test
++    fun theWarningAloneDoesNotHideARealCause() {
++        // the warning is printed on every YouTube run without a runtime, so it must not turn a network failure into a "runtime" failure
++        val report = DownloadErrors.classify("$jsWarning\nERROR: [youtube] abc: Unable to download webpage: <urlopen error [Errno -2] Name or service not known>")
++        assertEquals(DownloadFailure.NETWORK, report.kind)
++        assertTrue(report.jsRuntimeWarning)
++    }
++
++    @Test
++    fun aMissingPoTokenBehindAHiddenFormatIsABlock() {
++        val raw = "WARNING: [youtube] abc: android client https formats require a GVS PO Token which was not provided. They will be skipped " +
++            "as they may yield HTTP Error 403.\nERROR: [youtube] abc: Requested format is not available. Use --list-formats for a list of available formats"
++        assertEquals(DownloadFailure.BLOCKED, kind(raw))
++    }
++
++    // ---- the engine and everything else ------------------------------------------------------------------------
++
++    @Test
++    fun processingAndEngineFailuresAreSeparate() {
++        assertEquals(DownloadFailure.PROCESSING, kind("ERROR: Postprocessing: Conversion failed!"))
++        assertEquals(
++            DownloadFailure.ENGINE,
++            kind("Traceback (most recent call last):\n  File \"yt-dlp\", line 1, in <module>\nModuleNotFoundError: No module named 'yt_dlp'")
++        )
++    }
++
++    @Test
++    fun aPythonTracebackCausedByTheNetworkIsStillANetworkFailure() {
++        val raw = "Traceback (most recent call last):\n  File \"socket.py\", line 954, in getaddrinfo\nsocket.gaierror: [Errno -2] Name or service not known"
++        assertEquals(DownloadFailure.NETWORK, kind(raw))
++    }
++
++    @Test
++    fun anErrorFittingNothingIsFlaggedUnclassified() {
++        val report = DownloadErrors.classify("ERROR: [youtube] abc: Something nobody has seen before")
++        assertEquals(DownloadFailure.UNCLASSIFIED, report.kind)
++        assertEquals("Download failed. The reason is in Logs.", report.plain)
++        val line = DownloadErrors.logLine("123-456", report)
++        assertTrue(line, line.contains("kind=unclassified (unclassified: no category fits this error)"))
++        assertTrue(line, line.contains("Something nobody has seen before"))
++    }
++
++    @Test
++    fun emptyAndMissingTextAreUnclassifiedWithNoDetail() {
++        for (raw in listOf(null, "", "   \n ")) {
++            val report = DownloadErrors.classify(raw)
++            assertEquals(DownloadFailure.UNCLASSIFIED, report.kind)
++            assertEquals("", report.detail)
++            assertFalse(report.jsRuntimeWarning)
++        }
++    }
++
++    // ---- what reaches the log ----------------------------------------------------------------------------------
++
++    @Test
++    fun theLogGetsTheLastErrorLineNotTheWholeOutput() {
++        val raw = "WARNING: first\nERROR: [youtube] abc: first failure\nWARNING: retrying\nERROR: [youtube] abc: Video unavailable\n"
++        val report = DownloadErrors.classify(raw)
++        assertEquals("ERROR: [youtube] abc: Video unavailable", report.detail)
++        assertEquals(DownloadFailure.UNAVAILABLE, report.kind)
++    }
++
++    @Test
++    fun theLogLineNamesTheCategoryAndTheRuntimeWarning() {
++        val report = DownloadErrors.classify("$jsWarning\nERROR: [youtube] abc: Video unavailable")
++        assertEquals(
++            "id=7: failed: kind=unavailable, js-runtime-warning=yes, error line: ERROR: [youtube] abc: Video unavailable",
++            DownloadErrors.logLine("7", report)
++        )
++    }
++
++    @Test
++    fun theLogLineNeverHoldsSignedParametersAddressesOrEmail() {
++        val raw = "ERROR: unable to download video data: HTTP Error 403: Forbidden for url " +
++            "https://rr1---sn-abc.googlevideo.com/videoplayback?expire=1766000000&ei=XYZ&ip=203.0.113.9&sig=SECRETSIGNATURE123&id=o-AB" +
++            " (account someone@example.com, peer 203.0.113.9)"
++        val detail = DownloadErrors.classify(raw).detail
++        for (secret in listOf("SECRETSIGNATURE123", "203.0.113.9", "someone@example.com", "expire=")) {
++            assertFalse("$secret leaked: $detail", detail.contains(secret))
++        }
++        assertTrue(detail.contains("googlevideo.com"))
++    }
++
++    @Test
++    fun aKnownVideoTitleIsNeverLogged() {
++        val title = "My Secret Holiday Vlog"
++        val report = DownloadErrors.classify("ERROR: [youtube] abc: Unable to download webpage for 'my secret holiday vlog': timed out", title)
++        assertFalse(report.detail, report.detail.contains("Holiday", ignoreCase = true))
++        assertTrue(report.detail, report.detail.contains("<title>"))
++        assertEquals(DownloadFailure.NETWORK, report.kind)
++    }
++
++    @Test
++    fun theSiteNameInAPageTitleIsNotTreatedAsTheVideoTitle() {
++        val plainSite = DownloadErrors.classify("ERROR: [youtube] abc: Video unavailable", "YouTube")
++        assertEquals("ERROR: [youtube] abc: Video unavailable", plainSite.detail)
++        val withSuffix = DownloadErrors.classify("ERROR: [youtube] abc: unavailable for Cats Compilation", "Cats Compilation - YouTube")
++        assertEquals("ERROR: [youtube] abc: unavailable for <title>", withSuffix.detail)
++    }
++
++    @Test
++    fun theDetailIsCutShort() {
++        val long = "ERROR: [youtube] abc: " + "unavailable ".repeat(2000)
++        val detail = DownloadErrors.classify(long).detail
++        assertTrue(detail.length <= DownloadErrors.DETAIL_MAX_CHARS + 3)
++        assertTrue(detail.endsWith("..."))
++        assertNotNull(DownloadErrors.classify(long).kind)
++    }
++
++    @Test
++    fun noTextEverMakesTheClassifierThrow() {
++        val nasty = listOf("\u0000", "ERROR:", "ERROR: ", "\n\n\nERROR:\n", "a".repeat(100_000), "ERROR: " + "\u2019".repeat(50), "💥 ERROR: 💥")
++        for (raw in nasty) assertNotNull(DownloadErrors.classify(raw, "title"))
++    }
++}
+diff --git a/app/src/test/java/com/example/cleantube/ServiceStateTest.kt b/app/src/test/java/com/example/cleantube/ServiceStateTest.kt
+new file mode 100644
+index 0000000..64240eb
+--- /dev/null
++++ b/app/src/test/java/com/example/cleantube/ServiceStateTest.kt
+@@ -0,0 +1,208 @@
++package com.example.cleantube
++
++import com.example.cleantube.diag.CheckStatus
++import com.example.cleantube.diag.DiagFaults
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class ServiceStateTest {
++    private val second = 1_000L
++    private val minute = 60 * second
++    private val hour = 60 * minute
++
++    // ---- WakeLockTracker ---------------------------------------------------------------------------------------
++
++    @Test
++    fun aWakeLockReportsHowLongItWasHeld() {
++        val tracker = WakeLockTracker()
++        assertFalse(tracker.isHeld)
++        assertTrue(tracker.acquired(1_000))
++        assertTrue(tracker.isHeld)
++        assertEquals(4_000L, tracker.heldFor(5_000))
++        assertEquals(4_000L, tracker.released(5_000))
++        assertFalse(tracker.isHeld)
++        assertNull(tracker.heldFor(9_000))
++    }
++
++    @Test
++    fun takingAHeldLockAgainChangesNothingAndReleasingAFreeOneReturnsNull() {
++        val tracker = WakeLockTracker()
++        assertNull(tracker.released(10))
++        assertTrue(tracker.acquired(100))
++        assertFalse(tracker.acquired(500))
++        assertEquals(1, tracker.acquisitions)
++        assertEquals(900L, tracker.released(1_000))
++        assertNull(tracker.released(2_000))
++    }
++
++    @Test
++    fun theTrackerKeepsTheLongestAndTheTotal() {
++        val tracker = WakeLockTracker()
++        tracker.acquired(0); tracker.released(2_000)
++        tracker.acquired(10_000); tracker.released(17_000)
++        tracker.acquired(20_000); tracker.released(21_000)
++        assertEquals(3, tracker.acquisitions)
++        assertEquals(7_000L, tracker.longestHeldMs)
++        assertEquals(10_000L, tracker.totalHeldMs)
++    }
++
++    @Test
++    fun aClockThatGoesBackwardsNeverGivesANegativeTime() {
++        val tracker = WakeLockTracker()
++        tracker.acquired(5_000)
++        assertEquals(0L, tracker.heldFor(1_000))
++        assertEquals(0L, tracker.released(1_000))
++    }
++
++    // ---- ServiceStatus -----------------------------------------------------------------------------------------
++
++    @Test
++    fun theDownloadServiceReportsWorkIdleTimeAndWhyItStopped() {
++        val status = ServiceStatus()
++        var s = status.snapshot(0)
++        assertFalse(s.downloadRunning)
++        assertNull(s.downloadLastStop)
++
++        status.downloadCreated(1_000)
++        status.downloadWork(1_000, null, 0)
++        s = status.snapshot(31_000)
++        assertTrue(s.downloadRunning)
++        assertEquals(30_000L, s.downloadRunningMs)
++        assertEquals(30_000L, s.downloadIdleMs)
++
++        status.downloadWork(31_000, "id-1", 2)
++        s = status.snapshot(40_000)
++        assertEquals("id-1", s.downloadActiveId)
++        assertEquals(2, s.downloadQueued)
++        assertNull(s.downloadIdleMs)
++
++        status.downloadWork(45_000, null, 0)
++        status.downloadWork(50_000, null, 0)
++        assertEquals(5_000L, status.snapshot(50_000).downloadIdleMs)
++
++        status.downloadDestroyed(60_000, "the queue is empty")
++        s = status.snapshot(90_000)
++        assertFalse(s.downloadRunning)
++        assertEquals("the queue is empty", s.downloadLastStop)
++        assertEquals(30_000L, s.downloadStoppedMs)
++        assertEquals(0L, s.downloadRunningMs)
++        assertNull(s.downloadIdleMs)
++    }
++
++    @Test
++    fun theAudioWakeLockIsTrackedThroughTheStatus() {
++        val status = ServiceStatus()
++        status.audioCreated()
++        status.audioWakeLockAcquired(1_000)
++        assertEquals(2_000L, status.snapshot(3_000).audioWakeLockHeldMs)
++        assertEquals(5_000L, status.audioWakeLockReleased(6_000))
++        status.audioDestroyed()
++        val s = status.snapshot(7_000)
++        assertFalse(s.audioRunning)
++        assertNull(s.audioWakeLockHeldMs)
++        assertEquals(1, s.audioWakeLockAcquisitions)
++        assertEquals(5_000L, s.audioWakeLockLongestMs)
++    }
++
++    // ---- the Run checks line -----------------------------------------------------------------------------------
++
++    @Test
++    fun aQuietPhoneIsOkAndSaysSo() {
++        val result = ServiceRules.evaluate(ServiceStatus().snapshot(0))
++        assertEquals(CheckStatus.OK, result.status)
++        assertEquals("download service has not run since the app started; audio service stopped, wake lock not held", result.detail)
++    }
++
++    @Test
++    fun aStoppedServiceSaysWhyAndHowLongAgo() {
++        val status = ServiceStatus()
++        status.downloadCreated(0)
++        status.downloadDestroyed(10 * second, "the queue is empty")
++        val result = ServiceRules.evaluate(status.snapshot(10 * second + 3 * minute))
++        assertEquals(CheckStatus.OK, result.status)
++        assertTrue(result.detail, result.detail.startsWith("download service stopped 3 min ago (the queue is empty);"))
++    }
++
++    @Test
++    fun aRunningServiceShowsItsWork() {
++        val status = ServiceStatus()
++        status.downloadCreated(0)
++        status.downloadWork(0, "1766-77", 1)
++        val result = ServiceRules.evaluate(status.snapshot(2 * minute))
++        assertEquals(CheckStatus.OK, result.status)
++        assertTrue(result.detail, result.detail.contains("running 2 min (downloading 1766-77, 1 waiting)"))
++    }
++
++    @Test
++    fun aServiceThatHadNothingToDoForAMinuteIsWarnedAbout() {
++        val status = ServiceStatus()
++        status.downloadCreated(0)
++        status.downloadWork(0, null, 0)
++        assertEquals(CheckStatus.OK, ServiceRules.evaluate(status.snapshot(50 * second)).status)
++        val result = ServiceRules.evaluate(status.snapshot(2 * minute))
++        assertEquals(CheckStatus.WARN, result.status)
++        assertTrue(result.detail, result.detail.contains("nothing to do for 2 min but is still running"))
++    }
++
++    @Test
++    fun aServiceNearTheSixHourLimitIsWarnedAbout() {
++        val status = ServiceStatus()
++        status.downloadCreated(0)
++        status.downloadWork(0, "x", 0)
++        assertEquals(CheckStatus.OK, ServiceRules.evaluate(status.snapshot(5 * hour)).status)
++        val result = ServiceRules.evaluate(status.snapshot(5 * hour + 40 * minute))
++        assertEquals(CheckStatus.WARN, result.status)
++        assertTrue(result.detail, result.detail.contains("6 hours"))
++    }
++
++    @Test
++    fun aWakeLockThatOutlivesTheAudioServiceIsWarnedAbout() {
++        val status = ServiceStatus()
++        status.audioCreated()
++        status.audioWakeLockAcquired(0)
++        assertEquals(CheckStatus.OK, ServiceRules.evaluate(status.snapshot(10 * minute)).status)
++        status.audioDestroyed()
++        val result = ServiceRules.evaluate(status.snapshot(10 * minute))
++        assertEquals(CheckStatus.WARN, result.status)
++        assertTrue(result.detail, result.detail.contains("held although the audio service is not running"))
++    }
++
++    @Test
++    fun aVeryLongWakeLockIsWarnedAbout() {
++        val status = ServiceStatus()
++        status.audioCreated()
++        status.audioWakeLockAcquired(0)
++        val result = ServiceRules.evaluate(status.snapshot(5 * hour))
++        assertEquals(CheckStatus.WARN, result.status)
++        assertTrue(result.detail, result.detail.contains("held for 5 h 0 min"))
++    }
++
++    @Test
++    fun durationsReadInTheRightUnit() {
++        assertEquals("0 s", ServiceRules.duration(0))
++        assertEquals("45 s", ServiceRules.duration(45 * second))
++        assertEquals("89 s", ServiceRules.duration(89 * second))
++        assertEquals("2 min", ServiceRules.duration(90 * second))
++        assertEquals("3 min", ServiceRules.duration(3 * minute))
++        assertEquals("89 min", ServiceRules.duration(89 * minute))
++        assertEquals("1 h 30 min", ServiceRules.duration(90 * minute))
++        assertEquals("6 h 5 min", ServiceRules.duration(6 * hour + 5 * minute))
++        assertEquals("0 s", ServiceRules.duration(-5))
++    }
++
++    // ---- the one-shot fault ------------------------------------------------------------------------------------
++
++    @Test
++    fun anArmedFaultFiresOnceAndOnlyOnce() {
++        while (DiagFaults.consumeWorkerFault()) { /* leave the shared object clean for other tests */ }
++        assertFalse(DiagFaults.consumeWorkerFault())
++        DiagFaults.armWorkerFault()
++        assertTrue(DiagFaults.workerFaultArmed())
++        assertTrue(DiagFaults.consumeWorkerFault())
++        assertFalse(DiagFaults.workerFaultArmed())
++        assertFalse(DiagFaults.consumeWorkerFault())
++    }
++}
+diff --git a/docs/milestones/M08.md b/docs/milestones/M08.md
+new file mode 100644
+index 0000000..7174d2d
+--- /dev/null
++++ b/docs/milestones/M08.md
+@@ -0,0 +1,207 @@
++# M08 plain-errors, M11 service-guard, M23 ci-tests
++
++Zip 1 of 15 in the combined plan (the plan's "Build order" table lists them). This zip is the whole M07 app plus three
++milestones: **M08** (a failed download says why in one plain sentence), **M11** (the download service survives its own
++mistakes and stops when it has nothing to do) and **M23** (the GitHub workflow). M23 changes no app code and has no phone test.
++
++The M07 report is in (16 Dec, 17:32) and it held. yt-dlp was ready 96 ms after the app started and nothing was updated at
++launch. The first download after a cold start began 0.2 s after the quality tap and finished in 58 s (9.4 MB). Tapping Save on
++a video that was already downloading was refused. Run checks were all OK, and there was no crash and no freeze. The
++**Update yt-dlp** button was not used, so its test is carried into this build's phone test (step 2). The plan's progress log
++has the details.
++
++## What changed
++
++### M08 plain-errors (REL-2 in part, UX-3)
++
++- **A failed card shows one plain sentence**, not yt-dlp's text cut at 140 characters. The sentences are in the table below.
++  yt-dlp's own words stay in Logs. Cards of downloads that failed in earlier builds keep the text they had.
++- **The kind of failure is read from yt-dlp's last `ERROR:` line**, matched against short phrases that only that failure
++  produces (the specific kinds are tried before the general ones). The wording of yt-dlp's errors changes between versions, so
++  an error that fits nothing is `unclassified`: the card says `Download failed. The reason is in Logs.` and the log flags it.
++  Those lines are the ones to send me, so the phrase list can grow.
++- **A missing JavaScript runtime is named, carefully.** yt-dlp prints a warning about it on every YouTube run without a
++  runtime, so the warning alone proves nothing: a dropped connection with that warning is still a `network` failure. The failure
++  is `no-js-runtime` (and the card names the JavaScript runtime) when YouTube hid the video's files ("Requested format is not available", "Only images are available")
++  and the warning is in the output, or when the error line itself is about the runtime. A hidden format with a missing PO
++  token or a 403 is reported as `blocked`. Bundling a runtime (REL-2's real fix) is not in this build.
++- **One new log line for every failed download:**
++  `download: id=…: failed: kind=<category>, js-runtime-warning=yes|no, error line: <text>`. A failure that fits nothing reads
++  `kind=unclassified (unclassified: no category fits this error)`. The text is redacted (signed address parameters, IP
++  addresses, e-mail), the item's title is replaced by `<title>` if it appears, and it stops at 300 characters. Counter:
++  `download.failed.<category>`. The existing `yt-dlp failed id=…` line with the exception stays.
++- **The completion line now gives the file's picture size and size:** `yt-dlp completed id=… file=… (<picture>, <size>)`, so
++  the card's size is in the report (the M07 report did not have it).
++
++The categories and what the card says:
++
++| Category (`kind=` in the log) | What the card says |
++| --- | --- |
++| `certificate` | Certificate check failed. Check the phone's date, time and VPN, then retry. Details: Logs. |
++| `storage` | No room to save this on the phone, or the folder can't be written. Free some space, then retry. |
++| `network-blocked` | Android blocked the app's network access. Check Data Saver and battery limits (Logs > Run checks), then retry. |
++| `age-restricted` | This video is age-restricted and needs a signed-in account, so it can't be downloaded. |
++| `blocked` | YouTube blocked this download. Update yt-dlp in Logs, then try again. |
++| `rate-limited` | YouTube is limiting this connection. Wait a few minutes, then try again. |
++| `members-only` | This video is for channel members only, so it can't be downloaded. |
++| `geo-blocked` | This video isn't available in your country. |
++| `live` | This is a live stream or a premiere that isn't over yet. Try again after it ends. |
++| `unsupported` | yt-dlp does not support this address. |
++| `no-js-runtime` | yt-dlp has no JavaScript runtime here, so YouTube hides this video's files. Details: Logs. |
++| `no-format` | YouTube offered no file in this quality. Pick another quality, or update yt-dlp. |
++| `unavailable` | This video is private, removed or unavailable, so it can't be downloaded. |
++| `network` | The connection to YouTube dropped or timed out. Check the network, then retry. |
++| `server` | YouTube had a server problem. Try again later. |
++| `processing` | Joining the video and audio failed. Details: Logs. |
++| `engine` | The download engine (yt-dlp) failed to run. Update it in Logs, or reinstall the app. |
++| `internal` | CleanTube hit an unexpected error. Details: Logs. |
++| `unclassified` | Download failed. The reason is in Logs. |
++
++### M11 service-guard (REL-5, REL-11, REL-12; REL-8 in part)
++
++- **An exception in the download service no longer ends the app (REL-5).** A download that throws something the download
++  code did not expect now ends as Failed (`CleanTube hit an unexpected error. Details: Logs.`), the exception is logged with
++  its stack, and the next queued download carries on. The service's coroutines also have a handler: anything else that throws
++  is logged and counted (`service.exception`), and the service stops if it has nothing to do. Before, an exception in
++  `repository.initialize()` or in the worker loop reached Android's default handler and the whole process died, audio included.
++- **`downloadItem` now catches errors as well as exceptions** (an `Error` used to slip past it), and a download that is
++  cancelled with the service while it waits (for an update, say) is kept as **Paused** instead of Failed.
++- **A finished download is never failed because its picture size cannot be read (REL-11).** The size probe has its own try;
++  if it throws, the card shows `Unknown` and the file size, the log has `download: could not read the picture size…` and the
++  counter `download.mediainfo.failed` goes up.
++- **A command that starts no work stops the service (REL-12).** A Pause for an item that is not downloading, a Cancel or
++  Resume without an item, an unknown action, an empty start command, and an Enqueue with no address or quality now end the
++  service and take its notification away. The log says why: `download service stopping (<reason>)`.
++- **If Android refuses `startForeground`** (an app in the background may not start a foreground service on Android 12 and
++  later) the service logs it, counts it (`service.startforeground.refused`) and stops, instead of crashing.
++- **Android 15's six-hour limit ends the service cleanly.** `onTimeout` pauses the running download, marks the waiting ones
++  Paused, removes the foreground notification, posts one that says *Android stopped downloads after its time limit for
++  background work. Open CleanTube and tap Resume.*, and calls `stopSelf()` (not `stopSelf(startId)`, which does nothing when
++  a newer start command has arrived). Android gives a service only seconds to stop after `onTimeout`, or it ends the app.
++- **Whatever is still going when the service goes away ends as Paused (REL-8, in part).** A running download is paused and
++  the items waiting behind it are marked Paused at once, whatever the reason (a stop from Logs, Android reclaiming the
++  service, the time limit). Before, the waiting ones stayed Queued until the next launch. The queue itself is still only in
++  memory; persisting it is the job-scheduler work in the plan.
++- **Debug aids.** The log has a service timeline: `download service created`, the start command, `startForeground ok`,
++  `keeps running` or `stopping (<reason>)`, `timed out`, `destroyed (<reason>; active=…, queued=…, worker running=…)`; the
++  audio service logs `startForeground ok` and `audio wake lock released after N min`. A new tracker times the audio wake lock
++  (the only one in the app). **Run checks has a new line, Background services:** whether each service is running, why the
++  download service last stopped and how long ago, and how long the wake lock has been held. It warns when the download
++  service has had nothing to do for a minute but still runs, when it is near the six-hour limit, and when a wake lock
++  outlives the audio service or has been held for 4 hours. Three new **Debug tools** (debug build only): **Stop the download
++  service now**, **Force a service exception** (the service throws inside its own coroutine) and **Fail the next download with
++  an exception** (a one-time fault: the next download throws inside the service, past the download code's own handling).
++
++### M23 ci-tests (BLD-3; BLD-1, BLD-5 and BLD-8 in part)
++
++`.github/workflows/build-apk.yml` is rewritten. I cannot run GitHub Actions from here (see below).
++
++- **Tests run on every push and pull request** (`testDebugUnitTest`), then lint, then a debug build. Lint has never run in CI
++  before, so it reports without failing the build (`continue-on-error`) until it has passed once. The test and lint reports
++  and the debug APK are uploaded; the APK's artifact is named after its version (`CleanTube-1.9.0-m08-debug-apk`).
++- **A signed release APK is built only when a tag that starts with `v` is pushed** (for example `v1.9.0`), after the tests
++  pass. The key comes from four repository secrets: `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`. The
++  job stops with a message naming any that is missing. Before, **every push** built a release APK with a new throwaway key
++  whose password (`cleantube123`) was written in four places in the file, and `release.keystore` was uploaded beside the APK.
++  Now no password is in the file, and the upload path holds the APK only.
++- **Actions are pinned to full commit hashes**, each with a comment naming the tag it was looked up from. I checked them
++  through GitHub's API on 17 Dec: the hash each tag points to, and that the hashes hold the `setup-gradle`,
++  `wrapper-validation`, and upload action files with the inputs the workflow uses. `actions/setup-java` moved to **v5**
++  because its v4 now carries a deprecation notice; `checkout`, `upload-artifact` and the Gradle actions stay on the v4 line the
++  file already used. The Gradle wrapper's checksum is validated, and the build uses the wrapper (Gradle 8.10.2, as before)
++  instead of a separately installed Gradle.
++- **`.github/dependabot.yml` is new:** once a month it proposes a pull request when one of these actions has a newer release.
++- **Not changed:** the app's `versionCode` (9) and the version name scheme. See "Not in this build".
++
++README.md has a new "GitHub Actions" section with the four secrets.
++
++## Not in this build
++
++- **A Retry button on failed cards, and notifications for finished or failed downloads** (UX-3's other half; planned as M19).
++- **A bundled JavaScript runtime** (REL-2's real fix). This build names the problem and says so on the card.
++- **A persisted download queue** (REL-8's real fix) and a job scheduler. Waiting items now end as Paused when the service
++  stops, which is the part that needs no database.
++- **Timeouts on the audio wake lock** (planned as M12). The tracker only measures it.
++- **Hardening the library file** that the service reads when it builds its notification (M10). A corrupt file still throws
++  there.
++- **Making lint a blocking check, and deriving `versionCode` from the CI run** (BLD-8's other half). Version code stays 9.
++- **A trial of the six-hour timeout.** Nothing on a phone can reach it in a test; `onTimeout` is checked by reading and by the
++  type-check only.
++
++## What I ran here
++
++- **296 unit tests** pass with the real Kotlin compiler (253 in M07). The 43 new ones: 28 for the classifier (real-looking
++  yt-dlp messages for every category, curly and straight apostrophes, the age check versus the bot check, a JavaScript
++  warning next to a network error, a hidden format with and without the warning, a Python traceback caused by the network, an
++  error that fits nothing, empty and absurd input, the last error line, redaction of a signed address and of e-mail, a known
++  title, the site name in a page title, the 300-character cut, and that every sentence fits the card and hides the
++  machinery) and 15 for the wake-lock tracker, the service status, the Run checks wording and thresholds, and the one-shot fault.
++- Static checks: 26 XML files well-formed, every `R.string` name exists (the only reports are the same false alarms as
++  before: `android.R.drawable.ic_media_*` and Kotlin's `Charsets`).
++- **Type-check of the Android-bound code.** `OfflineDownloadService.kt`, `AudioKeepAliveService.kt`, `OfflineRepository.kt` and
++  `DiagnosticLog.kt` compile together with all the plain files against stand-ins for the Android and library signatures they
++  use (the service and the repository had not been type-checked here before). Its first run caught a few mistakes in my
++  stand-ins, none in the code. `DiagBuiltins.kt` is too tied to Android to stand in; its new code is four small functions and
++  the registrations, and I read them line by line.
++- The before/after compile without the Android SDK, against M07: no syntax errors; the only differences are the Android names
++  in the changed code and what follows from them.
++- **The workflow:** it parses as YAML, and the action hashes and inputs were checked against GitHub (above). It has **not** been run.
++- I read the whole diff.
++
++## What only your laptop, phone and GitHub can confirm
++
++- That the build compiles. The new Android calls are `Context.stopService`, `SystemClock.elapsedRealtime`,
++  `PendingIntent.getActivity`, `NotificationCompat.Builder.setAutoCancel/setPriority` and `ServiceCompat.stopForeground`
++  with the flags the service already used.
++- That `./gradlew testDebugUnitTest` passes (if it prints FAILED, send me the first lines).
++- **That Android 17 lets the service do what it does on a stop**, and that the failure sentences appear for the failures a real
++  phone produces. The airplane-mode test is the first real one; any `unclassified` line tells me the wording to add.
++- **That the workflow runs on GitHub.** The first run will show whether lint passes and whether the release job finds its
++  secrets. Nothing here depends on it.
++
++## Test on the phone
++
++1. Build the **debug** variant and install it over M07. The title of Logs reads `Diagnostics 1.9.0-m08-debug`.
++2. (Carried from M07.) Logs > **Update yt-dlp** > **Nightly** > **Update**. It says Already up to date, or old → new.
++3. **Airplane mode.** Start a longer video at 720p. When its card shows progress, turn airplane mode on. Within about two
++   minutes the card should end as **Failed** with *The connection to YouTube dropped or timed out. Check the network, then
++   retry.*, and the app stays open. Turn airplane mode off.
++4. **Service tools** (Logs > Debug tools). Start a longer download. While it runs, try Update yt-dlp > Stable > Update (it
++   refuses; carried from M07), then tap **Stop the download service now**: the card should show **Paused**, not stay on
++   Downloading, and Resume should work. Next tap **Fail the next download with an exception** and start a download: the card
++   should say *CleanTube hit an unexpected error. Details: Logs.* and the app stays open; the next download works. Last tap
++   **Force a service exception**: nothing visible happens and the app stays open.
++5. With nothing downloading, the download notification is gone and CleanTube is not under Active apps.
++6. Logs > **Run checks** (note the Background services line), **Add a note** with anything odd (and the size on the card of a
++   finished video), then **Share report** (or **Save to Downloads**) and send me the file.
++
++## What the report should show
++
++- The service timeline for each download: `download service created`, `start command action=… item=…`,
++  `startForeground ok (data sync)`, and at the end `stopping (the queue is empty)` then `destroyed (the queue is empty; …)`.
++- For the airplane-mode download: `download: id=…: failed: kind=network, js-runtime-warning=…, error line: ERROR: …` and the
++  counter `download.failed.network`. If it says `kind=unclassified`, send the line as it is.
++- For the stop: `download service destroyed (stopped from outside (stopService, or Android reclaiming the service);
++  active=<id>, queued=0, worker running=true)` and the item PAUSED, not DOWNLOADING.
++- For the injected failure: `service: download service: the download of <id> threw; marking it as failed` with the
++  `IllegalStateException: Injected failure from Logs > Debug tools`, and `download.failed.internal`.
++- For the forced exception: `service: download service: an exception reached the service's handler`, then
++  `download service stopping (an exception in the service)`.
++- In Run checks: `Background services` OK, with the download service stopped (and why) and the audio wake lock not held.
++- For a finished download: `yt-dlp completed id=… file=… (<picture>, <size>)`.
++
++## If it fails
++
++- **A failed card still shows yt-dlp's raw text, or a download is stuck on Downloading:** send the report. The `service:`
++  lines say which step did not run.
++- **The app closes when a service tool is used:** send the report. The crash section has the stack.
++- **A failure says `Download failed. The reason is in Logs.`:** send the report. The `kind=unclassified` line holds the error
++  line to add.
++- **A compile error:** send me the first lines. **A test fails in Gradle:** send the first lines of the failure.
++- To keep downloading meanwhile, build M07 again (version code 9, so it installs over this one).
++
++## Revert
++
++Build M07 and install it over this one (same version code 9), or uninstall "CleanTube debug" (that removes its downloaded
++videos). Nothing outside the app was touched. The workflow change is separate: to go back, restore the old
++`.github/workflows/build-apk.yml` and delete `.github/dependabot.yml`.
+diff --git a/gradle.properties b/gradle.properties
+index 57e3714..7fb3fcf 100644
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -2,4 +2,4 @@ android.useAndroidX=true
+ kotlin.code.style=official
+ org.gradle.jvmargs=-Xmx2048m
+ # Changes with every milestone zip; part of the version name
+-cleantube.milestone=m07
++cleantube.milestone=m08

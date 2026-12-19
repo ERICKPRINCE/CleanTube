@@ -6,7 +6,6 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -35,7 +34,8 @@ class OfflineLibraryProgressTest {
         assertEquals(View.VISIBLE, progress.visibility)
         assertEquals(9, progress.progress)
         assertTrue(progressLabel.text.contains("9%"))
-        assertFalse(play.isEnabled)
+        // For a running download this button is the Pause control, so it must be enabled.
+        assertTrue(play.isEnabled)
         assertEquals(context.getString(R.string.download_pause), play.text)
         assertEquals(context.getString(R.string.download_cancel), cancel.text)
 

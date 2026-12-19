@@ -1,0 +1,878 @@
+diff --git a/README.md b/README.md
+index 5fb9ae8..01a0f75 100644
+--- a/README.md
++++ b/README.md
+@@ -27,7 +27,7 @@ folder, wait for the sync, and press Run.
+ 
+ The debug build installs as **CleanTube debug** (`com.example.cleantube.debug`). It sits beside a release build or any
+ older installed copy and has its own sign-in, library and downloads. Its version name carries the milestone, for example
+-`1.9.0-m05-debug`; Settings > Apps shows it, and so does the title of the Diagnostics screen.
++`1.9.0-m06-debug`; Settings > Apps shows it, and so does the title of the Diagnostics screen.
+ 
+ **Install the debug build while testing milestones.** In Android Studio choose Build > Select Build Variant > `debug`
+ before Build > Build APK(s). The release build has the same app ID as an original CleanTube (so it cannot sit beside it),
+@@ -45,7 +45,9 @@ Every build records what happens inside the app and can export it as one text fi
+   (which yt-dlp is installed and which JavaScript engine it found; this one takes a few seconds), and logs the result.
+ - **Debug tools** (debug build only) are a test crash, a six second freeze, a burst of 1,000 log lines, a process kill that
+   imitates Android's low-memory kill, and a crash of the web page's own process (10 seconds after you tap it, so there is
+-  time to press Home), to prove the report catches them and that the app survives the last one.
++  time to press Home), to prove the report catches them and that the app survives the last one. **Check the address on
++  the clipboard** takes a link you copied and shows whether a download would accept it, the address yt-dlp would get and
++  its options for 720p, without downloading anything.
+ - The text area shows the newest events; **Copy text** copies what it shows.
+ 
+ The report has the build and device, crashes, freezes of the main thread, why earlier runs of the app ended (Android's
+diff --git a/app/src/main/java/com/example/cleantube/DownloadGate.kt b/app/src/main/java/com/example/cleantube/DownloadGate.kt
+new file mode 100644
+index 0000000..5c91856
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/DownloadGate.kt
+@@ -0,0 +1,115 @@
++package com.example.cleantube
++
++import java.util.Locale
++
++// What may be handed to yt-dlp, and how. Plain Kotlin with no Android imports, so the rules run in JVM unit tests.
++
++/** The answer for one address: the address to give yt-dlp, or a reason in plain words for refusing it. */
++class UrlVerdict private constructor(
++    /** Rebuilt from the video id, never copied from the original text; null when the address was refused. */
++    val url: String?,
++    val videoId: String?,
++    /** For a refusal, what the person is shown; for an accepted address, a short line for the log. */
++    val reason: String
++) {
++    val accepted: Boolean get() = url != null
++
++    companion object {
++        fun accept(id: String, host: String) = UrlVerdict("https://www.youtube.com/watch?v=$id", id, "video $id on $host")
++        fun reject(reason: String) = UrlVerdict(null, null, reason)
++    }
++}
++
++/**
++ * Only a single YouTube video is downloaded, from an https address on a YouTube host. The address is not cleaned, it is taken
++ * apart: the host and the video id are checked, and the address yt-dlp gets is built again from the id. So nothing else in
++ * the original text (a second option, a redirect, a query that smuggles something in) can reach yt-dlp, and the result can
++ * never begin with a dash, which yt-dlp would read as an option.
++ */
++object DownloadUrl {
++    private val SHAPE = Regex("^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*)([^?#]*)(?:\\?([^#]*))?(?:#.*)?$")
++    private val VIDEO_ID = Regex("^[A-Za-z0-9_-]{11}$")
++    private val ID_IN_PATH = setOf("shorts", "embed", "live", "v")
++    private const val MAX_HOST_SHOWN = 60
++
++    fun check(raw: String?): UrlVerdict {
++        val text = raw?.trim().orEmpty()
++        if (text.isEmpty()) return UrlVerdict.reject("No video page is open")
++        if (text.startsWith("-")) return UrlVerdict.reject("That is not a web address (it starts with a dash)")
++        if (text.any { it.isWhitespace() || it.isISOControl() }) {
++            return UrlVerdict.reject("That address contains a space or a line break")
++        }
++        val shape = SHAPE.matchEntire(text) ?: return UrlVerdict.reject("That is not a web address")
++        val (scheme, authority, path, query) = shape.destructured
++        if (!scheme.equals("https", ignoreCase = true)) return UrlVerdict.reject("Only https addresses can be downloaded")
++        if (authority.contains('@')) return UrlVerdict.reject("That address contains a user name, which a YouTube address never does")
++        val host = authority.substringBefore(':').lowercase(Locale.ROOT)
++        val youtu = host == "youtu.be"
++        val youtube = host == "youtube.com" || host.endsWith(".youtube.com")
++        if (!youtu && !youtube) return UrlVerdict.reject("Only YouTube videos can be downloaded (this address is on ${shown(host)})")
++        val port = authority.substringAfter(':', "")
++        if (port.isNotEmpty() && port != "443") return UrlVerdict.reject("That address uses an unusual port")
++        val segments = path.split('/').filter { it.isNotEmpty() }
++        val id = when {
++            youtu -> segments.firstOrNull()
++            segments.firstOrNull() == "watch" -> queryValue(query, "v")
++            segments.firstOrNull() in ID_IN_PATH -> segments.getOrNull(1)
++            else -> null
++        } ?: return UrlVerdict.reject("This page is not a single video. Open a video first")
++        if (!VIDEO_ID.matches(id)) return UrlVerdict.reject("That video address has no usable video id")
++        return UrlVerdict.accept(id, host)
++    }
++
++    private fun queryValue(query: String, name: String): String? =
++        query.split('&').firstOrNull { it.startsWith("$name=") }?.substring(name.length + 1)
++
++    /** A host name goes into a message the person reads, so only plain host characters are kept, and not too many. */
++    private fun shown(host: String): String {
++        val clean = host.filter { it.isLetterOrDigit() || it == '.' || it == '-' }.take(MAX_HOST_SHOWN)
++        return clean.ifEmpty { "another site" }
++    }
++}
++
++/** One yt-dlp option. A flag has no value. */
++class YtDlpOption(val name: String, val value: String? = null)
++
++/**
++ * Every option a download passes to yt-dlp, in one place. The address itself is not here: the library puts it after the options.
++ * Quality is chosen by the sort order (`-S res:N`, where `res` is the smaller side of the picture), because a height limit in
++ * the format filter misreads a vertical video: a Short that is 1080 wide and 1920 high has a height of 1920, so a limit of
++ * 720 would reject its 720p version and give a 360p one.
++ */
++object DownloadOptions {
++    /** Only these three values can be anything but fixed text, and none of them is worth printing in a log. */
++    private val PLACEHOLDERS = mapOf(
++        "-o" to "<output template>",
++        "--cookies" to "<cookie file>",
++        "--user-agent" to "<web view's user agent>"
++    )
++
++    fun build(outputTemplate: String, preset: QualityPreset, cookieFile: String?, userAgent: String?): List<YtDlpOption> {
++        val options = ArrayList<YtDlpOption>()
++        options += YtDlpOption("--no-playlist")
++        // YouTube's n challenge needs a JavaScript engine (the library supplies one) and the solver scripts it runs; a yt-dlp
++        // that does not carry the scripts fetches them from GitHub, one that does ignores this
++        options += YtDlpOption("--remote-components", "ejs:github")
++        options += YtDlpOption("-o", outputTemplate)
++        options += YtDlpOption("-f", preset.formatSelector)
++        options += YtDlpOption("-S", preset.sortOrder)
++        if (preset.isAudioOnly) {
++            options += YtDlpOption("-x")
++            options += YtDlpOption("--audio-format", "m4a")
++        } else {
++            options += YtDlpOption("--merge-output-format", "mp4")
++        }
++        if (!cookieFile.isNullOrBlank()) options += YtDlpOption("--cookies", cookieFile)
++        if (!userAgent.isNullOrBlank()) options += YtDlpOption("--user-agent", userAgent)
++        return options
++    }
++
++    /** The options as one line for the log; paths, cookies and the user agent are named, not printed. */
++    fun describe(options: List<YtDlpOption>): String = options.joinToString(" ") { option ->
++        val value = option.value ?: return@joinToString option.name
++        "${option.name} ${PLACEHOLDERS[option.name] ?: value}"
++    }
++}
+diff --git a/app/src/main/java/com/example/cleantube/MainActivity.kt b/app/src/main/java/com/example/cleantube/MainActivity.kt
+index 34370ef..a362924 100644
+--- a/app/src/main/java/com/example/cleantube/MainActivity.kt
++++ b/app/src/main/java/com/example/cleantube/MainActivity.kt
+@@ -489,13 +489,14 @@ class MainActivity : AppCompatActivity() {
+     }
+ 
+     private fun startDownloadFlow(rawUrl: String) {
+-        val targetUrl = offlineRepository.normalizeYoutubeUrl(rawUrl.ifBlank { currentPageUrl })
+-        DiagnosticLog.info(this, "Download requested for $targetUrl")
+-        if (targetUrl.isBlank()) {
+-            DiagnosticLog.error(this, "Download rejected because target URL is blank")
+-            Toast.makeText(this, "No video page is open", Toast.LENGTH_SHORT).show()
++        val verdict = DownloadUrl.check(rawUrl.ifBlank { currentPageUrl })
++        val targetUrl = verdict.url
++        if (targetUrl == null) {
++            Diag.w("download", "address refused (tap): ${verdict.reason}")
++            Toast.makeText(this, verdict.reason, Toast.LENGTH_LONG).show()
+             return
+         }
++        Diag.i("download", "address accepted (tap): ${verdict.reason}")
+         val labels = QualityPreset.values().map { it.label }.toTypedArray()
+         android.app.AlertDialog.Builder(this)
+             .setTitle("Choose download quality")
+diff --git a/app/src/main/java/com/example/cleantube/OfflineDownloadService.kt b/app/src/main/java/com/example/cleantube/OfflineDownloadService.kt
+index 1ef52b3..11c774a 100644
+--- a/app/src/main/java/com/example/cleantube/OfflineDownloadService.kt
++++ b/app/src/main/java/com/example/cleantube/OfflineDownloadService.kt
+@@ -79,8 +79,12 @@ class OfflineDownloadService : Service() {
+                     val preset = QualityPreset.values().firstOrNull { it.name == presetName }
+                     if (url.isNotBlank() && preset != null) {
+                         val item = repository.enqueueDownload(url, title, preset)
+-                        queue.addLast(item.id)
+-                        startNext()
++                        if (item != null) {
++                            queue.addLast(item.id)
++                            startNext()
++                        } else {
++                            stopIfIdle()
++                        }
+                     } else {
+                         stopIfIdle()
+                     }
+diff --git a/app/src/main/java/com/example/cleantube/OfflineModels.kt b/app/src/main/java/com/example/cleantube/OfflineModels.kt
+index 80a518d..7357e37 100644
+--- a/app/src/main/java/com/example/cleantube/OfflineModels.kt
++++ b/app/src/main/java/com/example/cleantube/OfflineModels.kt
+@@ -9,12 +9,16 @@ enum class QualityPreset(
+     val sortOrder: String,
+     val isAudioOnly: Boolean
+ ) {
+-    HD_1080("1080p Full HD (MP4)", "bv*[height<=1080]+ba[ext=m4a]/b[height<=1080]", "res:1080,vcodec:h264,acodec:m4a", false),
+-    HD_720("720p HD (MP4)", "bv*[height<=720]+ba[ext=m4a]/b[height<=720]", "res:720,vcodec:h264,acodec:m4a", false),
+-    SD_360("360p Data Saver (MP4)", "bv*[height<=360]+ba[ext=m4a]/b[height<=360]", "res:360,vcodec:h264,acodec:m4a", false),
++    // The picture size is chosen by the sort order alone (res is the smaller side of the picture, so a vertical Short gets
++    // its 720p version); the format selector has no height limit, which would read a Short's 1920 as too tall.
++    HD_1080("1080p Full HD (MP4)", VIDEO_FORMAT, "res:1080,vcodec:h264,acodec:m4a", false),
++    HD_720("720p HD (MP4)", VIDEO_FORMAT, "res:720,vcodec:h264,acodec:m4a", false),
++    SD_360("360p Data Saver (MP4)", VIDEO_FORMAT, "res:360,vcodec:h264,acodec:m4a", false),
+     AUDIO("Audio Only (M4A)", "ba[ext=m4a]/ba", "abr,acodec:m4a", true)
+ }
+ 
++private const val VIDEO_FORMAT = "bv*+ba[ext=m4a]/b"
++
+ data class OfflineItem(
+     val id: String,
+     var title: String,
+diff --git a/app/src/main/java/com/example/cleantube/OfflineRepository.kt b/app/src/main/java/com/example/cleantube/OfflineRepository.kt
+index 46deeb3..3b2022c 100644
+--- a/app/src/main/java/com/example/cleantube/OfflineRepository.kt
++++ b/app/src/main/java/com/example/cleantube/OfflineRepository.kt
+@@ -2,7 +2,6 @@ package com.example.cleantube
+ 
+ import android.content.Context
+ import android.media.MediaMetadataRetriever
+-import android.net.Uri
+ import android.os.Environment
+ import android.webkit.CookieManager
+ import com.example.cleantube.diag.Diag
+@@ -62,15 +61,19 @@ class OfflineRepository private constructor(private val context: Context) {
+         }
+     }
+ 
+-    suspend fun enqueueDownload(rawUrl: String, pageTitle: String, preset: QualityPreset): OfflineItem =
++    /** Null when the address is not a single YouTube video; the reason is in the log, and the screen has already told the person. */
++    suspend fun enqueueDownload(rawUrl: String, pageTitle: String, preset: QualityPreset): OfflineItem? =
+         withContext(Dispatchers.IO) {
++            val verdict = DownloadUrl.check(rawUrl)
++            logUrlVerdict("queue", verdict)
++            val cleanUrl = verdict.url ?: return@withContext null
+             initialize()
+             val id = "${System.currentTimeMillis()}-${System.nanoTime()}"
+             val item = OfflineItem(
+                 id = id,
+                 title = pageTitle,
+                 channel = "",
+-                sourceUrl = normalizeYoutubeUrl(rawUrl),
++                sourceUrl = cleanUrl,
+                 formatLabel = preset.label,
+                 presetName = preset.name,
+                 fileName = "$id.${if (preset.isAudioOnly) "m4a" else "mp4"}",
+@@ -106,6 +109,17 @@ class OfflineRepository private constructor(private val context: Context) {
+                 }
+                 return@withContext
+             }
++        // the library file can be edited or damaged, so the address is checked again before yt-dlp sees it
++        val verdict = DownloadUrl.check(item.sourceUrl)
++        logUrlVerdict("start", verdict)
++        val cleanUrl = verdict.url ?: run {
++            updateItem(id) {
++                it.status = "FAILED"
++                it.errorReason = verdict.reason.take(140)
++            }
++            controls.remove(id)
++            return@withContext
++        }
+         val parser = DownloadProgressParser()
+         var cookieFile: File? = null
+         try {
+@@ -115,13 +129,15 @@ class OfflineRepository private constructor(private val context: Context) {
+                 it.errorReason = null
+             }
+             cookieFile = exportWebViewCookies()
+-            val request = buildRequest(
+-                item.sourceUrl,
+-                File(directory, "$id.%(ext)s").absolutePath,
+-                preset,
+-                cookieFile
++            val options = DownloadOptions.build(
++                outputTemplate = File(directory, "$id.%(ext)s").absolutePath,
++                preset = preset,
++                cookieFile = cookieFile?.takeIf(File::exists)?.absolutePath,
++                userAgent = webViewUserAgent
+             )
+-            DiagnosticLog.info(context, "yt-dlp starting id=$id preset=${preset.name} url=${item.sourceUrl}")
++            val request = buildRequest(cleanUrl, options)
++            DiagnosticLog.info(context, "yt-dlp starting id=$id preset=${preset.name} url=$cleanUrl")
++            Diag.i("download", "id=$id: yt-dlp options ${DownloadOptions.describe(options)}")
+             YoutubeDL.getInstance().execute(request, id) { percent, etaSeconds, line ->
+                 if (controls.containsKey(id)) {
+                     runCatching { YoutubeDL.getInstance().destroyProcessById(id) }
+@@ -319,25 +335,21 @@ class OfflineRepository private constructor(private val context: Context) {
+         }
+     }
+ 
+-    private fun buildRequest(
+-        cleanUrl: String,
+-        outputTemplate: String,
+-        preset: QualityPreset,
+-        cookieFile: File?
+-    ) = YoutubeDLRequest(cleanUrl).apply {
+-        addOption("--no-playlist")
+-        // yt-dlp checks the server's certificate (the option that switched the check off was removed in M05); a download that
+-        // fails on one is reported by the failure handler in the download function
+-        // YouTube's n challenge needs a JavaScript engine (the library supplies one) and the solver scripts it runs; a yt-dlp
+-        // that does not carry the scripts fetches them from GitHub, one that does ignores this
+-        addOption("--remote-components", "ejs:github")
+-        addOption("-o", outputTemplate)
+-        addOption("-f", preset.formatSelector)
+-        addOption("-S", preset.sortOrder)
+-        if (preset.isAudioOnly) addOption("-x").addOption("--audio-format", "m4a")
+-        else addOption("--merge-output-format", "mp4")
+-        cookieFile?.takeIf(File::exists)?.let { addOption("--cookies", it.absolutePath) }
+-        webViewUserAgent.takeIf { it.isNotBlank() }?.let { addOption("--user-agent", it) }
++    /**
++     * The options come from [DownloadOptions], which has no certificate bypass (removed in M05); a download that fails on a
++     * certificate is reported by the failure handler in the download function.
++     */
++    private fun buildRequest(cleanUrl: String, options: List<YtDlpOption>) = YoutubeDLRequest(cleanUrl).apply {
++        options.forEach { option ->
++            val value = option.value
++            if (value == null) addOption(option.name) else addOption(option.name, value)
++        }
++    }
++
++    /** Every address that is accepted or refused is logged with the reason; the log never holds the text that was refused. */
++    private fun logUrlVerdict(where: String, verdict: UrlVerdict) {
++        if (verdict.accepted) Diag.i("download", "address accepted ($where): ${verdict.reason}")
++        else Diag.w("download", "address refused ($where): ${verdict.reason}")
+     }
+ 
+     private fun readMediaInfo(file: File, preset: QualityPreset): Pair<String, String> {
+@@ -371,19 +383,6 @@ class OfflineRepository private constructor(private val context: Context) {
+         return file
+     }
+ 
+-    fun normalizeYoutubeUrl(rawUrl: String): String {
+-        val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return rawUrl
+-        val host = uri.host.orEmpty().lowercase()
+-        val id = when {
+-            host.contains("youtu.be") -> uri.pathSegments.lastOrNull()
+-            uri.getQueryParameter("v").orEmpty().isNotBlank() -> uri.getQueryParameter("v")
+-            uri.pathSegments.firstOrNull() in listOf("shorts", "embed") ->
+-                uri.pathSegments.getOrNull(1)
+-            else -> null
+-        }
+-        return if (!id.isNullOrBlank()) "https://www.youtube.com/watch?v=${Uri.encode(id)}" else rawUrl
+-    }
+-
+     private fun save(values: List<OfflineItem>) {
+         directory.mkdirs()
+         val array = JSONArray()
+diff --git a/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt b/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt
+index 6851a99..9b42373 100644
+--- a/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt
++++ b/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt
+@@ -1,11 +1,15 @@
+ package com.example.cleantube.diag
+ 
++import android.content.ClipboardManager
+ import android.net.TrafficStats
+ import android.os.Build
+ import android.os.Handler
+ import android.os.Looper
+ import android.os.Process
+ import android.util.Log
++import com.example.cleantube.DownloadOptions
++import com.example.cleantube.DownloadUrl
++import com.example.cleantube.QualityPreset
+ import java.util.UUID
+ 
+ /**
+@@ -70,6 +74,14 @@ object DiagBuiltins {
+                         "again. Stay on screen to watch it, or press Home and come back after a minute."
+                 ) { DiagActions.crashWebProcess?.invoke() ?: "The main screen is not open." }
+             )
++            DiagRegistry.addTool(
++                DiagTool(
++                    "urlcheck",
++                    "Check the address on the clipboard",
++                    "Copy a link first (a YouTube share link, a Short, or anything else). Shows whether a download would accept it, " +
++                        "the address yt-dlp would get and the options for 720p. Nothing is downloaded."
++                ) { urlCheck() }
++            )
+         }
+     }
+ 
+@@ -203,4 +215,16 @@ object DiagBuiltins {
+         }, 400)
+         return "The app will vanish in a moment, like a low-memory kill. Reopen it later, then open Logs and share the report."
+     }
++
++    private fun urlCheck(): String {
++        val clipboard = context().getSystemService(ClipboardManager::class.java)
++        val text = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context())?.toString().orEmpty()
++        if (text.isBlank()) return "The clipboard is empty. Copy a link first, then run this tool again."
++        val verdict = DownloadUrl.check(text)
++        // the log gets the verdict only; the text that was checked may hold things that should not be kept
++        Diag.i("tool", "urlcheck: ${if (verdict.accepted) "accepted" else "refused"}, ${verdict.reason}")
++        if (!verdict.accepted) return "Refused: ${verdict.reason}."
++        val options = DownloadOptions.build("<downloads folder>/<id>.%(ext)s", QualityPreset.HD_720, "<cookie file>", "<user agent>")
++        return "Accepted: ${verdict.reason}.\n\nAddress given to yt-dlp:\n${verdict.url}\n\nOptions at 720p:\n${DownloadOptions.describe(options)}"
++    }
+ }
+diff --git a/app/src/test/java/com/example/cleantube/DownloadOptionsTest.kt b/app/src/test/java/com/example/cleantube/DownloadOptionsTest.kt
+new file mode 100644
+index 0000000..6e04bec
+--- /dev/null
++++ b/app/src/test/java/com/example/cleantube/DownloadOptionsTest.kt
+@@ -0,0 +1,109 @@
++package com.example.cleantube
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class DownloadOptionsTest {
++    private val template = "/data/user/0/com.example.cleantube.debug/files/offline/1-2.%(ext)s"
++    private val cookies = "/data/user/0/com.example.cleantube.debug/cache/yt-session-cookies.txt"
++    private val agent = "Mozilla/5.0 (Linux; Android 17; SM-A165F) AppleWebKit/537.36 Chrome/159.0.0.0 Mobile Safari/537.36"
++
++    private fun build(preset: QualityPreset, cookieFile: String? = cookies, userAgent: String? = agent) =
++        DownloadOptions.build(template, preset, cookieFile, userAgent)
++
++    private fun names(options: List<YtDlpOption>) = options.map { it.name }
++
++    private fun valueOf(options: List<YtDlpOption>, name: String): String? = options.firstOrNull { it.name == name }?.value
++
++    @Test
++    fun aVideoDownloadAtSevenTwentyUsesExactlyTheseOptions() {
++        assertEquals(
++            "--no-playlist --remote-components ejs:github -o <output template> -f bv*+ba[ext=m4a]/b " +
++                "-S res:720,vcodec:h264,acodec:m4a --merge-output-format mp4 --cookies <cookie file> " +
++                "--user-agent <web view's user agent>",
++            DownloadOptions.describe(build(QualityPreset.HD_720))
++        )
++    }
++
++    @Test
++    fun anAudioDownloadExtractsM4aAndDoesNotMerge() {
++        val options = build(QualityPreset.AUDIO)
++        assertEquals(
++            "--no-playlist --remote-components ejs:github -o <output template> -f ba[ext=m4a]/ba -S abr,acodec:m4a " +
++                "-x --audio-format m4a --cookies <cookie file> --user-agent <web view's user agent>",
++            DownloadOptions.describe(options)
++        )
++        assertFalse(names(options).contains("--merge-output-format"))
++    }
++
++    @Test
++    fun theCookieFileAndTheUserAgentAreLeftOutWhenThereAreNone() {
++        val none = names(build(QualityPreset.HD_720, cookieFile = null, userAgent = null))
++        assertFalse(none.contains("--cookies"))
++        assertFalse(none.contains("--user-agent"))
++        val blank = names(build(QualityPreset.HD_720, cookieFile = "", userAgent = "   "))
++        assertFalse(blank.contains("--cookies"))
++        assertFalse(blank.contains("--user-agent"))
++    }
++
++    @Test
++    fun theValuesPassThroughUnchanged() {
++        val options = build(QualityPreset.HD_720)
++        assertEquals(template, valueOf(options, "-o"))
++        assertEquals(cookies, valueOf(options, "--cookies"))
++        assertEquals(agent, valueOf(options, "--user-agent"))
++        assertEquals(QualityPreset.HD_720.formatSelector, valueOf(options, "-f"))
++        assertEquals(QualityPreset.HD_720.sortOrder, valueOf(options, "-S"))
++    }
++
++    @Test
++    fun theLogLineNamesPathsCookiesAndTheUserAgentInsteadOfPrintingThem() {
++        val line = DownloadOptions.describe(build(QualityPreset.HD_720))
++        assertFalse(line, line.contains("/data/user"))
++        assertFalse(line, line.contains("Mozilla"))
++        assertFalse(line, line.contains("yt-session-cookies"))
++    }
++
++    @Test
++    fun noPresetLimitsTheHeightInTheFormatSelector() {
++        // A Short is 1080 wide and 1920 high; "[height<=720]" would turn its 720p version down and give 360p.
++        QualityPreset.values().forEach { assertFalse(it.name, it.formatSelector.contains("height")) }
++    }
++
++    @Test
++    fun theSizeOfAVideoPresetIsChosenByTheSortOrderAlone() {
++        val sizes = mapOf(QualityPreset.HD_1080 to 1080, QualityPreset.HD_720 to 720, QualityPreset.SD_360 to 360)
++        sizes.forEach { (preset, size) ->
++            assertTrue(preset.name, valueOf(build(preset), "-S")!!.startsWith("res:$size,"))
++        }
++        assertEquals(1, sizes.keys.map { it.formatSelector }.toSet().size)
++    }
++
++    @Test
++    fun nothingTurnsCertificateCheckingOff() {
++        QualityPreset.values().forEach { preset ->
++            names(build(preset)).forEach { name ->
++                assertFalse("${preset.name} $name", name.contains("check-certificate", ignoreCase = true))
++            }
++        }
++    }
++
++    @Test
++    fun noOptionCarriesAnAddressOrBeginsWithTheWrongKindOfText() {
++        QualityPreset.values().forEach { preset ->
++            build(preset).forEach { option ->
++                assertTrue(option.name, option.name.startsWith("-"))
++                assertFalse(option.name, option.name.startsWith("http"))
++                assertFalse("${option.name} value", option.value.orEmpty().startsWith("http"))
++            }
++        }
++    }
++
++    @Test
++    fun aFlagHasNoValueAndPrintsAsItsName() {
++        assertEquals("--no-playlist", DownloadOptions.describe(listOf(YtDlpOption("--no-playlist"))))
++        assertEquals("", DownloadOptions.describe(emptyList()))
++    }
++}
+diff --git a/app/src/test/java/com/example/cleantube/DownloadUrlTest.kt b/app/src/test/java/com/example/cleantube/DownloadUrlTest.kt
+new file mode 100644
+index 0000000..e4a75e2
+--- /dev/null
++++ b/app/src/test/java/com/example/cleantube/DownloadUrlTest.kt
+@@ -0,0 +1,218 @@
++package com.example.cleantube
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class DownloadUrlTest {
++    private val id = "dQw4w9WgXcQ"
++    private val canonical = "https://www.youtube.com/watch?v=$id"
++
++    private fun accepted(address: String): UrlVerdict {
++        val verdict = DownloadUrl.check(address)
++        assertTrue("$address should be accepted but: ${verdict.reason}", verdict.accepted)
++        return verdict
++    }
++
++    private fun refused(address: String?): UrlVerdict {
++        val verdict = DownloadUrl.check(address)
++        assertFalse("$address should be refused", verdict.accepted)
++        assertNull(verdict.url)
++        assertNull(verdict.videoId)
++        return verdict
++    }
++
++    // ---- what is accepted, and what it becomes ------------------------------------------------------------------
++
++    @Test
++    fun aWatchAddressBecomesTheCanonicalOne() {
++        val verdict = accepted("https://www.youtube.com/watch?v=$id")
++        assertEquals(canonical, verdict.url)
++        assertEquals(id, verdict.videoId)
++    }
++
++    @Test
++    fun everythingBesidesTheVideoIdIsDropped() {
++        assertEquals(canonical, accepted("https://m.youtube.com/watch?v=$id&list=PLabc&index=2&pp=ygUF%3D#t=5").url)
++        assertEquals(canonical, accepted("https://youtu.be/$id?si=abc&t=30").url)
++        assertEquals(canonical, accepted("https://www.youtube.com/watch?feature=share&v=$id").url)
++    }
++
++    @Test
++    fun theOtherFormsOfAVideoAddressAreAccepted() {
++        assertEquals("https://www.youtube.com/watch?v=abcDEF_-123", accepted("https://www.youtube.com/shorts/abcDEF_-123").url)
++        assertEquals(canonical, accepted("https://www.youtube.com/embed/$id").url)
++        assertEquals(canonical, accepted("https://www.youtube.com/live/$id").url)
++        assertEquals(canonical, accepted("https://www.youtube.com/v/$id").url)
++    }
++
++    @Test
++    fun everyYouTubeHostIsAccepted() {
++        listOf("www.youtube.com", "m.youtube.com", "music.youtube.com", "youtube.com").forEach {
++            assertEquals(canonical, accepted("https://$it/watch?v=$id").url)
++        }
++    }
++
++    @Test
++    fun theHostAndSchemeAreNotCaseSensitive() {
++        assertEquals(canonical, accepted("HTTPS://WWW.YouTube.COM/watch?v=$id").url)
++    }
++
++    @Test
++    fun surroundingSpacesAndTheStandardPortAreFine() {
++        assertEquals(canonical, accepted("  https://www.youtube.com/watch?v=$id \n").url)
++        assertEquals(canonical, accepted("\thttps://www.youtube.com/watch?v=$id\t").url)
++        assertEquals(canonical, accepted("https://www.youtube.com:443/watch?v=$id").url)
++    }
++
++    @Test
++    fun aVideoIdThatStartsWithADashIsStillOnlyEverAnAddressThatStartsWithHttps() {
++        val verdict = accepted("https://youtu.be/-abcdefghij")
++        assertEquals("https://www.youtube.com/watch?v=-abcdefghij", verdict.url)
++        assertTrue(verdict.url!!.startsWith("https://"))
++    }
++
++    @Test
++    fun anAcceptedAddressAlwaysHasTheSameShape() {
++        val shape = Regex("^https://www\\.youtube\\.com/watch\\?v=[A-Za-z0-9_-]{11}$")
++        listOf(
++            "https://www.youtube.com/watch?v=$id&x=1",
++            "https://youtu.be/$id/extra/segments",
++            "https://m.youtube.com/shorts/$id?feature=share",
++            "https://www.youtube.com/watch/?v=$id"
++        ).forEach { assertTrue(it, shape.matches(accepted(it).url!!)) }
++    }
++
++    @Test
++    fun anAcceptedAddressSaysWhatItWasInTheLog() {
++        assertEquals("video $id on m.youtube.com", accepted("https://m.youtube.com/watch?v=$id").reason)
++    }
++
++    // ---- what is refused ---------------------------------------------------------------------------------------
++
++    @Test
++    fun nothingToDownloadIsRefusedWithTheOldMessage() {
++        listOf(null, "", "   ", "\n").forEach { assertEquals("No video page is open", refused(it).reason) }
++    }
++
++    @Test
++    fun anythingThatStartsWithADashIsRefused() {
++        listOf("-o /sdcard/x", "--exec rm -rf /", "-", "  --version").forEach {
++            assertTrue(it, refused(it).reason.contains("starts with a dash"))
++        }
++    }
++
++    @Test
++    fun onlyHttpsIsAccepted() {
++        assertTrue(refused("http://www.youtube.com/watch?v=$id").reason.contains("https"))
++        assertTrue(refused("ftp://www.youtube.com/watch?v=$id").reason.contains("https"))
++        assertTrue(refused("file:///etc/passwd").reason.contains("https"))
++        assertTrue(refused("content://media/external/video/1").reason.contains("https"))
++    }
++
++    @Test
++    fun textThatIsNotAnAddressIsRefused() {
++        assertTrue(refused("javascript:alert(1)").reason.contains("not a web address"))
++        assertTrue(refused("notaurl").reason.contains("not a web address"))
++        assertTrue(refused("//www.youtube.com/watch?v=$id").reason.contains("not a web address"))
++    }
++
++    @Test
++    fun otherSitesAreRefusedAndNamed() {
++        val reason = refused("https://example.com/watch?v=$id").reason
++        assertTrue(reason, reason.contains("example.com"))
++    }
++
++    @Test
++    fun hostNamesThatOnlyLookLikeYouTubeAreRefused() {
++        listOf(
++            "https://youtube.com.evil.example/watch?v=$id",
++            "https://www.youtube.com.evil.example/watch?v=$id",
++            "https://notyoutube.com/watch?v=$id",
++            "https://evilyoutube.com/watch?v=$id",
++            "https://youtube.com-evil.example/watch?v=$id",
++            "https://www.youtu.be.evil.example/$id",
++            "https://www.youtube.co/watch?v=$id"
++        ).forEach { assertTrue(it, refused(it).reason.startsWith("Only YouTube videos")) }
++    }
++
++    @Test
++    fun aUserNameInTheAddressIsRefusedWhicheverSideOfTheAtSignTheHostIsOn() {
++        assertTrue(refused("https://www.youtube.com@evil.example/watch?v=$id").reason.contains("user name"))
++        assertTrue(refused("https://evil.example@www.youtube.com/watch?v=$id").reason.contains("user name"))
++        assertTrue(refused("https://user:pass@www.youtube.com/watch?v=$id").reason.contains("user name"))
++    }
++
++    @Test
++    fun anUnusualPortIsRefused() {
++        assertTrue(refused("https://www.youtube.com:8443/watch?v=$id").reason.contains("port"))
++        assertTrue(refused("https://www.youtube.com:80/watch?v=$id").reason.contains("port"))
++    }
++
++    @Test
++    fun spacesAndLineBreaksInsideAnAddressAreRefused() {
++        listOf(
++            "https://www.youtube.com/watch?v=$id -o /sdcard/x",
++            "https://www.youtube.com/watch?v=$id\n--exec x",
++            "https://www.youtube.com/watch?v=$id\t--exec",
++            "https://www.youtube.com/wa tch?v=$id",
++            "https://www.youtube.com/watch?v=$id\u0000"
++        ).forEach { assertTrue(it, refused(it).reason.contains("space or a line break")) }
++    }
++
++    @Test
++    fun pagesThatAreNotASingleVideoAreRefused() {
++        listOf(
++            "https://www.youtube.com/",
++            "https://m.youtube.com/",
++            "https://www.youtube.com/@somechannel",
++            "https://www.youtube.com/playlist?list=PLabcdefghijk",
++            "https://www.youtube.com/results?search_query=cats",
++            "https://www.youtube.com/watch",
++            "https://www.youtube.com/watch?list=PLabcdefghijk",
++            "https://youtu.be/",
++            "https://www.youtube.com/shorts/"
++        ).forEach { assertTrue(it, refused(it).reason.contains("not a single video")) }
++    }
++
++    @Test
++    fun aVideoIdThatIsNotElevenSafeCharactersIsRefused() {
++        listOf(
++            "https://www.youtube.com/watch?v=",
++            "https://www.youtube.com/watch?v=dQw4w9WgXc",
++            "https://www.youtube.com/watch?v=dQw4w9WgXcQQ",
++            "https://www.youtube.com/watch?v=dQw4w9WgXc!",
++            "https://www.youtube.com/watch?v=dQw4w9WgXc;",
++            "https://www.youtube.com/watch?v=dQw4w9WgX%20",
++            "https://www.youtube.com/watch?v=..%2f..%2fetc",
++            "https://youtu.be/dQw4w9WgXc%00"
++        ).forEach { assertTrue(it, refused(it).reason.contains("no usable video id")) }
++    }
++
++    @Test
++    fun onlyTheFirstVParameterCounts() {
++        assertEquals(canonical, accepted("https://www.youtube.com/watch?v=$id&v=evilevilevi").url)
++        assertTrue(refused("https://www.youtube.com/watch?v=bad&v=$id").reason.contains("no usable video id"))
++    }
++
++    // ---- what the person and the log are shown ---------------------------------------------------------------
++
++    @Test
++    fun aRefusalNeverRepeatsThePathOrTheQuery() {
++        val reason = refused("https://example.com/private/path?token=SECRET123&k=v").reason
++        assertFalse(reason, reason.contains("SECRET123"))
++        assertFalse(reason, reason.contains("private"))
++        assertFalse(reason, reason.contains("token"))
++    }
++
++    @Test
++    fun aStrangeOrVeryLongHostNameIsShownCleanAndShort() {
++        val long = "a".repeat(200)
++        val reason = refused("https://$long.example/watch?v=$id").reason
++        assertTrue(reason.length < 160)
++        assertTrue(refused("https://[::1]/watch?v=$id").reason.contains("another site"))
++        assertFalse(refused("https://ex%0Aample.com/x").reason.contains("%"))
++    }
++}
+diff --git a/app/src/test/java/com/example/cleantube/OfflineModelsTest.kt b/app/src/test/java/com/example/cleantube/OfflineModelsTest.kt
+index 3e56e2b..d0064b8 100644
+--- a/app/src/test/java/com/example/cleantube/OfflineModelsTest.kt
++++ b/app/src/test/java/com/example/cleantube/OfflineModelsTest.kt
+@@ -24,16 +24,17 @@ class OfflineModelsTest {
+     }
+ 
+     @Test
+-    fun aVideoPresetCapsTheHeightTheSameWayInBothSelectors() {
+-        // "bv*[height<=720]" and "res:720" must agree, or a 720p preset could end up with a 1080p file.
+-        val heights = mapOf(
++    fun aVideoPresetChoosesItsPictureSizeBySortOrderAloneAndNeverByAHeightFilter() {
++        // "res" is the smaller side of the picture, so res:720 also finds the 720 x 1280 version of a Short, which
++        // a "[height<=720]" filter would have turned down because its height is 1280.
++        val sizes = mapOf(
+             QualityPreset.HD_1080 to 1080,
+             QualityPreset.HD_720 to 720,
+             QualityPreset.SD_360 to 360
+         )
+-        heights.forEach { (preset, height) ->
+-            assertTrue("${preset.name} format selector", preset.formatSelector.contains("height<=$height"))
+-            assertTrue("${preset.name} sort order", preset.sortOrder.startsWith("res:$height"))
++        sizes.forEach { (preset, size) ->
++            assertTrue("${preset.name} sort order", preset.sortOrder.startsWith("res:$size"))
++            assertTrue("${preset.name} format selector", !preset.formatSelector.contains("height"))
+         }
+     }
+ 
+diff --git a/docs/milestones/M06.md b/docs/milestones/M06.md
+new file mode 100644
+index 0000000..51f8b14
+--- /dev/null
++++ b/docs/milestones/M06.md
+@@ -0,0 +1,96 @@
++# M06 request-gate
++
++Next in the plan after M05. This zip is the whole M05 app plus milestone M06, so one round of testing covers both. The M05
++report is not in yet; its test is step 2 below.
++
++This build decides which addresses a download may use, and how a quality choice becomes yt-dlp options.
++
++## What changed
++
++- **Only YouTube video addresses are accepted.** The address is taken apart and checked: `https` only, a host of `youtu.be`
++  or `youtube.com` (including `m.`, `www.`, `music.` and the like), no user name, no port other than 443, no space or line
++  break, and nothing that starts with a dash. The video id (11 letters, digits, `-` or `_`) is read from `/watch?v=`,
++  `youtu.be/…`, `/shorts/…`, `/embed/…`, `/live/…` or `/v/…`. yt-dlp then gets a fresh address built from that id alone,
++  `https://www.youtube.com/watch?v=<id>`. Playlist, tracking and time-stamp parts of the original address are dropped.
++- **The check runs three times:** when you tap Save (a message says why if it is refused, for example "Only YouTube videos
++  can be downloaded" or "This page is not a single video. Open a video first"), when the download is queued, and when it
++  starts (an older queued item with a bad address fails with the reason instead of being run).
++- **No `--` before the address (a change from the plan).** The plan said the address would follow `--`. The rebuilt address
++  always starts with `https://`, so it cannot be read as an option, and I could not confirm in the download library how it
++  orders the `--` against the address; a wrong order would break every download. A test pins that the address never starts
++  with a dash.
++- **Quality uses a sort, not a filter.** The video presets no longer say `[height<=720]`. They ask for the best video and
++  the m4a audio and sort with `-S res:720,vcodec:h264,acodec:m4a`. `res` is the smaller side of the picture. The old filter
++  looked at the picture's height, which for a vertical Short is the long side (1280 at "720"), so a Short saved at 720 came
++  out at a lower size. The audio preset is unchanged.
++- **One function builds the options.** `DownloadOptions.build` makes the whole yt-dlp option list (output file, format,
++  sort, merge or audio extraction, cookies, user agent). The real download and the new debug tool both use it, and a unit
++  test pins the exact list for 720p and for audio.
++- **New log lines.** `download: address accepted (tap|queue|start): video <id> on <host>` or `address refused (…): <reason>`,
++  and `download: id=…: yt-dlp options --no-playlist --remote-components ejs:github -o <output template> -f … -S …`. The log
++  never holds the path or query of an address that was refused, only the reason.
++- **New debug tool (debug build): Check the address on the clipboard.** Copy a link, open Logs > Debug tools, run it. It
++  says Accepted or Refused with the reason, and for an accepted link shows the address yt-dlp would get and the options at
++  720p. Nothing is downloaded. Android 12 and later may show "CleanTube pasted from your clipboard" when it reads.
++- 33 new unit tests, 190 in all (157 in M05).
++- Version name `1.9.0-m06` (debug: `1.9.0-m06-debug`). Version code stays 9.
++
++Not changed: the rest of the app behaves as in M05.
++
++Files: `gradle.properties`, `DownloadGate.kt` (new), `OfflineModels.kt`, `OfflineRepository.kt`, `OfflineDownloadService.kt`,
++`MainActivity.kt`, `diag/DiagBuiltins.kt`, README, and the tests `DownloadUrlTest.kt` and `DownloadOptionsTest.kt` (new) and
++`OfflineModelsTest.kt`.
++
++## What I ran here
++
++- **190 unit tests** pass with the real Kotlin compiler (157 in M05). They cover every kind of address in the plan: the share
++  forms, Shorts, embed and live links, a link with a playlist or time stamp, other sites, `http`, a user name in front of the
++  host, a look-alike host such as `youtube.com.example.org`, a leading dash, spaces and line breaks, and very long or strange
++  host names in the refusal message.
++- Static checks (26 XML files, 303 resource references) and the missing-import check: clean apart from the same false alarms
++  as before (`RegexOption`, `CustomViewCallback`).
++- The before/after compile without the Android SDK, against M05: no syntax errors; the only new messages come from the Android
++  names in the new debug tool (the clipboard) and from the new return type of the queue call, which its caller handles.
++- I read the whole diff.
++
++## What only your laptop and phone can confirm
++
++- That the build compiles. The only new Android calls are the clipboard read in the debug tool.
++- That `./gradlew testDebugUnitTest` passes on your laptop (if it prints FAILED, send me the first lines).
++- **That yt-dlp on your phone picks the size you asked for.** I cannot run yt-dlp against YouTube here, so the `-S res:720`
++  result on a normal video and on a Short is what the phone has to show.
++- That certificate checking (M05) lets downloads through on your network.
++
++## Test on the phone
++
++1. Build the **debug** variant and install it over M05. The title of Logs reads `Diagnostics 1.9.0-m06-debug`.
++2. From the browser, download a video of a few minutes at 720p. When it is done, the card in the Offline tab says
++   `1280 x 720` (or the nearest size YouTube offers) and the video plays. This also tests M05's certificate checking.
++3. Open a Short and download it at 720p. The card says `720 x 1280`.
++4. Open Logs and tap **Run checks**. It takes up to half a minute. Look for the line `HTTPS to YouTube`.
++5. Copy a YouTube link (the share button, then Copy). Open Logs > Debug tools > **Check the address on the clipboard**. It
++   should say Accepted and show the options. Then copy the address of any other website and run it again. It should say
++   Refused: Only YouTube videos can be downloaded.
++6. Tap **Add a note** and write what the two cards said. Tap **Share report** (or **Save to Downloads**) and send me the file.
++
++## What the report should show
++
++- In Checks: `[OK  ] HTTPS to YouTube: …` (M05).
++- For each download: `download: address accepted (tap): video <id> on www.youtube.com` (and again for queue and start), then
++  `download: id=<id>: yt-dlp options …` with `-S res:720,vcodec:h264,acodec:m4a` and no `[height<=720]`.
++- From the debug tool: `tool: urlcheck: accepted, video <id> on …` and then `tool: urlcheck: refused, Only YouTube videos can
++  be downloaded (this address is on …)`.
++- The download summary line as in M04.
++
++## If it fails
++
++- **A normal address is refused:** send the report. The reason in the log line says which rule it hit.
++- **A download finishes at a smaller size than the card says you chose:** send the report. The `yt-dlp options` line and the
++  card's size tell me whether the sort or YouTube's own list of sizes is the cause.
++- **A compile error:** send me the first lines. **A test fails in Gradle:** send the first lines of the failure.
++- To keep downloading meanwhile, build M05 again (version code 9, so it installs over this one).
++
++## Revert
++
++Build M05 and install it over this one (same version code 9), or uninstall "CleanTube debug" (that removes its downloaded
++videos). Nothing outside this folder was touched.
+diff --git a/gradle.properties b/gradle.properties
+index 5861874..c87fcbe 100644
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -2,4 +2,4 @@ android.useAndroidX=true
+ kotlin.code.style=official
+ org.gradle.jvmargs=-Xmx2048m
+ # Changes with every milestone zip; part of the version name
+-cleantube.milestone=m05
++cleantube.milestone=m06
