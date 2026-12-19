@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="dl_background">#FF0F0F10</color>
+    <color name="dl_text">#FFF5F5F7</color>
+    <color name="dl_muted">#FFA1A1AA</color>
+    <color name="dl_tile">#FF26262A</color>
+    <color name="dl_icon">#FFF5F5F7</color>
+    <color name="dl_track">#FF3A3A3F</color>
+    <color name="dl_accent">#FFE5384A</color>
+    <color name="dl_error">#FFFF6B78</color>
+    <color name="dl_button">#FFF5F5F7</color>
+    <color name="dl_button_text">#FF0F0F10</color>
+    <color name="dl_danger">#FFFF6B78</color>
+    <color name="dl_danger_text">#FF0F0F10</color>
+</resources>

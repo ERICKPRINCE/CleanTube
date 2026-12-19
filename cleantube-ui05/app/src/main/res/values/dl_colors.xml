@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The floating Download button. A fixed dark disc, so it shows on light and dark pages alike. -->
+    <color name="dl_fab_surface">#F21C1C1E</color>
+    <color name="dl_fab_ring">#FFF5F5F7</color>
+    <color name="dl_fab_glyph">#FFF5F5F7</color>
+    <color name="dl_fab_track">#FF4A4A50</color>
+    <color name="dl_fab_progress">#FFE5384A</color>
+    <color name="dl_fab_error">#FFFF6B78</color>
+
+    <!-- The Downloads screen. It follows the phone's light or dark setting; the dark values are in values-night. -->
+    <color name="dl_background">#FFF5F6F8</color>
+    <color name="dl_text">#FF14171F</color>
+    <color name="dl_muted">#FF5B6270</color>
+    <color name="dl_tile">#FFDDE1E7</color>
+    <color name="dl_icon">#FF14171F</color>
+    <color name="dl_track">#FFC9CED8</color>
+    <color name="dl_accent">#FFD93645</color>
+    <color name="dl_error">#FFC8283B</color>
+    <color name="dl_button">#FF14171F</color>
+    <color name="dl_button_text">#FFF5F6F8</color>
+    <color name="dl_danger">#FFC8283B</color>
+    <color name="dl_danger_text">#FFFFFFFF</color>
+</resources>

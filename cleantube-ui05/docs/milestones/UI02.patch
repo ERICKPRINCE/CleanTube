@@ -1,0 +1,1131 @@
+diff -ruN cleantube-ui01/app/src/main/java/com/example/cleantube/DownloadButtonController.kt cleantube-ui02/app/src/main/java/com/example/cleantube/DownloadButtonController.kt
+--- cleantube-ui01/app/src/main/java/com/example/cleantube/DownloadButtonController.kt	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui02/app/src/main/java/com/example/cleantube/DownloadButtonController.kt	2026-12-15 17:57:53.277107125 +0000
+@@ -0,0 +1,254 @@
++package com.example.cleantube
++
++import android.view.Gravity
++import android.view.View
++import android.widget.FrameLayout
++import android.widget.Toast
++import androidx.appcompat.app.AppCompatActivity
++import androidx.lifecycle.Lifecycle
++import androidx.lifecycle.lifecycleScope
++import androidx.lifecycle.repeatOnLifecycle
++import com.example.cleantube.diag.Diag
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.flow.combine
++import kotlinx.coroutines.launch
++import java.lang.ref.WeakReference
++
++/**
++ * Owns the round Download button on video pages: where it sits, which look it shows for the page's video, and what a tap does.
++ * It follows the library's item and progress flows and calls the same service actions as the Downloads screen,
++ * so the data layer and the service are untouched.
++ */
++class DownloadButtonController(
++    private val activity: AppCompatActivity,
++    root: FrameLayout,
++    private val repository: OfflineRepository,
++    private val startDownload: () -> Unit,
++    private val play: (OfflineItem) -> Unit
++) {
++    /** What the debug check compares: what the button shows against what the library says it should show. */
++    data class Snapshot(
++        val wanted: Boolean,
++        val previewing: Boolean,
++        val shown: DownloadButtonState,
++        val expected: DownloadButtonState,
++        val matching: Int
++    )
++
++    private val view = DownloadButtonView(activity)
++
++    @Volatile
++    private var pageUrl = ""
++
++    @Volatile
++    private var wanted = false
++
++    @Volatile
++    private var previewing = false
++
++    @Volatile
++    private var shownState = DownloadButtonState.DOWNLOAD
++
++    @Volatile
++    private var latestItems: List<OfflineItem> = emptyList()
++
++    @Volatile
++    private var latestProgress: Map<String, DownloadProgress> = emptyMap()
++
++    private var currentItem: OfflineItem? = null
++
++    init {
++        view.visibility = View.GONE
++        view.contentDescription = activity.getString(R.string.download_button_start)
++        root.addView(
++            view,
++            FrameLayout.LayoutParams(dp(56), dp(56), Gravity.BOTTOM or Gravity.END).apply {
++                bottomMargin = dp(64 + 16)
++                marginEnd = dp(16)
++            }
++        )
++        view.setOnClickListener { onTap() }
++        activity.lifecycleScope.launch {
++            activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
++                combine(repository.itemsFlow, repository.downloadProgress) { items, progress -> Pair(items, progress) }
++                    .collect { (items, progress) -> refresh(items, progress) }
++            }
++        }
++        current = WeakReference(this)
++    }
++
++    /** Called whenever the navigation bar is updated: [show] is true on a video page with the bar showing. */
++    fun update(show: Boolean, url: String) {
++        val urlChanged = url != pageUrl
++        pageUrl = url
++        if (wanted != show) {
++            wanted = show
++            Diag.i("ui", "dlbutton ${if (show) "shown" else "hidden"}")
++        }
++        view.visibility = if (show || previewing) View.VISIBLE else View.GONE
++        if (urlChanged || show) refresh(latestItems, latestProgress)
++    }
++
++    private fun refresh(items: List<OfflineItem>, progress: Map<String, DownloadProgress>) {
++        latestItems = items
++        latestProgress = progress
++        if (previewing) return
++        val matching = matchingItems(items)
++        val picked = DownloadButtonModel.pick(matching.map { facts(it, progress) })
++        val item = picked?.let { chosen -> matching.firstOrNull { it.id == chosen.id } }
++        currentItem = item
++        val state = picked?.let { DownloadButtonModel.stateOf(it) } ?: DownloadButtonState.DOWNLOAD
++        val before = shownState
++        shownState = state
++        view.setState(state, picked?.percent)
++        view.contentDescription = activity.getString(descriptionFor(state))
++        if (before != state) {
++            Diag.i(
++                "ui",
++                "dlbutton $before -> $state status=${item?.status ?: "none"} percent=${picked?.percent ?: "-"} " +
++                    "url=${repository.normalizeYoutubeUrl(pageUrl)}"
++            )
++        }
++    }
++
++    private fun matchingItems(items: List<OfflineItem>): List<OfflineItem> {
++        val target = repository.normalizeYoutubeUrl(pageUrl)
++        return if (target.isBlank()) emptyList() else items.filter { it.sourceUrl == target }
++    }
++
++    private fun facts(item: OfflineItem, progress: Map<String, DownloadProgress>): DownloadFacts =
++        DownloadFacts(item.id, item.status, item.isCompleted, progress[item.id]?.percent ?: item.progressPercent)
++
++    private fun descriptionFor(state: DownloadButtonState): Int = when (state) {
++        DownloadButtonState.DOWNLOAD -> R.string.download_button_start
++        DownloadButtonState.DOWNLOADING -> R.string.download_button_downloading
++        DownloadButtonState.PAUSED -> R.string.download_button_paused
++        DownloadButtonState.DOWNLOADED -> R.string.download_button_done
++        DownloadButtonState.FAILED -> R.string.download_button_failed
++    }
++
++    // ---- taps and menus --------------------------------------------------------------------------------------------
++
++    private fun onTap() {
++        if (previewing) return
++        val item = currentItem
++        when (shownState) {
++            DownloadButtonState.DOWNLOAD -> startDownload()
++            DownloadButtonState.DOWNLOADING -> if (item != null) showRunningMenu(item, paused = false)
++            DownloadButtonState.PAUSED -> if (item != null) showRunningMenu(item, paused = true)
++            DownloadButtonState.DOWNLOADED -> if (item != null) showFinishedMenu(item)
++            DownloadButtonState.FAILED -> if (item != null) retry(item)
++        }
++    }
++
++    private fun showRunningMenu(item: OfflineItem, paused: Boolean) {
++        val first = if (paused) {
++            DownloadSheets.MenuEntry(activity.getString(R.string.download_menu_resume), R.drawable.ic_dl_play, false) {
++                control(item, OfflineDownloadService.ACTION_RESUME)
++            }
++        } else {
++            DownloadSheets.MenuEntry(activity.getString(R.string.download_menu_pause), R.drawable.ic_dl_pause, false) {
++                control(item, OfflineDownloadService.ACTION_PAUSE)
++            }
++        }
++        val cancel = DownloadSheets.MenuEntry(activity.getString(R.string.download_menu_cancel), R.drawable.ic_dl_close, true) {
++            confirmCancel(item)
++        }
++        DownloadSheets.showMenu(activity, item.title, listOf(first, cancel))
++    }
++
++    private fun showFinishedMenu(item: OfflineItem) {
++        val playEntry = DownloadSheets.MenuEntry(activity.getString(R.string.download_menu_play), R.drawable.ic_dl_play, false) {
++            play(item)
++        }
++        val delete = DownloadSheets.MenuEntry(activity.getString(R.string.download_menu_delete), R.drawable.ic_dl_trash, true) {
++            confirmDelete(item)
++        }
++        DownloadSheets.showMenu(activity, item.title, listOf(playEntry, delete))
++    }
++
++    private fun retry(item: OfflineItem) {
++        Toast.makeText(activity, R.string.download_retrying, Toast.LENGTH_SHORT).show()
++        control(item, OfflineDownloadService.ACTION_RESUME)
++    }
++
++    private fun control(item: OfflineItem, action: String) {
++        OfflineDownloadService.control(activity, action, item.id)
++    }
++
++    private fun confirmCancel(item: OfflineItem) {
++        DownloadSheets.confirm(
++            activity,
++            activity.getString(R.string.download_confirm_cancel_title),
++            activity.getString(R.string.download_confirm_cancel_message),
++            activity.getString(R.string.download_menu_cancel),
++            activity.getString(R.string.download_confirm_keep)
++        ) { control(item, OfflineDownloadService.ACTION_CANCEL) }
++    }
++
++    private fun confirmDelete(item: OfflineItem) {
++        DownloadSheets.confirm(
++            activity,
++            activity.getString(R.string.download_confirm_delete_title),
++            activity.getString(R.string.download_confirm_delete_message),
++            activity.getString(R.string.download_confirm_delete_yes),
++            activity.getString(R.string.download_confirm_keep)
++        ) { activity.lifecycleScope.launch(Dispatchers.IO) { repository.delete(item) } }
++    }
++
++    // ---- debug -----------------------------------------------------------------------------------------------------
++
++    fun snapshot(): Snapshot {
++        val progress = latestProgress
++        val matching = matchingItems(latestItems)
++        val expected = DownloadButtonModel.stateFor(matching.map { facts(it, progress) })
++        return Snapshot(wanted, previewing, shownState, expected, matching.size)
++    }
++
++    fun summary(): String = if (wanted) shownState.name.lowercase() else "hidden"
++
++    /** Debug tool: steps the real button through its looks without touching any download, then goes back to the real state. */
++    fun preview(): String {
++        if (!wanted) return "Open a video page first: the button only shows there. Then run this tool again."
++        if (previewing) return "The preview is already running."
++        previewing = true
++        val steps = listOf<Pair<DownloadButtonState, Int?>>(
++            Pair(DownloadButtonState.DOWNLOAD, null),
++            Pair(DownloadButtonState.DOWNLOADING, 25),
++            Pair(DownloadButtonState.DOWNLOADING, 70),
++            Pair(DownloadButtonState.PAUSED, 70),
++            Pair(DownloadButtonState.DOWNLOADED, null),
++            Pair(DownloadButtonState.FAILED, null)
++        )
++        fun step(index: Int) {
++            if (index >= steps.size) {
++                previewing = false
++                refresh(latestItems, latestProgress)
++                return
++            }
++            view.setState(steps[index].first, steps[index].second)
++            view.postDelayed({ step(index + 1) }, 3000L)
++        }
++        view.post { step(0) }
++        Diag.i("ui", "dlbutton preview started")
++        return "Stepping the button through Download, Downloading 25 and 70 percent, Paused, Downloaded and Failed, " +
++            "3 seconds each. Close Logs to watch it; nothing is downloaded."
++    }
++
++    /** Debug tool: shows the quality sheet without starting a download. */
++    fun previewQualitySheet() {
++        activity.runOnUiThread {
++            DownloadSheets.showQuality(activity, QualityPreset.values().toList()) { preset ->
++                Diag.i("ui", "quality sheet preview: chose ${preset.name}, nothing was started")
++            }
++        }
++    }
++
++    private fun dp(value: Int): Int = (value * activity.resources.displayMetrics.density).toInt()
++
++    companion object {
++        /** The controller of the main screen, for the debug checks and tools. */
++        @Volatile
++        var current: WeakReference<DownloadButtonController>? = null
++    }
++}
+diff -ruN cleantube-ui01/app/src/main/java/com/example/cleantube/DownloadButtonModel.kt cleantube-ui02/app/src/main/java/com/example/cleantube/DownloadButtonModel.kt
+--- cleantube-ui01/app/src/main/java/com/example/cleantube/DownloadButtonModel.kt	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui02/app/src/main/java/com/example/cleantube/DownloadButtonModel.kt	2026-12-15 13:04:25.707490229 +0000
+@@ -0,0 +1,32 @@
++package com.example.cleantube
++
++/** The five looks of the round Download button. */
++enum class DownloadButtonState { DOWNLOAD, DOWNLOADING, PAUSED, DOWNLOADED, FAILED }
++
++/** What the button needs to know about one library item that belongs to the page's video. */
++data class DownloadFacts(val id: String, val status: String, val isCompleted: Boolean, val percent: Int?)
++
++/** Decides which item the button shows and what it looks like. Plain Kotlin, so it is unit-tested without Android. */
++object DownloadButtonModel {
++    fun stateOf(facts: DownloadFacts): DownloadButtonState = when (facts.status) {
++        "DOWNLOADING", "QUEUED" -> DownloadButtonState.DOWNLOADING
++        "PAUSED" -> DownloadButtonState.PAUSED
++        "COMPLETED" -> if (facts.isCompleted) DownloadButtonState.DOWNLOADED else DownloadButtonState.DOWNLOAD
++        "FAILED", "ERROR" -> DownloadButtonState.FAILED
++        else -> DownloadButtonState.DOWNLOAD
++    }
++
++    /** A running or paused download wins over a finished one, which wins over a failed one. Null when there is nothing to show. */
++    fun pick(candidates: List<DownloadFacts>): DownloadFacts? =
++        candidates.filter { stateOf(it) != DownloadButtonState.DOWNLOAD }.minByOrNull { rank(stateOf(it)) }
++
++    fun stateFor(candidates: List<DownloadFacts>): DownloadButtonState =
++        pick(candidates)?.let { stateOf(it) } ?: DownloadButtonState.DOWNLOAD
++
++    private fun rank(state: DownloadButtonState): Int = when (state) {
++        DownloadButtonState.DOWNLOADING, DownloadButtonState.PAUSED -> 0
++        DownloadButtonState.DOWNLOADED -> 1
++        DownloadButtonState.FAILED -> 2
++        DownloadButtonState.DOWNLOAD -> 3
++    }
++}
+diff -ruN cleantube-ui01/app/src/main/java/com/example/cleantube/DownloadButtonView.kt cleantube-ui02/app/src/main/java/com/example/cleantube/DownloadButtonView.kt
+--- cleantube-ui01/app/src/main/java/com/example/cleantube/DownloadButtonView.kt	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui02/app/src/main/java/com/example/cleantube/DownloadButtonView.kt	2026-12-15 13:04:25.711208766 +0000
+@@ -0,0 +1,160 @@
++package com.example.cleantube
++
++import android.content.Context
++import android.graphics.Canvas
++import android.graphics.Paint
++import android.graphics.Path
++import android.graphics.RectF
++import android.graphics.drawable.GradientDrawable
++import android.view.View
++import android.view.ViewOutlineProvider
++import androidx.core.content.ContextCompat
++
++/**
++ * The round Download button that floats over video pages: a dark disc with a ring and a glyph that follow [DownloadButtonState].
++ * An arrow (Download), a progress ring with a stop square (Downloading), the ring with a play triangle (Paused),
++ * a phone with a check (Downloaded) and an exclamation mark (Failed). Everything is drawn here; there are no image files.
++ */
++class DownloadButtonView(context: Context) : View(context) {
++    private val density = context.resources.displayMetrics.density
++    private var state = DownloadButtonState.DOWNLOAD
++    private var percent: Int? = null
++
++    private val ringColor = ContextCompat.getColor(context, R.color.dl_fab_ring)
++    private val glyphColor = ContextCompat.getColor(context, R.color.dl_fab_glyph)
++    private val trackColor = ContextCompat.getColor(context, R.color.dl_fab_track)
++    private val progressColor = ContextCompat.getColor(context, R.color.dl_fab_progress)
++    private val errorColor = ContextCompat.getColor(context, R.color.dl_fab_error)
++
++    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++        style = Paint.Style.STROKE
++        strokeCap = Paint.Cap.ROUND
++        strokeJoin = Paint.Join.ROUND
++    }
++    private val solid = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
++    private val box = RectF()
++    private val path = Path()
++
++    init {
++        background = GradientDrawable().apply {
++            shape = GradientDrawable.OVAL
++            setColor(ContextCompat.getColor(context, R.color.dl_fab_surface))
++        }
++        outlineProvider = ViewOutlineProvider.BACKGROUND
++        elevation = 6f * density
++        isClickable = true
++        isFocusable = true
++    }
++
++    fun setState(newState: DownloadButtonState, newPercent: Int?) {
++        if (newState == state && newPercent == percent) return
++        state = newState
++        percent = newPercent
++        invalidate()
++    }
++
++    override fun onDraw(canvas: Canvas) {
++        val cx = width / 2f
++        val cy = height / 2f
++        val unit = 26f * density / 24f
++        when (state) {
++            DownloadButtonState.DOWNLOAD -> {
++                drawRing(canvas, cx, cy, ringColor)
++                inGlyphSpace(canvas, cx, cy, unit) { drawArrow(it) }
++            }
++            DownloadButtonState.DOWNLOADING -> {
++                drawProgress(canvas, cx, cy)
++                inGlyphSpace(canvas, cx, cy, unit) { drawStop(it) }
++            }
++            DownloadButtonState.PAUSED -> {
++                drawProgress(canvas, cx, cy)
++                inGlyphSpace(canvas, cx, cy, unit) { drawPlay(it) }
++            }
++            DownloadButtonState.DOWNLOADED -> {
++                drawRing(canvas, cx, cy, ringColor)
++                inGlyphSpace(canvas, cx, cy, unit) { drawPhoneCheck(it) }
++            }
++            DownloadButtonState.FAILED -> {
++                drawRing(canvas, cx, cy, errorColor)
++                inGlyphSpace(canvas, cx, cy, unit) { drawExclamation(it) }
++            }
++        }
++    }
++
++    /** Runs [block] with the canvas set up so that glyphs can be drawn in a 24 by 24 box centred on the button. */
++    private fun inGlyphSpace(canvas: Canvas, cx: Float, cy: Float, unit: Float, block: (Canvas) -> Unit) {
++        canvas.save()
++        canvas.translate(cx - 12f * unit, cy - 12f * unit)
++        canvas.scale(unit, unit)
++        block(canvas)
++        canvas.restore()
++    }
++
++    private fun drawRing(canvas: Canvas, cx: Float, cy: Float, color: Int) {
++        stroke.strokeWidth = 1.5f * density
++        stroke.color = color
++        canvas.drawCircle(cx, cy, width / 2f - 3f * density, stroke)
++    }
++
++    private fun drawProgress(canvas: Canvas, cx: Float, cy: Float) {
++        val radius = width / 2f - 4f * density
++        box.set(cx - radius, cy - radius, cx + radius, cy + radius)
++        stroke.strokeWidth = 3f * density
++        stroke.color = trackColor
++        canvas.drawOval(box, stroke)
++        stroke.color = progressColor
++        val sweep = 360f * (percent ?: 4).coerceIn(4, 100) / 100f
++        canvas.drawArc(box, -90f, sweep, false, stroke)
++    }
++
++    private fun drawArrow(canvas: Canvas) {
++        stroke.strokeWidth = 2f
++        stroke.color = glyphColor
++        path.reset()
++        path.moveTo(12f, 5f)
++        path.lineTo(12f, 15f)
++        path.moveTo(8f, 11f)
++        path.lineTo(12f, 15f)
++        path.lineTo(16f, 11f)
++        path.moveTo(6f, 19f)
++        path.lineTo(18f, 19f)
++        canvas.drawPath(path, stroke)
++    }
++
++    private fun drawStop(canvas: Canvas) {
++        solid.color = glyphColor
++        canvas.drawRoundRect(6f, 6f, 18f, 18f, 2f, 2f, solid)
++    }
++
++    private fun drawPlay(canvas: Canvas) {
++        solid.color = glyphColor
++        path.reset()
++        path.moveTo(9f, 6f)
++        path.lineTo(18f, 12f)
++        path.lineTo(9f, 18f)
++        path.close()
++        canvas.drawPath(path, solid)
++    }
++
++    private fun drawPhoneCheck(canvas: Canvas) {
++        stroke.strokeWidth = 2f
++        stroke.color = glyphColor
++        canvas.drawRoundRect(6f, 2.5f, 18f, 21.5f, 2.5f, 2.5f, stroke)
++        path.reset()
++        path.moveTo(9.5f, 12f)
++        path.lineTo(11.5f, 14f)
++        path.lineTo(15f, 10f)
++        canvas.drawPath(path, stroke)
++    }
++
++    private fun drawExclamation(canvas: Canvas) {
++        stroke.strokeWidth = 2.5f
++        stroke.color = errorColor
++        path.reset()
++        path.moveTo(12f, 7f)
++        path.lineTo(12f, 13f)
++        canvas.drawPath(path, stroke)
++        solid.color = errorColor
++        canvas.drawCircle(12f, 17f, 1.4f, solid)
++    }
++}
+diff -ruN cleantube-ui01/app/src/main/java/com/example/cleantube/DownloadSheets.kt cleantube-ui02/app/src/main/java/com/example/cleantube/DownloadSheets.kt
+--- cleantube-ui01/app/src/main/java/com/example/cleantube/DownloadSheets.kt	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui02/app/src/main/java/com/example/cleantube/DownloadSheets.kt	2026-12-15 17:57:53.276331444 +0000
+@@ -0,0 +1,227 @@
++package com.example.cleantube
++
++import android.app.Activity
++import android.app.AlertDialog
++import android.app.Dialog
++import android.content.Context
++import android.content.res.ColorStateList
++import android.graphics.Canvas
++import android.graphics.Color
++import android.graphics.Paint
++import android.graphics.Typeface
++import android.graphics.drawable.ColorDrawable
++import android.graphics.drawable.GradientDrawable
++import android.text.TextUtils
++import android.util.TypedValue
++import android.view.Gravity
++import android.view.View
++import android.view.ViewGroup
++import android.view.Window
++import android.widget.LinearLayout
++import android.widget.TextView
++import androidx.core.content.ContextCompat
++import androidx.core.view.ViewCompat
++import androidx.core.view.WindowInsetsCompat
++
++/** The bottom sheets of the download function: the quality sheet, the menu for each button state, and a small confirmation. */
++object DownloadSheets {
++    class MenuEntry(val label: String, val iconRes: Int, val danger: Boolean, val onChoose: () -> Unit)
++
++    private class Choice(val preset: QualityPreset, val mark: RadioMark, val row: View)
++
++    /** One row for each preset and a Download button. [onChoose] gets the preset that was selected when Download was tapped. */
++    fun showQuality(activity: Activity, presets: List<QualityPreset>, onChoose: (QualityPreset) -> Unit) {
++        if (presets.isEmpty()) return
++        var selected = if (QualityPreset.HD_720 in presets) QualityPreset.HD_720 else presets.first()
++        val choices = ArrayList<Choice>()
++        fun refreshMarks() {
++            for (choice in choices) {
++                val on = choice.preset == selected
++                choice.mark.on = on
++                val spoken = if (on) R.string.quality_option_selected else R.string.quality_option_not_selected
++                ViewCompat.setStateDescription(choice.row, activity.getString(spoken))
++            }
++        }
++        val content = column(activity)
++        content.addView(handle(activity))
++        content.addView(heading(activity, activity.getString(R.string.quality_sheet_title), 18f, 1))
++        for (preset in presets) {
++            val mark = RadioMark(activity)
++            val row = LinearLayout(activity).apply {
++                orientation = LinearLayout.HORIZONTAL
++                gravity = Gravity.CENTER_VERTICAL
++                minimumHeight = dp(activity, 56)
++                isClickable = true
++                addView(mark, LinearLayout.LayoutParams(dp(activity, 22), dp(activity, 22)))
++                addView(
++                    label(activity, preset.label, 15f, R.color.library_text, true),
++                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(activity, 14) }
++                )
++            }
++            ripple(activity, row)
++            choices.add(Choice(preset, mark, row))
++            row.setOnClickListener {
++                selected = preset
++                refreshMarks()
++            }
++            content.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
++        }
++        refreshMarks()
++        val dialog = sheetDialog(activity, content)
++        val go = label(activity, activity.getString(R.string.quality_sheet_download), 16f, R.color.library_background, true).apply {
++            gravity = Gravity.CENTER
++            isClickable = true
++            background = GradientDrawable().apply {
++                cornerRadius = dp(activity, 12).toFloat()
++                setColor(ContextCompat.getColor(activity, R.color.library_text))
++            }
++            setOnClickListener {
++                dialog.dismiss()
++                onChoose(selected)
++            }
++        }
++        content.addView(
++            go,
++            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 52)).apply { topMargin = dp(activity, 12) }
++        )
++        dialog.show()
++    }
++
++    /** A title and one row for each entry. Tapping a row closes the sheet and runs the entry. */
++    fun showMenu(activity: Activity, title: String, entries: List<MenuEntry>) {
++        val content = column(activity)
++        content.addView(handle(activity))
++        content.addView(heading(activity, title, 16f, 2))
++        var shown: Dialog? = null
++        for (entry in entries) {
++            val tint = ContextCompat.getColor(activity, if (entry.danger) R.color.library_error else R.color.library_text)
++            val row = TextView(activity).apply {
++                text = entry.label
++                textSize = 16f
++                setTextColor(tint)
++                gravity = Gravity.CENTER_VERTICAL
++                minimumHeight = dp(activity, 52)
++                setCompoundDrawablesRelativeWithIntrinsicBounds(ContextCompat.getDrawable(activity, entry.iconRes), null, null, null)
++                compoundDrawablePadding = dp(activity, 16)
++                compoundDrawableTintList = ColorStateList.valueOf(tint)
++                isClickable = true
++                setOnClickListener {
++                    shown?.dismiss()
++                    entry.onChoose()
++                }
++            }
++            ripple(activity, row)
++            content.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
++        }
++        val created = sheetDialog(activity, content)
++        shown = created
++        created.show()
++    }
++
++    fun confirm(activity: Activity, title: String, message: String, yes: String, keep: String, onYes: () -> Unit) {
++        AlertDialog.Builder(activity)
++            .setTitle(title)
++            .setMessage(message)
++            .setPositiveButton(yes) { _, _ -> onYes() }
++            .setNegativeButton(keep, null)
++            .show()
++    }
++
++    // ---- building blocks -------------------------------------------------------------------------------------------
++
++    private fun sheetDialog(activity: Activity, content: View): Dialog {
++        val dialog = Dialog(activity)
++        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
++        dialog.setContentView(content)
++        dialog.window?.let { window ->
++            window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
++            window.setGravity(Gravity.BOTTOM)
++            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
++            window.setWindowAnimations(android.R.style.Animation_InputMethod)
++        }
++        return dialog
++    }
++
++    private fun column(activity: Activity): LinearLayout = LinearLayout(activity).apply {
++        orientation = LinearLayout.VERTICAL
++        setPadding(dp(activity, 20), dp(activity, 10), dp(activity, 20), dp(activity, 16) + bottomInset(activity))
++        val radius = dp(activity, 20).toFloat()
++        background = GradientDrawable().apply {
++            setColor(ContextCompat.getColor(activity, R.color.library_surface))
++            cornerRadii = floatArrayOf(radius, radius, radius, radius, 0f, 0f, 0f, 0f)
++        }
++    }
++
++    private fun handle(activity: Activity): View = View(activity).apply {
++        background = GradientDrawable().apply {
++            cornerRadius = dp(activity, 2).toFloat()
++            setColor(ContextCompat.getColor(activity, R.color.library_divider))
++        }
++        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
++        layoutParams = LinearLayout.LayoutParams(dp(activity, 36), dp(activity, 4)).apply {
++            gravity = Gravity.CENTER_HORIZONTAL
++            bottomMargin = dp(activity, 12)
++        }
++    }
++
++    private fun heading(activity: Activity, text: String, size: Float, lines: Int): TextView =
++        label(activity, text, size, R.color.library_text, true).apply {
++            maxLines = lines
++            ellipsize = TextUtils.TruncateAt.END
++            setPadding(0, 0, 0, dp(activity, 8))
++        }
++
++    private fun label(activity: Activity, text: String, size: Float, colorRes: Int, bold: Boolean): TextView = TextView(activity).apply {
++        this.text = text
++        textSize = size
++        setTextColor(ContextCompat.getColor(activity, colorRes))
++        if (bold) setTypeface(typeface, Typeface.BOLD)
++    }
++
++    private fun ripple(activity: Activity, view: View) {
++        val value = TypedValue()
++        if (activity.theme.resolveAttribute(android.R.attr.selectableItemBackground, value, true)) {
++            view.setBackgroundResource(value.resourceId)
++        }
++    }
++
++    private fun dp(activity: Activity, value: Int): Int = (value * activity.resources.displayMetrics.density).toInt()
++
++    /** Extra room at the bottom so the sheet is not covered by the system navigation bar. */
++    private fun bottomInset(activity: Activity): Int {
++        val insets = ViewCompat.getRootWindowInsets(activity.window.decorView)
++        return insets?.getInsets(WindowInsetsCompat.Type.systemBars())?.bottom ?: 0
++    }
++
++    /** A round radio mark: a ring, with a dot inside when it is on. */
++    private class RadioMark(context: Context) : View(context) {
++        private val density = context.resources.displayMetrics.density
++        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
++        private val accent = ContextCompat.getColor(context, R.color.library_accent)
++        private val muted = ContextCompat.getColor(context, R.color.library_muted)
++
++        var on: Boolean = false
++            set(value) {
++                field = value
++                invalidate()
++            }
++
++        init {
++            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
++        }
++
++        override fun onDraw(canvas: Canvas) {
++            val cx = width / 2f
++            val cy = height / 2f
++            val radius = width / 2f - 2f * density
++            paint.style = Paint.Style.STROKE
++            paint.strokeWidth = 2f * density
++            paint.color = if (on) accent else muted
++            canvas.drawCircle(cx, cy, radius, paint)
++            if (on) {
++                paint.style = Paint.Style.FILL
++                canvas.drawCircle(cx, cy, radius - 4f * density, paint)
++            }
++        }
++    }
++}
+diff -ruN cleantube-ui01/app/src/main/java/com/example/cleantube/MainActivity.kt cleantube-ui02/app/src/main/java/com/example/cleantube/MainActivity.kt
+--- cleantube-ui01/app/src/main/java/com/example/cleantube/MainActivity.kt	2026-12-13 06:46:41.000000000 +0000
++++ cleantube-ui02/app/src/main/java/com/example/cleantube/MainActivity.kt	2026-12-16 01:15:54.979907386 +0000
+@@ -86,6 +86,7 @@
+     private lateinit var rootContainer: FrameLayout
+     private lateinit var contentContainer: FrameLayout
+     private lateinit var navigationBar: LinearLayout
++    private lateinit var downloadButton: DownloadButtonController
+     private lateinit var saveButton: TextView
+     private lateinit var offlineLibraryView: OfflineLibraryView
+     private lateinit var navigationState: AppNavigationState
+@@ -476,6 +477,13 @@
+         }
+         navigationBar.findViewById<TextView>(R.id.navigation_logs)
+             .setOnClickListener { showDiagnostics() }
++        downloadButton = DownloadButtonController(
++            this,
++            rootContainer,
++            offlineRepository,
++            startDownload = { startDownloadFlow(currentPageUrl) },
++            play = { item -> playOffline(item) }
++        )
+         updateNavigationBar()
+     }
+ 
+@@ -496,21 +504,15 @@
+             Toast.makeText(this, "No video page is open", Toast.LENGTH_SHORT).show()
+             return
+         }
+-        val labels = QualityPreset.values().map { it.label }.toTypedArray()
+-        android.app.AlertDialog.Builder(this)
+-            .setTitle("Choose download quality")
+-            .setItems(labels) { _, which ->
+-                val preset = QualityPreset.values()[which]
+-                OfflineDownloadService.enqueue(
+-                    this,
+-                    targetUrl,
+-                    webView.title.orEmpty().ifBlank { "YouTube video" },
+-                    preset
+-                )
+-                Toast.makeText(this, R.string.download_added, Toast.LENGTH_SHORT).show()
+-            }
+-            .setNegativeButton("Cancel", null)
+-            .show()
++        DownloadSheets.showQuality(this, QualityPreset.values().toList()) { preset ->
++            OfflineDownloadService.enqueue(
++                this,
++                targetUrl,
++                webView.title.orEmpty().ifBlank { "YouTube video" },
++                preset
++            )
++            Toast.makeText(this, R.string.download_added, Toast.LENGTH_SHORT).show()
++        }
+     }
+ 
+     private fun showOfflineLibrary() {
+@@ -602,8 +604,11 @@
+         if (!::navigationBar.isInitialized) return
+         val browser = navigationState.destination == AppDestination.BROWSER && customView == null
+         val showSave = browser && AppNavigationState.isVideoPage(currentPageUrl)
+-        saveButton.visibility = if (showSave) View.VISIBLE else View.GONE
++        saveButton.visibility = View.GONE // the round download button replaces the Save item (ui02)
+         navigationBar.visibility = if (isFullscreen || pipUiActive || isInPictureInPictureMode) View.GONE else View.VISIBLE
++        if (::downloadButton.isInitialized) {
++            downloadButton.update(showSave && navigationBar.visibility == View.VISIBLE, currentPageUrl)
++        }
+         val home = navigationBar.findViewById<TextView>(R.id.navigation_home)
+         val offline = navigationBar.findViewById<TextView>(R.id.navigation_offline)
+         home.isSelected = navigationState.destination == AppDestination.BROWSER
+diff -ruN cleantube-ui01/app/src/main/java/com/example/cleantube/diag/DownloadUiDebug.kt cleantube-ui02/app/src/main/java/com/example/cleantube/diag/DownloadUiDebug.kt
+--- cleantube-ui01/app/src/main/java/com/example/cleantube/diag/DownloadUiDebug.kt	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui02/app/src/main/java/com/example/cleantube/diag/DownloadUiDebug.kt	2026-12-15 17:57:53.278888626 +0000
+@@ -0,0 +1,54 @@
++package com.example.cleantube.diag
++
++import com.example.cleantube.DownloadButtonController
++
++/**
++ * Debug aids for the round Download button (ui02).
++ * Log lines: "ui dlbutton" when it shows or hides and when its look changes, with the item's status and the video's URL.
++ * Check, in every build: the look on screen against what the library says it should be.
++ * Debug tools, debug build only: step the real button through its looks, and open the quality sheet without downloading.
++ */
++object DownloadUiDebug {
++    fun register(debuggable: Boolean) {
++        DiagRegistry.addCheck(DiagCheck("uidlbutton", "Download button against the library") { buttonCheck() })
++        if (!debuggable) return
++        DiagRegistry.addTool(
++            DiagTool(
++                "uidlpreview",
++                "Preview the download button states",
++                "Steps the real button on a video page through Download, Downloading at 25 and 70 percent, Paused, Downloaded and " +
++                    "Failed, 3 seconds each, without downloading anything. Open a video first, run this, then close Logs to watch."
++            ) { controller()?.preview() ?: "The main screen is not open." }
++        )
++        DiagRegistry.addTool(
++            DiagTool(
++                "uidlsheet",
++                "Open the quality sheet",
++                "Shows the quality sheet without starting a download. Choosing a quality only writes a log line. Close Logs to see it."
++            ) { openSheet() }
++        )
++    }
++
++    private fun controller(): DownloadButtonController? = DownloadButtonController.current?.get()
++
++    private fun openSheet(): String {
++        val controller = controller() ?: return "The main screen is not open."
++        controller.previewQualitySheet()
++        return "The sheet is open behind this screen. Close Logs to see it."
++    }
++
++    private fun buttonCheck(): CheckResult {
++        val controller = controller() ?: return CheckResult(CheckStatus.SKIPPED, "the main screen is not open")
++        val snapshot = controller.snapshot()
++        if (snapshot.previewing) return CheckResult(CheckStatus.SKIPPED, "the preview tool is running; run the check after it ends")
++        if (!snapshot.wanted) {
++            return CheckResult(CheckStatus.SKIPPED, "no video page is open, so the button is hidden; open a video and run the check again")
++        }
++        val facts = "the page has ${snapshot.matching} library item(s); the button shows ${snapshot.shown} and the library says ${snapshot.expected}"
++        return if (snapshot.shown == snapshot.expected) {
++            CheckResult(CheckStatus.OK, facts)
++        } else {
++            CheckResult(CheckStatus.WARN, "the button and the library disagree: $facts")
++        }
++    }
++}
+diff -ruN cleantube-ui01/app/src/main/java/com/example/cleantube/diag/UiDebug.kt cleantube-ui02/app/src/main/java/com/example/cleantube/diag/UiDebug.kt
+--- cleantube-ui01/app/src/main/java/com/example/cleantube/diag/UiDebug.kt	2026-12-14 11:19:52.284257431 +0000
++++ cleantube-ui02/app/src/main/java/com/example/cleantube/diag/UiDebug.kt	2026-12-16 01:15:54.980886204 +0000
+@@ -20,6 +20,7 @@
+ import androidx.core.content.ContextCompat
+ import androidx.core.view.ViewCompat
+ import androidx.core.view.WindowInsetsCompat
++import com.example.cleantube.DownloadButtonController
+ import com.example.cleantube.R
+ import java.lang.ref.WeakReference
+ import java.util.Locale
+@@ -78,6 +79,7 @@
+         })
+         DiagRegistry.addCheck(DiagCheck("uibar", "Navigation bar and layout") { barCheck() })
+         DiagRegistry.addCheck(DiagCheck("uicontrast", "Colour contrast of the palette") { contrastCheck() })
++        DownloadUiDebug.register(debuggable)
+         if (!debuggable) return
+         DiagRegistry.addTool(
+             DiagTool(
+@@ -143,8 +145,8 @@
+             lastLayoutLine = layout
+             Diag.i("ui", "layout $layout")
+         }
+-        val saveShown = bar.findViewById<View>(R.id.navigation_save)?.visibility == View.VISIBLE
+-        val nav = "selected=${selectedTab(bar)} save=${if (saveShown) "shown" else "hidden"}"
++        val button = DownloadButtonController.current?.get()?.summary() ?: "none"
++        val nav = "selected=${selectedTab(bar)} download=$button"
+         if (nav != lastNavLine) {
+             lastNavLine = nav
+             Diag.i("ui", "nav $nav")
+diff -ruN cleantube-ui01/app/src/main/res/drawable/ic_dl_close.xml cleantube-ui02/app/src/main/res/drawable/ic_dl_close.xml
+--- cleantube-ui01/app/src/main/res/drawable/ic_dl_close.xml	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui02/app/src/main/res/drawable/ic_dl_close.xml	2026-12-15 13:04:25.568363138 +0000
+@@ -0,0 +1,14 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="#00000000"
++        android:pathData="M6,6L18,18M18,6L6,18"
++        android:strokeColor="#FF000000"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:strokeWidth="2" />
++</vector>
+diff -ruN cleantube-ui01/app/src/main/res/drawable/ic_dl_pause.xml cleantube-ui02/app/src/main/res/drawable/ic_dl_pause.xml
+--- cleantube-ui01/app/src/main/res/drawable/ic_dl_pause.xml	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui02/app/src/main/res/drawable/ic_dl_pause.xml	2026-12-15 13:04:25.568363138 +0000
+@@ -0,0 +1,14 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="#00000000"
++        android:pathData="M9,6L9,18M15,6L15,18"
++        android:strokeColor="#FF000000"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:strokeWidth="2" />
++</vector>
+diff -ruN cleantube-ui01/app/src/main/res/drawable/ic_dl_play.xml cleantube-ui02/app/src/main/res/drawable/ic_dl_play.xml
+--- cleantube-ui01/app/src/main/res/drawable/ic_dl_play.xml	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui02/app/src/main/res/drawable/ic_dl_play.xml	2026-12-15 13:04:25.568363138 +0000
+@@ -0,0 +1,14 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="#FF000000"
++        android:pathData="M8,5L20,12L8,19Z"
++        android:strokeColor="#FF000000"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:strokeWidth="2" />
++</vector>
+diff -ruN cleantube-ui01/app/src/main/res/drawable/ic_dl_trash.xml cleantube-ui02/app/src/main/res/drawable/ic_dl_trash.xml
+--- cleantube-ui01/app/src/main/res/drawable/ic_dl_trash.xml	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui02/app/src/main/res/drawable/ic_dl_trash.xml	2026-12-15 13:04:25.568363138 +0000
+@@ -0,0 +1,14 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="#00000000"
++        android:pathData="M5,7L19,7M10,7L10,5L14,5L14,7M7,7L8,19L16,19L17,7"
++        android:strokeColor="#FF000000"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:strokeWidth="2" />
++</vector>
+diff -ruN cleantube-ui01/app/src/main/res/values/dl_colors.xml cleantube-ui02/app/src/main/res/values/dl_colors.xml
+--- cleantube-ui01/app/src/main/res/values/dl_colors.xml	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui02/app/src/main/res/values/dl_colors.xml	2026-12-15 13:04:25.567930160 +0000
+@@ -0,0 +1,10 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <!-- The floating Download button. A fixed dark disc, so it shows on light and dark pages alike. -->
++    <color name="dl_fab_surface">#F21C1C1E</color>
++    <color name="dl_fab_ring">#FFF5F5F7</color>
++    <color name="dl_fab_glyph">#FFF5F5F7</color>
++    <color name="dl_fab_track">#FF4A4A50</color>
++    <color name="dl_fab_progress">#FFE5384A</color>
++    <color name="dl_fab_error">#FFFF6B78</color>
++</resources>
+diff -ruN cleantube-ui01/app/src/main/res/values/strings.xml cleantube-ui02/app/src/main/res/values/strings.xml
+--- cleantube-ui01/app/src/main/res/values/strings.xml	2026-12-14 03:35:44.122926181 +0000
++++ cleantube-ui02/app/src/main/res/values/strings.xml	2026-12-15 13:04:25.698508335 +0000
+@@ -78,4 +78,25 @@
+         <item quantity="one">%d item saved</item>
+         <item quantity="other">%d items saved</item>
+     </plurals>
++    <string name="download_button_start">Download this video</string>
++    <string name="download_button_downloading">Downloading, open menu</string>
++    <string name="download_button_paused">Download paused, open menu</string>
++    <string name="download_button_done">Downloaded, open menu</string>
++    <string name="download_button_failed">Download failed, try again</string>
++    <string name="download_menu_pause">Pause download</string>
++    <string name="download_menu_resume">Resume download</string>
++    <string name="download_menu_cancel">Cancel download</string>
++    <string name="download_menu_play">Play</string>
++    <string name="download_menu_delete">Delete download</string>
++    <string name="download_confirm_cancel_title">Cancel this download?</string>
++    <string name="download_confirm_cancel_message">What has downloaded so far will be removed.</string>
++    <string name="download_confirm_delete_title">Delete this download?</string>
++    <string name="download_confirm_delete_message">The video will be removed from this phone.</string>
++    <string name="download_confirm_delete_yes">Delete</string>
++    <string name="download_confirm_keep">Keep</string>
++    <string name="download_retrying">Trying again</string>
++    <string name="quality_sheet_title">Download quality</string>
++    <string name="quality_sheet_download">Download</string>
++    <string name="quality_option_selected">Selected</string>
++    <string name="quality_option_not_selected">Not selected</string>
+ </resources>
+\ No newline at end of file
+diff -ruN cleantube-ui01/app/src/test/java/com/example/cleantube/DownloadButtonModelTest.kt cleantube-ui02/app/src/test/java/com/example/cleantube/DownloadButtonModelTest.kt
+--- cleantube-ui01/app/src/test/java/com/example/cleantube/DownloadButtonModelTest.kt	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui02/app/src/test/java/com/example/cleantube/DownloadButtonModelTest.kt	2026-12-15 13:04:25.709437563 +0000
+@@ -0,0 +1,56 @@
++package com.example.cleantube
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Test
++
++class DownloadButtonModelTest {
++    private fun item(status: String, completed: Boolean = false, id: String = status) = DownloadFacts(id, status, completed, null)
++
++    @Test
++    fun noItemMeansDownload() {
++        assertEquals(DownloadButtonState.DOWNLOAD, DownloadButtonModel.stateFor(emptyList()))
++        assertNull(DownloadButtonModel.pick(emptyList()))
++    }
++
++    @Test
++    fun runningAndQueuedItemsShowTheRing() {
++        assertEquals(DownloadButtonState.DOWNLOADING, DownloadButtonModel.stateFor(listOf(item("DOWNLOADING"))))
++        assertEquals(DownloadButtonState.DOWNLOADING, DownloadButtonModel.stateFor(listOf(item("QUEUED"))))
++    }
++
++    @Test
++    fun aPausedItemShowsPaused() {
++        assertEquals(DownloadButtonState.PAUSED, DownloadButtonModel.stateFor(listOf(item("PAUSED"))))
++    }
++
++    @Test
++    fun aFinishedItemNeedsItsFile() {
++        assertEquals(DownloadButtonState.DOWNLOADED, DownloadButtonModel.stateFor(listOf(item("COMPLETED", completed = true))))
++        assertEquals(DownloadButtonState.DOWNLOAD, DownloadButtonModel.stateFor(listOf(item("COMPLETED", completed = false))))
++    }
++
++    @Test
++    fun failedAndErrorShowFailed() {
++        assertEquals(DownloadButtonState.FAILED, DownloadButtonModel.stateFor(listOf(item("FAILED"))))
++        assertEquals(DownloadButtonState.FAILED, DownloadButtonModel.stateFor(listOf(item("ERROR"))))
++    }
++
++    @Test
++    fun anActiveItemWinsOverFinishedAndFailedOnes() {
++        val list = listOf(item("FAILED", id = "a"), item("COMPLETED", completed = true, id = "b"), item("PAUSED", id = "c"))
++        assertEquals("c", DownloadButtonModel.pick(list)?.id)
++        assertEquals(DownloadButtonState.PAUSED, DownloadButtonModel.stateFor(list))
++    }
++
++    @Test
++    fun aFinishedItemWinsOverAFailedOne() {
++        val list = listOf(item("FAILED", id = "a"), item("COMPLETED", completed = true, id = "b"))
++        assertEquals("b", DownloadButtonModel.pick(list)?.id)
++    }
++
++    @Test
++    fun anUnknownStatusIsIgnored() {
++        assertEquals(DownloadButtonState.DOWNLOAD, DownloadButtonModel.stateFor(listOf(item("SOMETHING_NEW"))))
++    }
++}
+diff -ruN cleantube-ui01/docs/milestones/UI02.md cleantube-ui02/docs/milestones/UI02.md
+--- cleantube-ui01/docs/milestones/UI02.md	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui02/docs/milestones/UI02.md	2026-12-16 01:17:16.982657000 +0000
+@@ -0,0 +1,93 @@
++# UI02 download-button
++
++The second UI zip, built on **ui01** (and so on m21). It installs as **CleanTube UI**, the same app as ui01, so it installs over it and keeps its sign-in and downloads. Nothing in it comes from the milestone plan's session.
++
++## What you asked for
++
++The download function should match Netflix's, and the round Download button should float at the bottom right of video pages. The pictures are on the canvas, cards *Download function* and *Watch*.
++
++## What changed
++
++1. **The round Download button.** On a video page a 56 dp round button floats at the bottom right, 16 dp above the bar. The Save item is gone from the bar, so the bar has exactly Watch, Downloads and Activity. (The Save item is still in the layout, always hidden, so nothing that refers to it breaks. The re-base removes it.)
++2. **Five looks**, all drawn in code, that follow the library item for the page's video:
++   - Download: an arrow in a ring.
++   - Downloading: a progress ring with a stop square.
++   - Paused: the same ring with a play triangle.
++   - Downloaded: a phone with a check.
++   - Failed: a red exclamation mark.
++3. **Taps.**
++   - Download opens the quality sheet.
++   - The ring opens a menu: Pause download (or Resume download when paused) and Cancel download.
++   - The check opens Play and Delete download.
++   - The exclamation mark tries again, using the same Resume action the service already has.
++   - Cancel and Delete ask first. Delete runs off the main thread.
++4. **The quality sheet.** A bottom sheet with a radio row for each quality preset and a Download button, replacing the old dialog. Same presets, same enqueue call. 720p is selected to start with.
++5. **The data layer and the service are untouched.** The button reads the repository's existing item and progress flows and calls the service's existing pause, resume and cancel actions.
++
++## Debug aids this adds
++
++**Log lines**
++
++- `ui dlbutton shown` and `ui dlbutton hidden`.
++- `ui dlbutton OLD -> NEW status=… percent=… url=…` when its look changes.
++- The `ui nav` line now ends with `download=hidden|download|downloading|paused|downloaded|failed|none` instead of `save=…`.
++
++**Check** (Run checks, every build): *Download button against the library*. It compares the look on screen with what the library says it should be for the page's video.
++
++**Debug tools** (debug build only):
++
++- *Preview the download button states*: steps the real button through Download, Downloading at 25 and 70 percent, Paused, Downloaded and Failed, 3 seconds each, without downloading anything. Open a video first, run it, then close Logs.
++- *Open the quality sheet*: shows the sheet without starting a download. Choosing a quality only writes a log line.
++
++## What I ran here
++
++- 37 XML files parse and all 169 resource references resolve. Every `R.` name in the new Kotlin exists.
++- Brackets, imports and names in the new and edited Kotlin files, checked by a script and by reading each line twice. No name collides with an existing class.
++- The calls the new code makes were checked against the source: the service's `control` function and its pause, resume and cancel actions, the repository's `delete`, `normalizeYoutubeUrl`, `itemsFlow` and `downloadProgress`, the item's `status`, `isCompleted` and `sourceUrl`, and the quality presets' labels.
++- 8 JUnit tests for the choice of look (`DownloadButtonModelTest.kt`), on top of ui01's. **I could not run them or any other test:** this workspace has no Kotlin compiler, no Android SDK and no network.
++- The patch replays onto ui01 cleanly. Nothing was compiled and nothing was run on a phone.
++
++## What only your laptop and phone can confirm
++
++- That it compiles. New calls: `ViewOutlineProvider.BACKGROUND`, `Canvas.drawArc` and `drawRoundRect`, `ViewCompat.setStateDescription`, `TextView.compoundDrawableTintList`, `Window.setWindowAnimations`, `combine` with a destructuring `collect`, and `repeatOnLifecycle` inside a class.
++- How the button and the sheets look, including the bottom of the sheets, which has room for the system bar and may look tall.
++- That the button's look follows a real download, and that each menu entry does what it says.
++
++## Test on the phone
++
++1. In the unzipped `cleantube-ui02` folder run `./gradlew testDebugUnitTest assembleDebug`. Copy `app/build/outputs/apk/debug/app-debug.apk` to the phone, rename it `cleantube-ui02.apk` and open it. It installs over ui01.
++2. Open a video. The round button shows at the bottom right, and the bar has only Watch, Downloads and Activity. On the start page and on Downloads there is no button.
++3. Tap the button. The quality sheet opens with 720p selected. Tap another row, then Download. The ring fills.
++4. Tap the ring. Pause download turns the ring into a paused one with a play triangle. Tap it again: Resume download.
++5. Tap the ring, then Cancel download. A dialog asks. Keep: nothing changes. Cancel download: the button goes back to the arrow.
++6. Download one to the end. The button shows the phone with a check. Tap it: Play starts it offline, and Delete download asks first.
++7. Cut the network mid-download. If the card says Failed, the button shows the exclamation mark. Tap it: "Trying again".
++8. Activity, Run checks. Then Debug tools: *Preview the download button states* (close Logs and watch for 18 seconds), and *Open the quality sheet*.
++9. Share report and send it here with a note on anything that looks wrong. In particular: does the button cover anything on YouTube's page that you need?
++
++## What the report should show
++
++- `ui dlbutton shown` each time you open a video, and `ui dlbutton download -> downloading …` when you start one, then `downloading -> downloaded` when it ends.
++- *Download button against the library*: OK when you run it on a video page, with the page's item count. It says SKIPPED when no video page is open.
++- *Navigation bar and layout*: OK with 3 items.
++- *Colour contrast of the palette*: the same expected WARN as in ui01. This zip does not change colours.
++
++## If it fails
++
++- A build failure: send me "ui02 build" and the first error line (`./gradlew assembleDebug 2>&1 | head -40`).
++- A failure on the phone: send the report from Activity. I fix it in `ui02a`.
++
++## Revert
++
++Install the ui01 APK you kept: it uses the same app ID, so it installs over this one and keeps the data.
++
++## Where this meets the milestone plan (for the re-base)
++
++Existing files changed: `MainActivity.kt` (4 places: a field, the button's creation, the Save item's visibility and the button's update in `updateNavigationBar`, and the quality dialog replaced by the sheet), `UiDebug.kt` (3 lines), `strings.xml` (21 new strings), `gradle.properties` (1 line). New files: `DownloadButtonModel.kt`, `DownloadButtonView.kt`, `DownloadButtonController.kt`, `DownloadSheets.kt`, `diag/DownloadUiDebug.kt`, `DownloadButtonModelTest.kt`, `dl_colors.xml` and four `ic_dl_*.xml` icons.
++
++- M06: the quality options come from its one function; the sheet then takes them from there.
++- M07: a duplicate that is already queued is refused; the button must show that.
++- M19: the notification permission at the first download, and Retry (the exclamation mark's tap becomes its Retry).
++- M20: Delete and Cancel ask first; the confirmations here are replaced by its own.
++- M26 to M28: `MainActivity.kt` is carved up; the button's four hooks move with the code they sit in.
++- M31: the default quality can preselect a row in the sheet.
+diff -ruN cleantube-ui01/gradle.properties cleantube-ui02/gradle.properties
+--- cleantube-ui01/gradle.properties	2026-12-14 03:35:44.121223656 +0000
++++ cleantube-ui02/gradle.properties	2026-12-16 01:15:54.981281794 +0000
+@@ -2,7 +2,7 @@
+ kotlin.code.style=official
+ org.gradle.jvmargs=-Xmx2048m
+ # Changes with every milestone zip; part of the version name
+-cleantube.milestone=m21-ui01
++cleantube.milestone=m21-ui02
+ # UI preview zips (cleantube-uiNN) install as their own app, "CleanTube UI", so they never replace a milestone test build.
+ # Remove this line when the UI work is merged into the milestone line.
+ cleantube.uiPreview=true

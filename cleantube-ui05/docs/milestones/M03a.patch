@@ -1,0 +1,821 @@
+diff --git a/README.md b/README.md
+index ff1a497..ce87695 100644
+--- a/README.md
++++ b/README.md
+@@ -27,7 +27,11 @@ folder, wait for the sync, and press Run.
+ 
+ The debug build installs as **CleanTube debug** (`com.example.cleantube.debug`). It sits beside a release build or any
+ older installed copy and has its own sign-in, library and downloads. Its version name carries the milestone, for example
+-`1.9.0-m03-debug`; Settings > Apps shows it, and so does the title of the Diagnostics screen.
++`1.9.0-m03a-debug`; Settings > Apps shows it, and so does the title of the Diagnostics screen.
++
++**Install the debug build while testing milestones.** In Android Studio choose Build > Select Build Variant > `debug`
++before Build > Build APK(s). The release build has the same app ID as an original CleanTube (so it cannot sit beside it),
++and it has no Debug tools and no StrictMode. The Build type line at the top of a report says which one was running.
+ 
+ ## Diagnostics (no adb, no developer options)
+ 
+@@ -36,13 +40,15 @@ Every build records what happens inside the app and can export it as one text fi
+ - **Share report** builds the report and opens the share sheet, so the file can go to a chat or a cloud drive.
+ - **Save to Downloads** puts the same file in `Downloads/CleanTube/` (Android 10 and later). Attach it from the Files app.
+ - **Add a note** writes a sentence of yours into the report at that moment, for example "tapped Save, nothing happened".
+-- **Run checks** shows storage, network, battery limits, notifications, WebView and the log store, and logs the result.
++- **Run checks** shows storage, network, battery limits, notifications, WebView, the log store and the download engine
++  (which yt-dlp is installed and which JavaScript engine it found; this one takes a few seconds), and logs the result.
+ - **Debug tools** (debug build only) are a test crash, a six second freeze and a log flood, to prove the report catches them.
+ - The text area shows the newest events; **Copy text** copies what it shows.
+ 
+ The report has the build and device, crashes, freezes of the main thread, why earlier runs of the app ended (Android's
+ own exit records), StrictMode warnings (debug build), the checks, the system log lines of this app where the phone allows
+-them, and the event log. Cookies, tokens, signed URL parameters, e-mail and IP addresses are removed; video IDs stay.
++them (repeated lines are collapsed), and the event log, which includes a memory line every minute and whenever the
++app comes to or leaves the screen. Cookies, tokens, signed URL parameters, e-mail and IP addresses are removed; video IDs stay.
+ 
+ ## Release build and signing key
+ 
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 1674fcb..2561776 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -104,8 +104,8 @@ dependencies {
+     implementation("androidx.core:core-ktx:1.15.0")
+     implementation("androidx.appcompat:appcompat:1.7.0")
+     implementation("androidx.activity:activity-ktx:1.9.3")
+-    implementation("io.github.junkfood02.youtubedl-android:library:0.17.2")
+-    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.17.2")
++    implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
++    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
+     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+     implementation("androidx.media3:media3-exoplayer:1.5.1")
+     implementation("androidx.media3:media3-ui:1.5.1")
+diff --git a/app/src/main/java/com/example/cleantube/OfflineRepository.kt b/app/src/main/java/com/example/cleantube/OfflineRepository.kt
+index c784ffe..034cda8 100644
+--- a/app/src/main/java/com/example/cleantube/OfflineRepository.kt
++++ b/app/src/main/java/com/example/cleantube/OfflineRepository.kt
+@@ -337,6 +337,9 @@ class OfflineRepository private constructor(private val context: Context) {
+     ) = YoutubeDLRequest(cleanUrl).apply {
+         addOption("--no-playlist")
+         addOption("--no-check-certificates")
++        // YouTube's n challenge needs a JavaScript engine (the library supplies one) and the solver scripts it runs; a yt-dlp
++        // that does not carry the scripts fetches them from GitHub, one that does ignores this
++        addOption("--remote-components", "ejs:github")
+         addOption("-o", outputTemplate)
+         addOption("-f", preset.formatSelector)
+         addOption("-S", preset.sortOrder)
+diff --git a/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt b/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt
+index 6ff218e..56dea2e 100644
+--- a/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt
++++ b/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt
+@@ -24,6 +24,8 @@ object DiagBuiltins {
+         DiagRegistry.addCheck(DiagCheck("webview", "WebView") { webView() })
+         DiagRegistry.addCheck(DiagCheck("diagnostics", "Diagnostics store") { store() })
+         DiagRegistry.addCheck(DiagCheck("systemlog", "System log access") { systemLog() })
++        // starting yt-dlp (a Python program) takes seconds, so this check gets more time than the others
++        DiagRegistry.addCheck(DiagCheck("engine", "Download engine", timeoutMs = 30_000) { EngineProbe.run(context()) })
+ 
+         if (DiagRuntime.debuggable) {
+             DiagRegistry.addTool(
+diff --git a/app/src/main/java/com/example/cleantube/diag/DiagInfo.kt b/app/src/main/java/com/example/cleantube/diag/DiagInfo.kt
+index 06324cd..d32d27c 100644
+--- a/app/src/main/java/com/example/cleantube/diag/DiagInfo.kt
++++ b/app/src/main/java/com/example/cleantube/diag/DiagInfo.kt
+@@ -78,7 +78,9 @@ object DiagInfo {
+             val info = packageInfo(context)
+             "${context.packageName} ${info.versionName} (code ${versionCode(info)})"
+         }
+-        l.put("Build type") { if (isDebuggable()) "debug (debuggable)" else "release" }
++        l.put("Build type") {
++            if (isDebuggable()) "debug (debuggable)" else "release (the Debug tools and StrictMode are in the debug build only)"
++        }
+         l.put("Installed") {
+             val info = packageInfo(context)
+             "first ${formatter.time(info.firstInstallTime)}, last update ${formatter.time(info.lastUpdateTime)}"
+@@ -149,11 +151,36 @@ object DiagInfo {
+         l.put("App memory") {
+             val rt = Runtime.getRuntime()
+             "Java heap ${Sizes.human(rt.totalMemory() - rt.freeMemory())} used of ${Sizes.human(rt.maxMemory())}, " +
+-                "native heap ${Sizes.human(Debug.getNativeHeapAllocatedSize())}"
++                "native heap ${Sizes.human(Debug.getNativeHeapAllocatedSize())}, " +
++                "whole app (PSS) ${Sizes.human(appPssBytes())}"
+         }
+         return l.text.toString()
+     }
+ 
++    /** The app's share of RAM in bytes (PSS), or -1 when the phone does not say. Reading it takes tens of milliseconds, so not on the main thread. */
++    private fun appPssBytes(): Long =
++        try {
++            val kilobytes = Debug.getPss()
++            if (kilobytes > 0) kilobytes * 1024L else -1L
++        } catch (_: Throwable) {
++            -1L
++        }
++
++    /**
++     * One short line for the memory samples: the app's Java and native heap, its whole share of RAM, and what is left on the
++     * phone. Samples are written every minute and when the app leaves the screen, so a report shows the trend before the
++     * system ends the process.
++     */
++    fun memoryLine(context: Context): String {
++        val rt = Runtime.getRuntime()
++        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
++        val info = ActivityManager.MemoryInfo()
++        am.getMemoryInfo(info)
++        return "java ${Sizes.human(rt.totalMemory() - rt.freeMemory())}, native ${Sizes.human(Debug.getNativeHeapAllocatedSize())}, " +
++            "app total (PSS) ${Sizes.human(appPssBytes())}, phone free ${Sizes.human(info.availMem)} of ${Sizes.human(info.totalMem)}, " +
++            "low=${info.lowMemory}"
++    }
++
+     // ---- network and power -------------------------------------------------------------------------------------
+ 
+     fun networkAndPower(context: Context): String {
+diff --git a/app/src/main/java/com/example/cleantube/diag/DiagRuntime.kt b/app/src/main/java/com/example/cleantube/diag/DiagRuntime.kt
+index 925d736..bad957b 100644
+--- a/app/src/main/java/com/example/cleantube/diag/DiagRuntime.kt
++++ b/app/src/main/java/com/example/cleantube/diag/DiagRuntime.kt
+@@ -68,6 +68,7 @@ object DiagRuntime {
+         step("checks and tools") { DiagBuiltins.register() }
+         if (debuggable) step("StrictMode") { StrictModeSetup.install() }
+         step("stall watchdog") { StallWatchdog.start() }
++        step("memory samples") { MemorySampler.start(app) }
+         step("exit records") {
+             val thread = Thread({
+                 try {
+@@ -136,6 +137,7 @@ class LifecycleLogger : Application.ActivityLifecycleCallbacks {
+         startedCount++
+         StallWatchdog.setForeground(startedCount > 0)
+         Diag.i("lifecycle", "${activity.localClassName} started")
++        MemorySampler.snapshot(activity, "app on screen")
+     }
+ 
+     override fun onActivityResumed(activity: Activity) {
+@@ -153,6 +155,7 @@ class LifecycleLogger : Application.ActivityLifecycleCallbacks {
+             "lifecycle",
+             "${activity.localClassName} stopped (pip=${pipOf(activity)}, changingConfig=${activity.isChangingConfigurations})"
+         )
++        MemorySampler.snapshot(activity, "app left the screen")
+     }
+ 
+     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {
+diff --git a/app/src/main/java/com/example/cleantube/diag/DiagnosticsDialog.kt b/app/src/main/java/com/example/cleantube/diag/DiagnosticsDialog.kt
+index 5a8f864..7b6411a 100644
+--- a/app/src/main/java/com/example/cleantube/diag/DiagnosticsDialog.kt
++++ b/app/src/main/java/com/example/cleantube/diag/DiagnosticsDialog.kt
+@@ -97,7 +97,8 @@ object DiagnosticsDialog {
+             val hint = TextView(ctx)
+             hint.textSize = 12f
+             hint.alpha = 0.75f
+-            hint.text = ctx.getString(R.string.diag_hint_recent)
++            val releaseNote = if (DiagRuntime.debuggable) "" else "\n" + ctx.getString(R.string.diag_release_hint)
++            hint.text = ctx.getString(R.string.diag_hint_recent) + releaseNote
+             hint.setPadding(0, dp(10), 0, 0)
+             column.addView(hint, wide())
+ 
+diff --git a/app/src/main/java/com/example/cleantube/diag/EngineProbe.kt b/app/src/main/java/com/example/cleantube/diag/EngineProbe.kt
+new file mode 100644
+index 0000000..0757df6
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/diag/EngineProbe.kt
+@@ -0,0 +1,55 @@
++package com.example.cleantube.diag
++
++import android.content.Context
++import android.os.SystemClock
++import com.yausername.youtubedl_android.YoutubeDL
++import com.yausername.youtubedl_android.YoutubeDLRequest
++
++/**
++ * Starts yt-dlp once with -v and an address that cannot be downloaded, only to read the lines it prints about itself: its
++ * version and which JavaScript engine it found. YouTube downloads need that engine, and the first reports showed them
++ * failing without one. Nothing is downloaded and the network is not used. The reading of the lines is [EngineInfo].
++ *
++ * The answer is kept for five minutes, so sharing several reports in a row starts yt-dlp once.
++ */
++object EngineProbe {
++    private const val KEEP_MS = 5 * 60 * 1000L
++    private const val PROCESS_ID = "diag-engine"
++
++    @Volatile
++    private var keptAt = 0L
++
++    @Volatile
++    private var kept: CheckResult? = null
++
++    fun run(context: Context): CheckResult {
++        val now = SystemClock.elapsedRealtime()
++        val earlier = kept
++        if (earlier != null && now - keptAt < KEEP_MS) return earlier
++        val result = probe(context.applicationContext)
++        // an answer that names the JavaScript engine (or says there is none) can be reused; a failure to start is asked again
++        if (result.detail.contains("; JavaScript engine: ")) {
++            kept = result
++            keptAt = now
++        }
++        return result
++    }
++
++    private fun probe(app: Context): CheckResult {
++        val started = SystemClock.elapsedRealtime()
++        try {
++            YoutubeDL.getInstance().init(app)
++        } catch (t: Throwable) {
++            return CheckResult(CheckStatus.FAIL, "yt-dlp could not start: ${t.javaClass.simpleName}: ${t.message.orEmpty().take(200)}")
++        }
++        val request = YoutubeDLRequest("about:blank").apply { addOption("-v") }
++        val output = try {
++            YoutubeDL.getInstance().execute(request, PROCESS_ID) { _, _, _ -> }
++            ""
++        } catch (t: Throwable) {
++            // yt-dlp stops with an error for this address, as intended; the library puts what it printed in the message
++            t.message.orEmpty()
++        }
++        return EngineInfo.evaluate(output, SystemClock.elapsedRealtime() - started)
++    }
++}
+diff --git a/app/src/main/java/com/example/cleantube/diag/Probes.kt b/app/src/main/java/com/example/cleantube/diag/Probes.kt
+index e01f080..8e76607 100644
+--- a/app/src/main/java/com/example/cleantube/diag/Probes.kt
++++ b/app/src/main/java/com/example/cleantube/diag/Probes.kt
+@@ -245,10 +245,67 @@ class ViolationAggregator(private val appPrefix: String = "com.example.cleantube
+     fun kindCount(): Int = kinds.size
+ }
+ 
+-/** Shapes the lines read from the system log: newest lines only, each cut and redacted, the whole under a size cap. */
++/**
++ * Shapes the lines read from the system log: repeats collapsed, newest lines only, each cut and redacted, the whole under
++ * a size cap. The first reports showed why the collapsing matters: a phone repeats one drawing or driver line many times a
++ * second, and 200 lines of that covered three seconds and nothing else.
++ */
+ object LogcatTail {
++    private const val KEEP_FIRST = 2
++
++    private val THREADTIME = Regex("""^\d\d-\d\d \d\d:\d\d:\d\d\.\d+\s+\d+\s+\d+\s+([VDIWEF])\s+(.*?)\s*:\s(.*)$""")
++    private val INSTANCE = Regex("@[0-9a-fA-F]+")
++    private val HEX = Regex("0x[0-9a-fA-F]+")
++    private val DIGITS = Regex("[0-9]+")
++
++    private class Parsed(val level: String, val tag: String, val message: String)
++
++    private fun parse(line: String): Parsed? {
++        val m = THREADTIME.find(line) ?: return null
++        return Parsed(m.groupValues[1], m.groupValues[2], m.groupValues[3])
++    }
++
++    /** What makes two lines "the same line": level, tag and message, with numbers and addresses ignored. */
++    internal fun key(line: String): String {
++        val p = parse(line) ?: return line
++        val tag = p.tag.replace(INSTANCE, "@#")
++        val message = p.message.replace(HEX, "0x#").replace(DIGITS, "#").take(160)
++        return "${p.level}|$tag|$message"
++    }
++
++    private fun label(line: String): String {
++        val p = parse(line) ?: return line.take(40)
++        return "${p.level} ${p.tag}"
++    }
++
++    /**
++     * Keeps the first [KEEP_FIRST] lines of each kind and the last one, drops the ones between, and puts a marker line before
++     * the last one that says how many were left out. A kind that occurs only a few times is kept whole.
++     */
++    fun collapse(lines: List<String>): List<String> {
++        if (lines.size <= KEEP_FIRST + 1) return lines
++        val keys = lines.map { key(it) }
++        val total = HashMap<String, Int>()
++        for (k in keys) total[k] = (total[k] ?: 0) + 1
++        val seen = HashMap<String, Int>()
++        val out = ArrayList<String>(lines.size)
++        for (i in lines.indices) {
++            val k = keys[i]
++            val n = (seen[k] ?: 0) + 1
++            seen[k] = n
++            val all = total.getValue(k)
++            if (all <= KEEP_FIRST + 1 || n <= KEEP_FIRST) {
++                out.add(lines[i])
++            } else if (n == all) {
++                out.add("    [${all - KEEP_FIRST - 1} similar lines left out: ${label(lines[i])}]")
++                out.add(lines[i])
++            }
++        }
++        return out
++    }
++
+     fun process(lines: List<String>, maxLines: Int, maxChars: Int, redact: (String) -> String): String {
+-        val kept = lines.takeLast(maxLines).map { redact(it.take(400)) }
++        val kept = collapse(lines).takeLast(maxLines).map { redact(it.take(400)) }
+         val text = kept.joinToString("\n")
+         if (text.length <= maxChars) return text
+         val cut = text.indexOf('\n', text.length - maxChars)
+@@ -258,6 +315,82 @@ object LogcatTail {
+     fun containsMarker(lines: List<String>, marker: String): Boolean = lines.any { it.contains(marker) }
+ }
+ 
++/**
++ * Reads what yt-dlp prints about itself when it is started with -v: its version and which JavaScript engine it found.
++ * YouTube downloads need that engine, and the first reports showed them failing without one. Pure text work; the code that
++ * starts yt-dlp is EngineProbe.
++ */
++object EngineInfo {
++    class Summary(
++        val version: String?,
++        val python: String?,
++        val jsRuntimes: String?,
++        val ffmpeg: String?,
++        /** True when yt-dlp printed its "Optional libraries" line at all. */
++        val librariesReported: Boolean,
++        /** The solver-script package (for example yt_dlp_ejs-0.3.1) when yt-dlp lists it, otherwise null. */
++        val solverScripts: String?
++    )
++
++    private const val DEBUG = "[debug] "
++    private val SOLVER = Regex("yt[_-]dlp[_-]ejs[^,\\s]*", RegexOption.IGNORE_CASE)
++
++    fun parse(output: String): Summary {
++        var version: String? = null
++        var python: String? = null
++        var js: String? = null
++        var ffmpeg: String? = null
++        var librariesReported = false
++        var solver: String? = null
++        for (raw in output.lineSequence()) {
++            val line = raw.trim()
++            if (!line.startsWith(DEBUG)) continue
++            val text = line.substring(DEBUG.length)
++            when {
++                text.startsWith("yt-dlp version ") && version == null -> version = text.removePrefix("yt-dlp version ").take(120)
++                text.startsWith("Python ") && python == null -> python = text.removePrefix("Python ").take(60)
++                text.startsWith("JS runtimes: ") && js == null -> js = text.removePrefix("JS runtimes: ").take(120)
++                text.startsWith("exe versions: ") && ffmpeg == null -> ffmpeg = text.removePrefix("exe versions: ").take(160)
++                text.startsWith("Optional libraries: ") && !librariesReported -> {
++                    librariesReported = true
++                    solver = SOLVER.find(text)?.value?.take(60)
++                }
++            }
++        }
++        return Summary(version, python, js, ffmpeg, librariesReported, solver)
++    }
++
++    /** Turns the start-up lines into one check line. No JavaScript engine is a FAIL: YouTube downloads cannot work without it. */
++    fun evaluate(output: String, tookMs: Long): CheckResult {
++        val s = parse(output)
++        val took = "took " + String.format(java.util.Locale.ROOT, "%.1f", tookMs / 1000.0) + " s"
++        val version = s.version
++        if (version == null) {
++            val first = output.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty().take(200)
++            return CheckResult(
++                CheckStatus.WARN,
++                "yt-dlp ran but printed no version line ($took); first line: ${first.ifEmpty { "(nothing)" }}"
++            )
++        }
++        val js = s.jsRuntimes
++        val parts = ArrayList<String>()
++        parts.add("yt-dlp $version")
++        s.python?.let { parts.add("Python $it") }
++        parts.add("JavaScript engine: ${js ?: "not reported"}")
++        // the solver scripts are what the JavaScript engine runs; when yt-dlp does not carry them, the downloads ask it to fetch them
++        if (s.librariesReported) parts.add("solver scripts: ${s.solverScripts ?: "not bundled (downloads ask yt-dlp to fetch them)"}")
++        s.ffmpeg?.let { parts.add("exe versions: $it") }
++        parts.add(took)
++        val status = when {
++            js == null -> CheckStatus.WARN
++            js.trim().equals("none", ignoreCase = true) -> CheckStatus.FAIL
++            else -> CheckStatus.OK
++        }
++        val text = parts.joinToString("; ")
++        return CheckResult(status, if (status == CheckStatus.FAIL) "$text. Without one, YouTube downloads fail" else text)
++    }
++}
++
+ /** Lets the first few occurrences of each key through, then every Nth one: noisy pages cannot flood the log. */
+ class Throttle(private val firstN: Int = 3, private val thenEvery: Int = 50, private val maxKeys: Int = 300) {
+     private val counts = HashMap<String, Int>()
+diff --git a/app/src/main/java/com/example/cleantube/diag/Report.kt b/app/src/main/java/com/example/cleantube/diag/Report.kt
+index 9d7fb71..a7666f5 100644
+--- a/app/src/main/java/com/example/cleantube/diag/Report.kt
++++ b/app/src/main/java/com/example/cleantube/diag/Report.kt
+@@ -169,8 +169,11 @@ enum class CheckStatus(val label: String) { OK("OK  "), WARN("WARN"), FAIL("FAIL
+ 
+ class CheckResult(val status: CheckStatus, val detail: String)
+ 
+-/** A read-only probe. It is started with Run checks and listed in the report; it exists in release builds too. */
+-class DiagCheck(val id: String, val title: String, val run: () -> CheckResult)
++/**
++ * A read-only probe. It is started with Run checks and listed in the report; it exists in release builds too.
++ * [timeoutMs] replaces the runner's default time limit for a probe that is slow by nature (starting yt-dlp takes seconds).
++ */
++class DiagCheck(val id: String, val title: String, val timeoutMs: Long? = null, val run: () -> CheckResult)
+ 
+ /** A test that crashes or damages something on purpose to prove recovery. Offered in debug builds only. */
+ class DiagTool(val id: String, val title: String, val hint: String, val run: () -> String)
+@@ -195,20 +198,26 @@ object DiagRegistry {
+ }
+ 
+ object CheckRunner {
+-    /** Runs every check at the same time, each with its own time limit; a check that throws or hangs becomes a FAIL line. */
++    /**
++     * Runs every check at the same time, each with its own time limit counted from the start (the check's own
++     * [DiagCheck.timeoutMs], else [perCheckTimeoutMs]); a check that throws or hangs becomes a FAIL line.
++     */
+     fun runAll(checks: List<DiagCheck>, perCheckTimeoutMs: Long): List<Pair<DiagCheck, CheckResult>> {
+         if (checks.isEmpty()) return emptyList()
+         val pool = Executors.newCachedThreadPool { runnable ->
+             Thread(runnable, "diag-check").apply { isDaemon = true }
+         }
+         try {
++            val begun = System.nanoTime()
+             val started = checks.map { check -> check to pool.submit(Callable { check.run() }) }
+             return started.map { (check, future) ->
++                val limitMs = check.timeoutMs ?: perCheckTimeoutMs
++                val remainingNanos = limitMs * 1_000_000L - (System.nanoTime() - begun)
+                 val result = try {
+-                    future.get(perCheckTimeoutMs, TimeUnit.MILLISECONDS)
++                    future.get(if (remainingNanos > 0L) remainingNanos else 0L, TimeUnit.NANOSECONDS)
+                 } catch (_: TimeoutException) {
+                     future.cancel(true)
+-                    CheckResult(CheckStatus.FAIL, "did not finish within $perCheckTimeoutMs ms")
++                    CheckResult(CheckStatus.FAIL, "did not finish within $limitMs ms")
+                 } catch (e: ExecutionException) {
+                     val cause = e.cause
+                     CheckResult(CheckStatus.FAIL, "threw ${cause?.javaClass?.simpleName}: ${cause?.message}")
+diff --git a/app/src/main/java/com/example/cleantube/diag/SystemProbes.kt b/app/src/main/java/com/example/cleantube/diag/SystemProbes.kt
+index 345d162..c173ceb 100644
+--- a/app/src/main/java/com/example/cleantube/diag/SystemProbes.kt
++++ b/app/src/main/java/com/example/cleantube/diag/SystemProbes.kt
+@@ -10,6 +10,8 @@ import android.os.StrictMode
+ import android.os.SystemClock
+ import androidx.annotation.RequiresApi
+ import java.util.concurrent.Executors
++import java.util.concurrent.ScheduledExecutorService
++import java.util.concurrent.TimeUnit
+ 
+ /**
+  * Why did the last process end? Android 11 and later keep a short history of how each process of the app ended (user swipe,
+@@ -229,3 +231,46 @@ object LogcatReader {
+         }
+     }
+ }
++
++/**
++ * Writes one memory line a minute while the process lives, and one each time the app comes to or leaves the screen. The first
++ * reports showed the system ending the app twice in ten minutes with nothing in the log before it: a kill by the memory
++ * manager sends no warning, so the trend leading up to it is the only evidence. Samples are taken on their own thread,
++ * never on the main thread.
++ */
++object MemorySampler {
++    private const val EVERY_SECONDS = 60L
++
++    @Volatile
++    private var pool: ScheduledExecutorService? = null
++
++    @Synchronized
++    fun start(context: Context) {
++        if (pool != null) return
++        val app = context.applicationContext
++        val scheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
++            Thread(runnable, "diag-memory").apply { isDaemon = true }
++        }
++        scheduler.scheduleWithFixedDelay({ sample(app, "minute") }, EVERY_SECONDS, EVERY_SECONDS, TimeUnit.SECONDS)
++        scheduler.execute { sample(app, "start") }
++        pool = scheduler
++    }
++
++    /** Takes a sample now, on the sampler's thread. */
++    fun snapshot(context: Context, reason: String) {
++        val scheduler = pool ?: return
++        val app = context.applicationContext
++        try {
++            scheduler.execute { sample(app, reason) }
++        } catch (_: Throwable) {
++        }
++    }
++
++    private fun sample(app: Context, reason: String) {
++        try {
++            Diag.i("memory", "$reason: ${DiagInfo.memoryLine(app)}")
++        } catch (_: Throwable) {
++            // a failed sample must not cancel the schedule
++        }
++    }
++}
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index d52289b..e8f0144 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -70,6 +70,7 @@
+     <string name="diag_failed">That did not work: %1$s</string>
+     <string name="diag_no_events">No events recorded yet.</string>
+     <string name="diag_no_tools">This build has no debug tools.</string>
++    <string name="diag_release_hint">This is the release build, so there is no Debug tools button and no StrictMode. Both are in the debug build, which installs as CleanTube debug.</string>
+     <string name="diag_hint_recent">Newest events first. Share report sends everything: checks, crashes, why earlier runs ended, and the full event log.</string>
+     <string name="diag_copied">Copied</string>
+     <string name="diag_summary">%1$s · %2$d crash file(s) · %3$d note(s) · running %4$s</string>
+diff --git a/app/src/test/java/com/example/cleantube/diag/ProbesTest.kt b/app/src/test/java/com/example/cleantube/diag/ProbesTest.kt
+index bf37ca3..77975f0 100644
+--- a/app/src/test/java/com/example/cleantube/diag/ProbesTest.kt
++++ b/app/src/test/java/com/example/cleantube/diag/ProbesTest.kt
+@@ -165,24 +165,146 @@ class ProbesTest {
+ 
+     // ---- system log tail ---------------------------------------------------------------------------------------
+ 
++    private fun logLine(second: Int, level: String, tag: String, message: String) =
++        "12-07 12:00:%02d.123  100  200 %s %-8s: %s".format(second, level, tag, message)
++
+     @Test
+     fun theLogTailKeepsTheNewestLinesRedactedAndCapped() {
+-        val lines = (1..10).map { "12-07 12:00:0$it  100  100 I tag: line $it a$it@example.org" }
++        val words = listOf("alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet")
++        val lines = words.mapIndexed { i, w -> logLine(i + 1, "I", "tag", "line $w a$i@example.org") }
+         val text = LogcatTail.process(lines, maxLines = 3, maxChars = 10_000, redact = Redactor::redact)
+         assertEquals(3, text.lines().size)
+-        assertTrue(text, text.contains("line 8 <email>"))
+-        assertFalse(text, text.contains("line 7"))
++        assertTrue(text, text.contains("line hotel <email>"))
++        assertFalse(text, text.contains("line golf"))
+ 
+         val capped = LogcatTail.process(lines, maxLines = 10, maxChars = 150, redact = Redactor::redact)
+         assertTrue(capped.length <= 150)
+         assertTrue(capped, capped.lines().first().contains("line "))      // starts on a line boundary
+-        assertTrue(capped.endsWith("line 10 <email>"))
++        assertTrue(capped.endsWith("line juliet <email>"))
+ 
+         val long = LogcatTail.process(listOf("x".repeat(1000)), 5, 10_000, redact = { it })
+         assertEquals(400, long.length)
+         assertEquals("", LogcatTail.process(emptyList(), 5, 100) { it })
+     }
+ 
++    @Test
++    fun aLineRepeatedManyTimesIsCollapsedAndTheRestSurvives() {
++        val noisy = (1..200).map {
++            logLine(it % 60, "E", "mali_winsys", "EGLint new_window_surface() [1080x2340] Unrecognised pixel format: 0x${1000 + it}")
++        }
++        val frames = (1..100).map {
++            logLine(it % 60, "I", "View", "setRequestedFrameRate frameRate=29.$it BackgroundWebView{abc$it V.E 0,0-1080,1925}")
++        }
++        val interesting = listOf(
++            logLine(5, "W", "CleanTube", "service: audio service created"),
++            logLine(30, "E", "AndroidRuntime", "FATAL EXCEPTION: main")
++        )
++        // interleave so that the noise sits between the interesting lines
++        val all = listOf(interesting[0]) + noisy + frames + listOf(interesting[1])
++        val out = LogcatTail.collapse(all)
++        assertTrue(out.contains(interesting[0]))
++        assertTrue(out.contains(interesting[1]))
++        assertEquals(1, out.count { it.contains("similar lines left out: E mali_winsys") })
++        assertEquals(1, out.count { it.contains("similar lines left out: I View") })
++        assertTrue("noise must shrink to a handful of lines, got ${out.size}", out.size <= 2 + 2 * (2 + 1 + 1))
++        assertTrue(out.any { it.contains("197 similar lines left out") })
++        assertTrue(out.any { it.contains("97 similar lines left out") })
++        // the first two and the last of each kind stay, so the time span is visible
++        assertEquals(3, out.count { it.contains("mali_winsys:") })
++        assertEquals(interesting[1], out.last())
++    }
++
++    @Test
++    fun aFewRepeatsAndUnparsedLinesAreLeftAlone() {
++        val three = (1..3).map { logLine(it, "I", "tag", "same message $it") }
++        assertEquals(three, LogcatTail.collapse(three))
++        // a line that is not in the log format is its own kind and is collapsed like any other repeat
++        val odd = List(4) { "--------- beginning of main" }
++        val collapsed = LogcatTail.collapse(odd)
++        assertEquals(4, collapsed.size)
++        assertEquals(3, collapsed.count { it.startsWith("---------") })
++        assertTrue(collapsed.toString(), collapsed.any { it.contains("[1 similar lines left out") })
++        assertEquals(emptyList<String>(), LogcatTail.collapse(emptyList()))
++    }
++
++    @Test
++    fun theKeyIgnoresNumbersAddressesAndInstanceIds() {
++        val a = logLine(1, "I", "VRI[MainActivity]@991e21e", "call setFrame 0x7f12ab 1080x1925 at 12345")
++        val b = logLine(9, "I", "VRI[MainActivity]@abc0001", "call setFrame 0x7f99ff 1080x1926 at 99999")
++        assertEquals(LogcatTail.key(a), LogcatTail.key(b))
++        assertFalse(LogcatTail.key(a) == LogcatTail.key(logLine(1, "W", "VRI[MainActivity]@991e21e", "call setFrame 0x7f12ab 1080x1925 at 12345")))
++        assertFalse(LogcatTail.key(a) == LogcatTail.key(logLine(1, "I", "Other", "call setFrame 0x7f12ab 1080x1925 at 12345")))
++    }
++
++    // ---- download engine report --------------------------------------------------------------------------------
++
++    private val goodHeader = """
++        [debug] Command-line config: ['-v', 'about:blank']
++        [debug] Encodings: locale utf-8, fs utf-8, pref utf-8, out utf-8, error utf-8, screen utf-8
++        [debug] yt-dlp version nightly@2026.12.09.232938 from yt-dlp/yt-dlp-nightly-builds [abc123def] (zip)
++        [debug] Python 3.8.1 (CPython aarch64 64bit) - Linux-5.15 (OpenSSL 1.1.1w  11 Sep 2023)
++        [debug] exe versions: ffmpeg 6.0 (setts), ffprobe 6.0
++        [debug] Optional libraries: Cryptodome-3.21.0, certifi-2025.1.31, requests-2.32.3
++        [debug] JS runtimes: quickjs-ng-0.10.1
++        [debug] Proxy map: {}
++        [generic] Extracting URL: about:blank
++        ERROR: [generic] Unable to download webpage: <urlopen error unknown url type: about>
++    """.trimIndent()
++
++    @Test
++    fun theEngineLinesAreFoundAndAJavaScriptEngineMakesTheCheckPass() {
++        val s = EngineInfo.parse(goodHeader)
++        assertEquals("nightly@2026.12.09.232938 from yt-dlp/yt-dlp-nightly-builds [abc123def] (zip)", s.version)
++        assertTrue(s.python!!.startsWith("3.8.1"))
++        assertEquals("quickjs-ng-0.10.1", s.jsRuntimes)
++        assertTrue(s.ffmpeg!!.startsWith("ffmpeg 6.0"))
++        val r = EngineInfo.evaluate(goodHeader, 3456)
++        assertEquals(CheckStatus.OK, r.status)
++        assertTrue(r.detail, r.detail.contains("JavaScript engine: quickjs-ng-0.10.1"))
++        assertTrue(r.detail, r.detail.contains("took 3.5 s"))
++    }
++
++    @Test
++    fun theSolverScriptsAreNamedWhenYtDlpListsThemAndOtherwiseTheLineSaysTheyAreFetched() {
++        val without = EngineInfo.parse(goodHeader)
++        assertTrue(without.librariesReported)
++        assertNull(without.solverScripts)
++        val detailWithout = EngineInfo.evaluate(goodHeader, 1000).detail
++        assertTrue(detailWithout, detailWithout.contains("solver scripts: not bundled"))
++
++        val with = goodHeader.replace("requests-2.32.3", "requests-2.32.3, yt_dlp_ejs-0.3.1")
++        assertEquals("yt_dlp_ejs-0.3.1", EngineInfo.parse(with).solverScripts)
++        val detailWith = EngineInfo.evaluate(with, 1000).detail
++        assertTrue(detailWith, detailWith.contains("solver scripts: yt_dlp_ejs-0.3.1"))
++        assertEquals(CheckStatus.OK, EngineInfo.evaluate(with, 1000).status)
++
++        val unreported = goodHeader.lines().filterNot { it.contains("Optional libraries") }.joinToString("\n")
++        assertFalse(EngineInfo.parse(unreported).librariesReported)
++        assertFalse(EngineInfo.evaluate(unreported, 1000).detail.contains("solver scripts"))
++    }
++
++    @Test
++    fun noJavaScriptEngineIsAFailAndAMissingLineIsAWarning() {
++        val none = goodHeader.replace("JS runtimes: quickjs-ng-0.10.1", "JS runtimes: none")
++        val r = EngineInfo.evaluate(none, 900)
++        assertEquals(CheckStatus.FAIL, r.status)
++        assertTrue(r.detail, r.detail.contains("YouTube downloads fail"))
++
++        val missing = goodHeader.lines().filterNot { it.contains("JS runtimes") }.joinToString("\n")
++        val w = EngineInfo.evaluate(missing, 900)
++        assertEquals(CheckStatus.WARN, w.status)
++        assertTrue(w.detail, w.detail.contains("not reported"))
++    }
++
++    @Test
++    fun outputWithoutAVersionLineIsAWarningThatQuotesTheFirstLine() {
++        val r = EngineInfo.evaluate("\n  Traceback (most recent call last):\n  boom", 10)
++        assertEquals(CheckStatus.WARN, r.status)
++        assertTrue(r.detail, r.detail.contains("Traceback (most recent call last):"))
++        assertEquals(CheckStatus.WARN, EngineInfo.evaluate("", 10).status)
++        assertTrue(EngineInfo.evaluate("", 10).detail.contains("(nothing)"))
++    }
++
+     @Test
+     fun theProbeLineIsFoundByItsMarker() {
+         val lines = listOf("a", "I CleanTubeProbe: probe-1234", "b")
+diff --git a/app/src/test/java/com/example/cleantube/diag/ReportTest.kt b/app/src/test/java/com/example/cleantube/diag/ReportTest.kt
+index 592a0fd..0db5a33 100644
+--- a/app/src/test/java/com/example/cleantube/diag/ReportTest.kt
++++ b/app/src/test/java/com/example/cleantube/diag/ReportTest.kt
+@@ -129,6 +129,26 @@ class ReportTest {
+         assertEquals(CheckStatus.OK, results[1].second.status)
+     }
+ 
++    @Test(timeout = 5000)
++    fun aCheckCanAskForALongerTimeLimitAndAllLimitsCountFromTheStart() {
++        val begun = System.nanoTime()
++        val results = CheckRunner.runAll(
++            listOf(
++                DiagCheck("patient", "Patient", timeoutMs = 3000) { Thread.sleep(600); CheckResult(CheckStatus.OK, "done") },
++                DiagCheck("slow", "Slow") { Thread.sleep(2500); CheckResult(CheckStatus.OK, "late") },
++                DiagCheck("slow2", "Slow too") { Thread.sleep(2500); CheckResult(CheckStatus.OK, "late") }
++            ),
++            300
++        )
++        val tookMs = (System.nanoTime() - begun) / 1_000_000
++        assertEquals(CheckStatus.OK, results[0].second.status)
++        assertEquals(CheckStatus.FAIL, results[1].second.status)
++        assertTrue(results[1].second.detail, results[1].second.detail.startsWith("did not finish within 300 ms"))
++        assertEquals(CheckStatus.FAIL, results[2].second.status)
++        // the waits are not added up: three checks over their limit still end together, long before 3 x 3000 ms
++        assertTrue("took $tookMs ms", tookMs < 2500)
++    }
++
+     @Test
+     fun noChecksAreSaidSoAndTheRegistryReplacesByIdAndKeepsOrder() {
+         assertEquals("(no checks registered)", CheckRunner.format(emptyList()))
+diff --git a/docs/milestones/M03a.md b/docs/milestones/M03a.md
+new file mode 100644
+index 0000000..698fdb2
+--- /dev/null
++++ b/docs/milestones/M03a.md
+@@ -0,0 +1,109 @@
++# M03a download-engine
++
++Follow-up to M03, built from the first three reports you sent. It is the whole M03 app and diagnostics kit plus the fix
++for the failure the reports showed (every download failed) and the report improvements they called for. Nothing else in
++the app's behaviour changed. The next milestone (M04) waits for your report on this build.
++
++## What the three reports showed
++
++All three came from the **release** build `1.9.0-m03` on Android 17.
++
++1. **Every download failed, with the same yt-dlp message**: it could not solve YouTube's "n challenge" ("Ensure you have a
++   supported JavaScript runtime and challenge solver script distribution installed"), then "Only images are available" and
++   "Requested format is not available". Since late 2025 yt-dlp needs an external JavaScript engine (deno, node, bun or
++   QuickJS) plus its solver scripts to read a YouTube page. The yt-dlp library used by M01 to M03 (0.17.2) ships no
++   engine, so downloads cannot work with it, however fresh yt-dlp itself is (its own update ran fine).
++2. **Android ended the app twice while it was in the background**: exit records `SIGNALED, status 9` (rss 486 MB and
++   233 MB), each time together with the WebView helper process (`LOW_MEMORY`), seconds after you switched to another app,
++   with about 640 to 780 MB free of 3.6 GB. No `onTrimMemory` warning came first. This build adds memory lines so the next
++   report shows how memory moves before such a kill. It is not fixed here.
++3. **The audio keep-alive service runs whether or not anything plays**: it is started when the screen starts and stops,
++   holds a wake lock, and after the kill the system restarted it in a new process for about four minutes with nothing
++   playing. That belongs to M11 (service guard) and M12 (playback lifecycle); the finding is recorded in the plan.
++4. **The installed build was the release one.** It has no Debug tools and no StrictMode, and it uses the same app ID as your
++   original CleanTube, so it cannot sit beside it. For testing install the **debug** build (see below).
++5. **Checks**: Data Saver restricts the app in the background, and the app is not exempt from battery optimisation.
++6. **The system log tail held 200 near-identical graphics lines** from about three seconds, which tells nothing.
++7. **What worked**: Share report, Save to Downloads, notes, the event log and Android's exit records. I scanned all three
++   files for e-mail addresses, IP addresses, cookies and tokens and found none.
++
++## What changed
++
++- **yt-dlp library 0.17.2 to 0.18.1** (`youtubedl-android:library` and `:ffmpeg` in `app/build.gradle.kts`). 0.18.1 adds
++  QuickJS, a small JavaScript engine, and its users report that the library hands it to yt-dlp. 0.18.0, which it includes,
++  supports 16 KB memory pages.
++- **Downloads add `--remote-components ejs:github`** (in `OfflineRepository.buildRequest`). yt-dlp needs the solver scripts
++  next to the engine. A yt-dlp that carries them ignores the option; one that does not fetches them from GitHub.
++- **New check "Download engine"** (Logs > Run checks, also in the report): starts yt-dlp once with `-v` and an address
++  that cannot be downloaded, uses no network and downloads nothing, and reports the yt-dlp version, Python, the
++  JavaScript engine it found, whether the solver scripts are bundled, ffmpeg and how long it took. No engine is a FAIL.
++  It takes a few seconds (up to 30 the first time after an install) and the answer is kept for five minutes.
++- **A check can have its own time limit** (this one has 30 s; the others keep theirs). All limits count from the same
++  starting moment, so one slow check cannot hold up the report.
++- **System log tail collapses repeated lines**: the first two and the last of each kind stay, with a line saying how many
++  similar lines were left out. The tail is now 400 lines of different things.
++- **Memory lines**: one every minute and one when the app comes to or leaves the screen: Java heap, native heap, whole-app
++  total (PSS), the phone's free memory of its total, and the low-memory flag. They are in the event log.
++- **The Diagnostics screen says when it is a release build** and why Debug tools are missing; the report's Build type line
++  says the same.
++- Version name `1.9.0-m03a` (debug: `1.9.0-m03a-debug`); the version code stays 8.
++
++Files: `app/build.gradle.kts`, `gradle.properties`, `OfflineRepository.kt`, `diag/EngineProbe.kt` (new),
++`diag/Probes.kt` (`EngineInfo`, the log tail), `diag/Report.kt` (per-check limit), `diag/DiagBuiltins.kt`,
++`diag/DiagInfo.kt`, `diag/SystemProbes.kt` (`MemorySampler`), `diag/DiagRuntime.kt`, `diag/DiagnosticsDialog.kt`,
++`res/values/strings.xml`, `README.md`, and the tests `ProbesTest.kt` and `ReportTest.kt`.
++
++## What I ran here
++
++- **88 unit tests** pass with the real Kotlin compiler (80 in M03). New ones cover the collapsed log tail (a line repeated
++  hundreds of times, a few repeats, unparsed lines, numbers and addresses ignored in the grouping key), reading the engine
++  lines (engine found, none, line missing, solver scripts named or not bundled, no version line at all) and the per-check
++  time limit counted from the start.
++- Static checks over the tree (26 XML files, 303 resource references, manifest classes) and the missing-import check:
++  clean apart from the same false alarms as before (`RegexOption`, `CustomViewCallback`).
++- The before/after compile without the Android SDK, against M03: no syntax errors; the new messages are unresolved Android
++  or library names and two follow-on messages in `EngineProbe.kt` that exist only because those names are unresolved.
++  As with M02, this cannot prove that the Android-bound files compile.
++- I read the Android-bound changes line by line.
++- I checked the library's release notes and the yt-dlp documentation: 0.18.1 exists on Maven Central, it adds QuickJS, and
++  yt-dlp takes `--remote-components ejs:github`. I could not read the library's source, so I have not seen the exact
++  function signatures it exposes in 0.18.1.
++
++## What only your laptop and phone can confirm
++
++- **That the app compiles against 0.18.1.** My code calls the same library functions as before (init, update with the
++  nightly channel, execute with a progress callback, destroy by ID). If one was renamed between 0.17.2 and 0.18.1, the
++  build stops at that line. Send me the first lines of the error; the fix is one line, shipped as `m03b`.
++- **That downloads work.** The "Download engine" line is the answer to the first half: it should name an engine such as
++  `quickjs`. If it says `none`, the library did not supply one and the next zip points yt-dlp at one explicitly.
++- That the engine check itself starts on your phone.
++
++## Test on the phone
++
++1. Build the **debug** variant. Android Studio: Build > Select Build Variant > `debug`, then Build > Build APK(s). Or
++   `./gradlew testDebugUnitTest assembleDebug`. Install `app/build/outputs/apk/debug/app-debug.apk`. It appears as
++   **CleanTube debug** beside your other copy.
++2. Open it, tap **Logs**, tap **Run checks** and wait; the first run can take up to 30 seconds. Read the **Download
++   engine** line.
++3. Download a short video that failed before. Then **Add a note** saying what happened ("downloaded X: worked" or "failed").
++4. Leave the app for a minute: press Home, open another app, come back. This produces the memory lines.
++5. Logs > **Debug tools**: run *Write 5,000 log lines*, then *Freeze the UI for 6 seconds* (do not touch the screen), and
++   *Test crash* last (the app closes; open it again).
++6. Add a note if anything looked odd, then **Share report** (or **Save to Downloads**) and send me the file.
++
++Worth doing before step 2, because the checks flagged them: Settings > Apps > **CleanTube debug** > Mobile data: allow
++background data and unrestricted data usage; Battery: Unrestricted. The debug build is a separate app, so the settings of
++your other copy do not apply to it.
++
++## If it fails
++
++- **Gradle cannot find 0.18.1**, or a compile error mentions `YoutubeDL`, `UpdateChannel` or `execute`: send me the first
++  lines. To carry on meanwhile, set both library lines back to `0.17.2` (you get M03's behaviour).
++- **The Download engine check says "yt-dlp could not start"**: send the report; the line carries the reason.
++- **Downloads still fail**: send the report. The event log has yt-dlp's message, and the engine line says what it had.
++- The Diagnostics screen or its buttons misbehave: send a screenshot.
++
++## Revert
++
++Install the M03 build (same version code, so it replaces this one), or uninstall "CleanTube debug". Nothing outside this
++folder was touched.
+diff --git a/gradle.properties b/gradle.properties
+index 0869f79..171cea2 100644
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -2,4 +2,4 @@ android.useAndroidX=true
+ kotlin.code.style=official
+ org.gradle.jvmargs=-Xmx2048m
+ # Changes with every milestone zip; part of the version name
+-cleantube.milestone=m03
++cleantube.milestone=m03a

@@ -1,0 +1,64 @@
+name: CleanTube UI05 debug build
+
+on:
+  push:
+    branches:
+      - ui05-watch-chrome
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: UI05 unit tests, lint and debug build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up Java
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Check the Gradle wrapper
+        uses: gradle/actions/wrapper-validation@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+      - name: Make the wrapper executable
+        run: chmod +x cleantube-ui05/gradlew
+      - name: Run unit tests
+        run: ./cleantube-ui05/gradlew -p cleantube-ui05 testDebugUnitTest --no-daemon --stacktrace
+      - name: Lint
+        run: ./cleantube-ui05/gradlew -p cleantube-ui05 lintDebug --no-daemon
+      - name: Build debug APK
+        run: ./cleantube-ui05/gradlew -p cleantube-ui05 assembleDebug --no-daemon
+      - name: Read the version name
+        id: version
+        run: echo "name=$(jq -r '.elements[0].versionName' cleantube-ui05/app/build/outputs/apk/debug/output-metadata.json || echo unknown)" >> "$GITHUB_OUTPUT"
+      - name: Upload test and lint reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: reports-ui05-run${{ github.run_number }}
+          path: |
+            cleantube-ui05/app/build/reports/
+            cleantube-ui05/app/build/test-results/
+          if-no-files-found: ignore
+          retention-days: 14
+          overwrite: true
+      - name: Upload debug APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: CleanTube-${{ steps.version.outputs.name }}-apk
+          path: cleantube-ui05/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true

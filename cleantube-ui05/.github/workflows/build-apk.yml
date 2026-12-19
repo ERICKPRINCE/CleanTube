@@ -1,0 +1,44 @@
+name: Build release APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+      - name: Generate signing keystore
+        run: |
+          if [ ! -f release.keystore ]; then
+            keytool -genkeypair -v -keystore release.keystore -alias cleantube -keyalg RSA -keysize 2048 -validity 10000 -storepass cleantube123 -keypass cleantube123 -dname "CN=CleanTube, OU=App, O=CleanTube, L=City, S=State, C=US"
+          fi
+      - name: Assemble release APK
+        run: gradle assembleRelease --no-daemon
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/release.keystore
+          KEYSTORE_PASSWORD: cleantube123
+          KEY_ALIAS: cleantube
+          KEY_PASSWORD: cleantube123
+      - name: Upload release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: CleanTube-release-apk
+          path: |
+            app/build/outputs/apk/release/app-release.apk
+            release.keystore
+          if-no-files-found: error

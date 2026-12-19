@@ -1,0 +1,4 @@
+# Keep scripts runnable on every OS after a checkout or unzip.
+gradlew text eol=lf
+*.bat text eol=crlf
+*.jar binary

@@ -1,0 +1,458 @@
+diff -ruN cleantube-ui04/app/src/main/java/com/example/cleantube/MainActivity.kt cleantube-ui05/app/src/main/java/com/example/cleantube/MainActivity.kt
+--- cleantube-ui04/app/src/main/java/com/example/cleantube/MainActivity.kt	2026-12-16 18:27:56.647912723 +0000
++++ cleantube-ui05/app/src/main/java/com/example/cleantube/MainActivity.kt	2026-12-17 10:04:43.807904973 +0000
+@@ -88,6 +88,7 @@
+     private lateinit var navigationBar: LinearLayout
+     private lateinit var downloadButton: DownloadButtonController
+     private val downloadMenus by lazy { DownloadMenus(this, offlineRepository) { item -> playOffline(item) } }
++    private lateinit var watchChrome: WatchChrome
+     private lateinit var saveButton: TextView
+     private lateinit var offlineLibraryView: OfflineLibraryView
+     private lateinit var navigationState: AppNavigationState
+@@ -485,6 +486,7 @@
+             startDownload = { startDownloadFlow(currentPageUrl) },
+             play = { item -> playOffline(item) }
+         )
++        watchChrome = WatchChrome(contentContainer) { webView }
+         updateNavigationBar()
+     }
+ 
+@@ -609,6 +611,9 @@
+         if (::downloadButton.isInitialized) {
+             downloadButton.update(showSave && navigationBar.visibility == View.VISIBLE, currentPageUrl)
+         }
++        if (::watchChrome.isInitialized) {
++            watchChrome.update(navigationBar.visibility == View.VISIBLE, browser)
++        }
+         val home = navigationBar.findViewById<TextView>(R.id.navigation_home)
+         val offline = navigationBar.findViewById<TextView>(R.id.navigation_offline)
+         home.isSelected = navigationState.destination == AppDestination.BROWSER
+diff -ruN cleantube-ui04/app/src/main/java/com/example/cleantube/WatchChrome.kt cleantube-ui05/app/src/main/java/com/example/cleantube/WatchChrome.kt
+--- cleantube-ui04/app/src/main/java/com/example/cleantube/WatchChrome.kt	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui05/app/src/main/java/com/example/cleantube/WatchChrome.kt	2026-12-17 10:04:43.741360097 +0000
+@@ -0,0 +1,177 @@
++package com.example.cleantube
++
++import android.os.Handler
++import android.os.Looper
++import android.webkit.WebView
++import android.widget.FrameLayout
++import com.example.cleantube.diag.Diag
++import org.json.JSONObject
++import org.json.JSONTokener
++import java.lang.ref.WeakReference
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.TimeUnit
++
++/**
++ * On the Watch page YouTube draws its own bottom bar, so there are two bars. This makes the content area taller by the height
++ * of YouTube's bar, so that bar sits under CleanTube's. Layout only: the page script is not touched. The bar's height is
++ * read from the page (read-only), and nothing changes when the bar is not there or is not a fixed bar at the bottom.
++ */
++class WatchChrome(
++    private val container: FrameLayout,
++    private val currentWebView: () -> WebView
++) {
++    /** What the page says about YouTube's bottom bar. Positions are in CSS pixels, which are dp in the WebView. */
++    class Probe(
++        val found: Boolean,
++        val position: String,
++        val display: String,
++        val visibility: String,
++        val top: Int,
++        val bottom: Int,
++        val viewport: Int
++    )
++
++    private val density = container.resources.displayMetrics.density
++    private val handler = Handler(Looper.getMainLooper())
++    private val measure = Runnable { probe { handleProbe(it) } }
++    private var wantedDp = 0
++    private var barShowing = true
++
++    @Volatile
++    var enabled = true
++        private set
++
++    @Volatile
++    var onWatchPage = false
++        private set
++
++    @Volatile
++    var appliedDp = 0
++        private set
++
++    init {
++        current = WeakReference(this)
++    }
++
++    /**
++     * Called whenever the navigation bar is updated. [barShowing] is false in fullscreen and picture-in-picture, where
++     * MainActivity sets the content bounds itself; [browser] is true on the Watch page.
++     */
++    fun update(barShowing: Boolean, browser: Boolean) {
++        this.barShowing = barShowing
++        handler.removeCallbacks(measure)
++        if (!barShowing) {
++            appliedDp = 0
++            onWatchPage = false
++            return
++        }
++        onWatchPage = browser
++        if (!browser || !enabled) {
++            setExtension(0)
++            return
++        }
++        setExtension(wantedDp)
++        for (delay in longArrayOf(400L, 1500L, 4000L)) handler.postDelayed(measure, delay)
++    }
++
++    private fun setExtension(dp: Int) {
++        val params = container.layoutParams as? FrameLayout.LayoutParams ?: return
++        val target = (WatchChromePolicy.contentMarginDp(BAR_DP, dp) * density).toInt()
++        if (params.bottomMargin == target && appliedDp == dp) return
++        params.bottomMargin = target
++        container.layoutParams = params
++        if (appliedDp != dp) Diag.i("ui", "chrome ext=${dp}dp (was ${appliedDp}dp)")
++        appliedDp = dp
++    }
++
++    private fun handleProbe(probe: Probe?) {
++        if (!onWatchPage || !enabled) return
++        val dp = if (probe == null) {
++            wantedDp
++        } else {
++            WatchChromePolicy.extensionDp(
++                probe.found, probe.position, probe.display, probe.visibility, probe.top, probe.bottom, probe.viewport
++            )
++        }
++        if (dp != wantedDp) {
++            Diag.i(
++                "ui",
++                "chrome probe found=${probe?.found} position=${probe?.position} bar=${probe?.let { it.viewport - it.top }}dp -> ext=${dp}dp"
++            )
++        }
++        wantedDp = dp
++        setExtension(dp)
++    }
++
++    /** Reads YouTube's bottom bar from the page. Read-only. Must be called on the main thread. */
++    fun probe(done: (Probe?) -> Unit) {
++        try {
++            currentWebView().evaluateJavascript(PROBE_JS) { raw -> done(parse(raw)) }
++        } catch (t: Throwable) {
++            Diag.w("ui", "chrome probe failed: ${t.javaClass.simpleName}")
++            done(null)
++        }
++    }
++
++    private fun parse(raw: String?): Probe? {
++        if (raw == null || raw == "null") return null
++        return try {
++            val text = JSONTokener(raw).nextValue() as? String ?: return null
++            val json = JSONObject(text)
++            Probe(
++                json.optBoolean("found"),
++                json.optString("pos"),
++                json.optString("disp"),
++                json.optString("vis"),
++                json.optInt("top"),
++                json.optInt("bottom"),
++                json.optInt("vh")
++            )
++        } catch (t: Throwable) {
++            Diag.w("ui", "chrome probe unreadable: ${t.javaClass.simpleName}")
++            null
++        }
++    }
++
++    // ---- debug -----------------------------------------------------------------------------------------------------
++
++    /** For the debug check, which runs off the main thread: asks the page now and waits for the answer. */
++    fun probeBlocking(timeoutMs: Long): Probe? {
++        val latch = CountDownLatch(1)
++        var result: Probe? = null
++        handler.post {
++            probe { found ->
++                result = found
++                latch.countDown()
++            }
++        }
++        return if (latch.await(timeoutMs, TimeUnit.MILLISECONDS)) result else null
++    }
++
++    /** Debug tool: switches the extra height off and on so the two can be compared. */
++    fun toggle(): String {
++        enabled = !enabled
++        handler.post { update(barShowing, onWatchPage) }
++        Diag.i("ui", "chrome extra height ${if (enabled) "on" else "off"} (from Logs)")
++        return if (enabled) {
++            "The extra page height is on: YouTube's own bar goes under ours."
++        } else {
++            "The extra page height is off: YouTube's own bar shows above ours again."
++        }
++    }
++
++    companion object {
++        /** The height of CleanTube's own bottom bar. The same 64 dp that MainActivity leaves for it. */
++        private const val BAR_DP = 64
++
++        private const val PROBE_JS = "(function(){var e=document.querySelector('ytm-pivot-bar-renderer,ytm-pivot-bar,.pivot-bar-renderer');" +
++            "if(!e){return JSON.stringify({found:false,vh:Math.round(window.innerHeight)});}" +
++            "var c=getComputedStyle(e),r=e.getBoundingClientRect();" +
++            "return JSON.stringify({found:true,pos:c.position,disp:c.display,vis:c.visibility," +
++            "top:Math.round(r.top),bottom:Math.round(r.bottom),vh:Math.round(window.innerHeight)});})()"
++
++        /** The controller of the main screen, for the debug check and tool. */
++        @Volatile
++        var current: WeakReference<WatchChrome>? = null
++    }
++}
+diff -ruN cleantube-ui04/app/src/main/java/com/example/cleantube/WatchChromePolicy.kt cleantube-ui05/app/src/main/java/com/example/cleantube/WatchChromePolicy.kt
+--- cleantube-ui04/app/src/main/java/com/example/cleantube/WatchChromePolicy.kt	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui05/app/src/main/java/com/example/cleantube/WatchChromePolicy.kt	2026-12-17 10:04:43.738726168 +0000
+@@ -0,0 +1,32 @@
++package com.example.cleantube
++
++import kotlin.math.abs
++
++/** Decides whether YouTube's own bottom bar can be pushed under CleanTube's, and by how much. Plain Kotlin, unit-tested. */
++object WatchChromePolicy {
++    const val MIN_DP = 24
++    const val MAX_DP = 140
++
++    /**
++     * [position], [display] and [visibility] are the bar's computed CSS values. [top], [bottom] and [viewport] are in CSS pixels,
++     * which are dp in the WebView. Returns the height in dp to push down, or 0 when the bar should be left alone.
++     */
++    fun extensionDp(
++        found: Boolean,
++        position: String,
++        display: String,
++        visibility: String,
++        top: Int,
++        bottom: Int,
++        viewport: Int
++    ): Int {
++        if (!found) return 0
++        if (position != "fixed" || display == "none" || visibility == "hidden") return 0
++        if (abs(bottom - viewport) > 2) return 0
++        val height = viewport - top
++        return if (height in MIN_DP..MAX_DP) height else 0
++    }
++
++    /** The bottom margin of the content area: the bar's height, less what is pushed down under it. */
++    fun contentMarginDp(barDp: Int, extensionDp: Int): Int = barDp - extensionDp
++}
+diff -ruN cleantube-ui04/app/src/main/java/com/example/cleantube/diag/UiDebug.kt cleantube-ui05/app/src/main/java/com/example/cleantube/diag/UiDebug.kt
+--- cleantube-ui04/app/src/main/java/com/example/cleantube/diag/UiDebug.kt	2026-12-16 11:30:36.472508524 +0000
++++ cleantube-ui05/app/src/main/java/com/example/cleantube/diag/UiDebug.kt	2026-12-17 10:04:43.808590058 +0000
+@@ -81,6 +81,7 @@
+         DiagRegistry.addCheck(DiagCheck("uicontrast", "Colour contrast of the palette") { contrastCheck() })
+         DownloadUiDebug.register(debuggable)
+         DownloadsDebug.register(debuggable)
++        WatchChromeDebug.register(debuggable)
+         if (!debuggable) return
+         DiagRegistry.addTool(
+             DiagTool(
+diff -ruN cleantube-ui04/app/src/main/java/com/example/cleantube/diag/WatchChromeDebug.kt cleantube-ui05/app/src/main/java/com/example/cleantube/diag/WatchChromeDebug.kt
+--- cleantube-ui04/app/src/main/java/com/example/cleantube/diag/WatchChromeDebug.kt	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui05/app/src/main/java/com/example/cleantube/diag/WatchChromeDebug.kt	2026-12-17 10:04:43.742654356 +0000
+@@ -0,0 +1,46 @@
++package com.example.cleantube.diag
++
++import com.example.cleantube.WatchChrome
++
++/**
++ * Debug aids for the second-bar fix on the Watch page (ui05).
++ * Log lines: "ui chrome ext=…dp" when the extra page height changes, and "ui chrome probe …" when what the page reports changes it.
++ * Check, in every build: where YouTube's own bottom bar sits relative to CleanTube's (read from the page, read-only).
++ * Debug tool, debug build only: switch the extra height off and on, to compare.
++ */
++object WatchChromeDebug {
++    fun register(debuggable: Boolean) {
++        DiagRegistry.addCheck(DiagCheck("uichrome", "YouTube's bottom bar against ours") { chromeCheck() })
++        if (!debuggable) return
++        DiagRegistry.addTool(
++            DiagTool(
++                "uichrometoggle",
++                "Switch the extra page height off or on",
++                "Off: YouTube's own bottom bar shows above CleanTube's, as before ui05. On: it goes under ours. " +
++                    "Open a start-page or Shorts view first, run this, close Logs and compare."
++            ) { WatchChrome.current?.get()?.toggle() ?: "The main screen is not open." }
++        )
++    }
++
++    private fun chromeCheck(): CheckResult {
++        val chrome = WatchChrome.current?.get() ?: return CheckResult(CheckStatus.SKIPPED, "the main screen is not open")
++        if (!chrome.onWatchPage) return CheckResult(CheckStatus.SKIPPED, "the Watch page is not showing; open it and run the check again")
++        val probe = chrome.probeBlocking(3000L)
++            ?: return CheckResult(CheckStatus.WARN, "the page did not answer in 3 seconds; it may still be loading")
++        val applied = chrome.appliedDp
++        if (!probe.found) {
++            return CheckResult(CheckStatus.OK, "YouTube's bar is not on this page, so there is nothing to hide (page extended by $applied dp)")
++        }
++        val barDp = probe.viewport - probe.top
++        val facts = "YouTube's bar is ${probe.position}, $barDp dp high, its bottom edge ${probe.viewport - probe.bottom} dp above the page's bottom; " +
++            "the page is extended by $applied dp"
++        if (!chrome.enabled) return CheckResult(CheckStatus.SKIPPED, "the extra height is switched off from Logs; $facts")
++        if (probe.position != "fixed") return CheckResult(CheckStatus.OK, "the bar is not a fixed bar, so it was left alone; $facts")
++        val stillShowing = (probe.viewport - applied) - probe.top
++        return if (stillShowing > 2) {
++            CheckResult(CheckStatus.WARN, "$stillShowing dp of YouTube's bar still show above ours; $facts")
++        } else {
++            CheckResult(CheckStatus.OK, "YouTube's bar is hidden under ours; $facts")
++        }
++    }
++}
+diff -ruN cleantube-ui04/app/src/test/java/com/example/cleantube/WatchChromePolicyTest.kt cleantube-ui05/app/src/test/java/com/example/cleantube/WatchChromePolicyTest.kt
+--- cleantube-ui04/app/src/test/java/com/example/cleantube/WatchChromePolicyTest.kt	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui05/app/src/test/java/com/example/cleantube/WatchChromePolicyTest.kt	2026-12-17 10:04:43.740154950 +0000
+@@ -0,0 +1,54 @@
++package com.example.cleantube
++
++import org.junit.Assert.assertEquals
++import org.junit.Test
++
++class WatchChromePolicyTest {
++    private fun ext(
++        found: Boolean = true,
++        position: String = "fixed",
++        display: String = "block",
++        visibility: String = "visible",
++        top: Int = 744,
++        bottom: Int = 800,
++        viewport: Int = 800
++    ) = WatchChromePolicy.extensionDp(found, position, display, visibility, top, bottom, viewport)
++
++    @Test
++    fun aFixedBarAtTheBottomIsPushedDownByItsHeight() {
++        assertEquals(56, ext())
++    }
++
++    @Test
++    fun noBarMeansNothingToDo() {
++        assertEquals(0, ext(found = false))
++    }
++
++    @Test
++    fun aBarThatIsNotFixedOrNotShownIsLeftAlone() {
++        assertEquals(0, ext(position = "absolute"))
++        assertEquals(0, ext(display = "none"))
++        assertEquals(0, ext(visibility = "hidden"))
++    }
++
++    @Test
++    fun aBarThatIsNotAtTheBottomEdgeIsLeftAlone() {
++        assertEquals(0, ext(bottom = 700))
++        assertEquals(56, ext(bottom = 798))
++    }
++
++    @Test
++    fun heightsOutsideTheSaneRangeAreLeftAlone() {
++        assertEquals(0, ext(top = 790))
++        assertEquals(0, ext(top = 500))
++        assertEquals(24, ext(top = 776))
++        assertEquals(140, ext(top = 660))
++    }
++
++    @Test
++    fun theContentMarginIsTheBarLessTheExtension() {
++        assertEquals(8, WatchChromePolicy.contentMarginDp(64, 56))
++        assertEquals(64, WatchChromePolicy.contentMarginDp(64, 0))
++        assertEquals(-36, WatchChromePolicy.contentMarginDp(64, 100))
++    }
++}
+diff -ruN cleantube-ui04/docs/milestones/UI05.md cleantube-ui05/docs/milestones/UI05.md
+--- cleantube-ui04/docs/milestones/UI05.md	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui05/docs/milestones/UI05.md	2026-12-17 15:15:10.357173986 +0000
+@@ -0,0 +1,77 @@
++# UI05 watch-chrome (optional)
++
++The fifth UI zip, built on **ui04** (and so on ui03, ui02, ui01 and m21). It installs as **CleanTube UI**, over ui04, and keeps its sign-in and downloads. You said the earlier builds look fine to you and will be tested later, so this zip contains ui02 to ui04 as they are. This is the riskiest UI zip. If it hides something you need or makes the page jump, say so and I drop it.
++
++## What you asked for
++
++One bottom bar instead of two. On the Watch page YouTube draws its own bar (Home, Shorts, You) above CleanTube's, which is the double bar in your first screenshot.
++
++## What changed
++
++1. **YouTube's bar goes under ours.** On the Watch page CleanTube asks the page where YouTube's bottom bar is. This is read-only: the page script is not touched. If it is a fixed bar sitting on the bottom edge, between 24 and 140 dp high, the content area is made that much taller. YouTube's bar then sits under CleanTube's bar, and the page's own content still ends just above ours. It reads the page 0.4, 1.5 and 4 seconds after each navigation, because YouTube draws late.
++2. **Nothing changes** when the bar is not there (video pages have none), is not a fixed bar, or has an odd size. In fullscreen and picture-in-picture, `MainActivity.kt` keeps setting the content bounds itself.
++3. **How:** the content area's bottom margin is the bar's 64 dp less the extra height. It is put back whenever you leave the Watch page, and re-applied after each navigation bar update.
++
++## Known limits
++
++- It relies on the name of YouTube's bar element (`ytm-pivot-bar-renderer`, with two fallbacks). If YouTube renames it, nothing happens, and the check says the bar was not found.
++- Anything else that YouTube fixes at the bottom of the page, such as its mini player, will also sit under CleanTube's bar.
++- If the page's renderer is replaced, the extra height stays and the page is read again at the next navigation.
++
++## Debug aids this adds
++
++**Log lines**
++
++- `ui chrome ext=56dp (was 0dp)` when the extra height changes.
++- `ui chrome probe found=… position=… bar=…dp -> ext=…dp` when what the page reports changes the answer.
++
++**Check** (Run checks, every build): *YouTube's bottom bar against ours*. It asks the page now and reports the bar's position and height, how far the page is extended, and whether any of the bar still shows above ours (WARN if so). SKIPPED when the Watch page is not showing.
++
++**Debug tool** (debug build only): *Switch the extra page height off or on*, to compare the two layouts.
++
++## What I ran here
++
++- 45 XML files parse and all 91 resource references resolve. Every `R.` name in the Kotlin exists. Brackets, imports and names in the new and edited Kotlin, by a script and by reading each line twice.
++- 6 JUnit tests for the decision (`WatchChromePolicyTest.kt`): a fixed bar at the bottom is pushed down by its height, and a missing, non-fixed, hidden, off-the-edge, too small or too large bar is left alone. **I could not run them or any other test:** this workspace has no Kotlin compiler, Android SDK or network.
++- The patch replays onto ui04 cleanly. Nothing was compiled and nothing was run on a phone. I could not see YouTube's page, so the element name and the bar's real height are untested.
++
++## What only your laptop and phone can confirm
++
++- That it compiles. The new calls are `WebView.evaluateJavascript` with a callback, and `JSONTokener` to read its answer.
++- That YouTube's bar is found under that name on your phone, and that it ends up hidden.
++- That nothing you need is hidden or jumps: the feed's last items, Shorts, the mini player, the comments.
++
++## Test on the phone
++
++1. In the unzipped `cleantube-ui05` folder run `./gradlew testDebugUnitTest assembleDebug`. Copy `app/build/outputs/apk/debug/app-debug.apk` to the phone, rename it `cleantube-ui05.apk` and open it. It installs over ui04.
++2. Open the start page. Within about 4 seconds YouTube's own Home, Shorts and You bar should be gone, with only CleanTube's bar left.
++3. Scroll the feed to the end. The last items should stop just above CleanTube's bar.
++4. Open a video. The page should look as before: video pages have no YouTube bar. Open Shorts and check that nothing is cut off at the bottom.
++5. Play a video fullscreen and come back. The layout should be normal.
++6. In Activity, tap Run checks. On the start page *YouTube's bottom bar against ours* should say it is hidden under ours.
++7. Run the debug tool *Switch the extra page height off or on*. Off: the second bar is back above ours. On: it is hidden again.
++8. Share report and send it here with a note on anything that is cut off, hidden or jumps.
++
++## What the report should show
++
++- On the start page: `ui chrome probe found=true position=fixed bar=NNdp -> ext=NNdp`, then `ui chrome ext=NNdp (was 0dp)`.
++- Opening a video: `ui chrome ext=0dp (was NNdp)`.
++- The check: OK ("hidden under ours") on the start page, SKIPPED when the Watch page is not showing.
++- If it says `found=false`, send the report and tell me what you see: I will need YouTube's real element name.
++
++## If it fails
++
++- A build failure: send me "ui05 build" and the first error line (`./gradlew assembleDebug 2>&1 | head -40`).
++- A failure on the phone: send the report from Activity. I fix it in `ui05a`, or drop the zip.
++
++## Revert
++
++Install the ui04 APK you kept: same app ID, so it installs over this one and keeps the data.
++
++## Where this meets the milestone plan (for the re-base)
++
++Existing files changed: `MainActivity.kt` (a field, the controller's creation, and one call in `updateNavigationBar`), `UiDebug.kt` (1 line), `gradle.properties` (1 line). New: `WatchChrome.kt`, `WatchChromePolicy.kt`, `diag/WatchChromeDebug.kt` and `WatchChromePolicyTest.kt`.
++
++- M13, M24, M25: the page script is not touched. This zip only reads the page with `evaluateJavascript`, the same way M13's page probe will.
++- M09: if the renderer is replaced, the extra height is kept and read again at the next navigation.
++- M26 to M28: the controller takes the content area and a function that returns the current WebView, so it moves with `BrowserHost`.
+diff -ruN cleantube-ui04/gradle.properties cleantube-ui05/gradle.properties
+--- cleantube-ui04/gradle.properties	2026-12-16 18:27:56.648716110 +0000
++++ cleantube-ui05/gradle.properties	2026-12-17 10:04:43.809030802 +0000
+@@ -2,7 +2,7 @@
+ kotlin.code.style=official
+ org.gradle.jvmargs=-Xmx2048m
+ # Changes with every milestone zip; part of the version name
+-cleantube.milestone=m21-ui04
++cleantube.milestone=m21-ui05
+ # UI preview zips (cleantube-uiNN) install as their own app, "CleanTube UI", so they never replace a milestone test build.
+ # Remove this line when the UI work is merged into the milestone line.
+ cleantube.uiPreview=true

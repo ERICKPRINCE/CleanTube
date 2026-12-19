@@ -1,0 +1,966 @@
+diff --git a/README.md b/README.md
+index f22c756..bebd006 100644
+--- a/README.md
++++ b/README.md
+@@ -27,7 +27,7 @@ folder, wait for the sync, and press Run.
+ 
+ The debug build installs as **CleanTube debug** (`com.example.cleantube.debug`). It sits beside a release build or any
+ older installed copy and has its own sign-in, library and downloads. Its version name carries the milestone, for example
+-`1.9.0-m03c-debug`; Settings > Apps shows it, and so does the title of the Diagnostics screen.
++`1.9.0-m21-debug`; Settings > Apps shows it, and so does the title of the Diagnostics screen.
+ 
+ **Install the debug build while testing milestones.** In Android Studio choose Build > Select Build Variant > `debug`
+ before Build > Build APK(s). The release build has the same app ID as an original CleanTube (so it cannot sit beside it),
+@@ -50,7 +50,9 @@ Every build records what happens inside the app and can export it as one text fi
+ The report has the build and device, crashes, freezes of the main thread, why earlier runs of the app ended (Android's
+ own exit records), StrictMode warnings (debug build), the checks, the system log lines of this app where the phone allows
+ them (repeated lines are collapsed), and the event log, which includes a memory line every minute and whenever the
+-app comes to or leaves the screen. Cookies, tokens, signed URL parameters, e-mail and IP addresses are removed; video IDs stay.
++app comes to or leaves the screen, and `playback` lines: what Back and Home did, and what the video and the phone's
++sound were doing 2 and 12 seconds after you left the app. Cookies, tokens, signed URL parameters, e-mail and IP addresses
++are removed; video IDs stay.
+ 
+ ## Release build and signing key
+ 
+diff --git a/app/src/androidTest/java/com/example/cleantube/PictureInPictureTransitionTest.kt b/app/src/androidTest/java/com/example/cleantube/PictureInPictureTransitionTest.kt
+index 1b87199..3bf649e 100644
+--- a/app/src/androidTest/java/com/example/cleantube/PictureInPictureTransitionTest.kt
++++ b/app/src/androidTest/java/com/example/cleantube/PictureInPictureTransitionTest.kt
+@@ -1,7 +1,6 @@
+ package com.example.cleantube
+ 
+ import android.content.Intent
+-import android.content.pm.PackageManager
+ import android.os.Build
+ import android.os.ParcelFileDescriptor
+ import android.os.SystemClock
+@@ -13,7 +12,6 @@ import org.junit.After
+ import org.junit.Assert.assertEquals
+ import org.junit.Assert.assertFalse
+ import org.junit.Assert.assertTrue
+-import org.junit.Assume.assumeTrue
+ import org.junit.Test
+ import java.util.concurrent.CountDownLatch
+ import java.util.concurrent.TimeUnit
+@@ -28,44 +26,34 @@ class PictureInPictureTransitionTest {
+         onMain { activity?.finishAndRemoveTask() }
+     }
+ 
++    // A video inside the YouTube page has no floating window (MainActivity.WEB_PICTURE_IN_PICTURE is false), and Back
++    // only ever goes back a step or leaves; neither one may start picture-in-picture.
+     @Test
+-    fun backEntersPipAndReturnKeepsTheSamePlayingVideo() {
++    fun backNeverStartsPictureInPicture() {
+         val player = startVideo()
+-        val browser = onMain { findWebView(player.window.decorView)!! }
+-        val before = evaluate(browser, "document.querySelector('video').currentTime").toDouble()
+ 
+         onMain { player.onBackPressedDispatcher.onBackPressed() }
+-        waitUntil("Back did not enter PiP") { player.isInPictureInPictureMode }
+-        assertFalse(onMain { player.isFinishing || player.isDestroyed })
++        SystemClock.sleep(SETTLE_MS)
+ 
+-        instrumentation.targetContext.startActivity(playerIntent())
+-        waitUntil("Player did not return from PiP") {
+-            !player.isInPictureInPictureMode && player.hasWindowFocus()
+-        }
+-        assertEquals("false", evaluate(browser, "document.querySelector('video').paused"))
+-        assertTrue(evaluate(browser, "document.querySelector('video').currentTime").toDouble() > before)
+-        assertEquals(View.VISIBLE, onMain { player.findViewById<View>(R.id.navigation_home).visibility })
++        assertFalse("Back must not start picture-in-picture", onMain { player.isInPictureInPictureMode })
+     }
+ 
+     @Test
+-    fun homeAutoEntersPipWithoutRecreatingThePlayer() {
++    fun homeLeavesAWebVideoPlayingWithoutAFloatingWindow() {
+         val player = startVideo()
++        val browser = onMain { findWebView(player.window.decorView)!! }
+ 
+         ParcelFileDescriptor.AutoCloseInputStream(
+             instrumentation.uiAutomation.executeShellCommand("input keyevent KEYCODE_HOME")
+         ).use { it.readBytes() }
++        SystemClock.sleep(SETTLE_MS)
+ 
+-        waitUntil("Home did not enter PiP") { player.isInPictureInPictureMode }
++        assertFalse("A video in the page must not float", onMain { player.isInPictureInPictureMode })
+         assertFalse(onMain { player.isFinishing || player.isDestroyed })
+-        assertEquals(View.GONE, onMain {
+-            (player.findViewById<View>(R.id.navigation_home).parent as View).visibility
+-        })
++        assertEquals("false", evaluate(browser, "document.querySelector('video').paused"))
+     }
+ 
+     private fun startVideo(): MainActivity {
+-        assumeTrue(Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+-        assumeTrue(instrumentation.targetContext.packageManager
+-            .hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE))
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+             ParcelFileDescriptor.AutoCloseInputStream(
+                 instrumentation.uiAutomation.executeShellCommand(
+@@ -83,7 +71,7 @@ class PictureInPictureTransitionTest {
+         val playback = MainActivity::class.java.getDeclaredField("playbackState").apply {
+             isAccessible = true
+         }.get(player) as VideoPlaybackState
+-        waitUntil("The local video did not enable auto PiP") {
++        waitUntil("The local video did not start playing") {
+             playback.isVideoPlaying(AppDestination.BROWSER)
+         }
+         return player
+@@ -131,6 +119,8 @@ class PictureInPictureTransitionTest {
+     }
+ 
+     companion object {
++        private const val SETTLE_MS = 2_500L
++
+         private val VIDEO_PAGE = """
+             <!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+             <body style="margin:0;background:black">
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 9d7620a..8f983e5 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -31,7 +31,8 @@
+         <service
+             android:name=".AudioKeepAliveService"
+             android:exported="false"
+-            android:foregroundServiceType="mediaPlayback" />
++            android:foregroundServiceType="mediaPlayback"
++            android:stopWithTask="true" />
+         <service
+             android:name=".OfflineDownloadService"
+             android:exported="false"
+diff --git a/app/src/main/java/com/example/cleantube/AppNavigationState.kt b/app/src/main/java/com/example/cleantube/AppNavigationState.kt
+index 995b9ba..5cb821f 100644
+--- a/app/src/main/java/com/example/cleantube/AppNavigationState.kt
++++ b/app/src/main/java/com/example/cleantube/AppNavigationState.kt
+@@ -7,11 +7,12 @@ enum class AppDestination {
+ }
+ 
+ enum class BackAction {
+-    ENTER_PICTURE_IN_PICTURE,
+     EXIT_FULLSCREEN,
+     CLOSE_OFFLINE_PLAYER,
+     SHOW_BROWSER,
+     WEB_HISTORY,
++    /** Nothing to go back to, but a video page is open: show the start page instead of leaving the app. */
++    LOAD_START_PAGE,
+     FINISH
+ }
+ 
+@@ -25,21 +26,27 @@ class AppNavigationState(initialDestination: AppDestination = AppDestination.BRO
+         return true
+     }
+ 
++    /**
++     * What the Back button does. It only ever goes back one step. It never starts picture-in-picture: leaving the app is the
++     * Home button's job, and a video must not turn into a floating window because Back was pressed.
++     */
+     fun backAction(
+         isFullscreen: Boolean,
+         webCanGoBack: Boolean,
+-        canEnterPictureInPicture: Boolean = false
++        onVideoPage: Boolean = false
+     ): BackAction = when {
+-        canEnterPictureInPicture && destination != AppDestination.OFFLINE_LIBRARY ->
+-            BackAction.ENTER_PICTURE_IN_PICTURE
+         isFullscreen -> BackAction.EXIT_FULLSCREEN
+         destination == AppDestination.OFFLINE_PLAYER -> BackAction.CLOSE_OFFLINE_PLAYER
+         destination == AppDestination.OFFLINE_LIBRARY -> BackAction.SHOW_BROWSER
+         webCanGoBack -> BackAction.WEB_HISTORY
++        onVideoPage -> BackAction.LOAD_START_PAGE
+         else -> BackAction.FINISH
+     }
+ 
+     companion object {
++        /** True for a page that plays a video or a short. */
++        fun isVideoPage(url: String): Boolean = url.contains("/watch") || url.contains("/shorts/")
++
+         fun shouldOpenOfflineLibraryOnNetworkLoss(
+             destination: AppDestination,
+             isVideoPlaying: Boolean,
+@@ -48,4 +55,4 @@ class AppNavigationState(initialDestination: AppDestination = AppDestination.BRO
+         ): Boolean =
+             destination == AppDestination.BROWSER && !isVideoPlaying && !isFullscreen && !isInPictureInPicture
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/app/src/main/java/com/example/cleantube/LeavePolicy.kt b/app/src/main/java/com/example/cleantube/LeavePolicy.kt
+new file mode 100644
+index 0000000..ff2cf02
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/LeavePolicy.kt
+@@ -0,0 +1,33 @@
++package com.example.cleantube
++
++/** What to do with playback when the screen stops while the picture-in-picture window may be on. */
++enum class StopAction {
++    /** Leave playback and the window state alone. */
++    NOTHING,
++
++    /** The person closed the floating window: pause the video and put the normal screen back. */
++    PAUSE_AND_RESET,
++
++    /** The window never opened: put the normal screen back, but the video goes on. */
++    RESET_ONLY
++}
++
++/**
++ * Leaving the app must not silence it. The screen stops with the floating window "on" for three different reasons, and only
++ * one of them means "stop this video": the person closed the window (the screen is on), the screen turned off (Android hides
++ * the window with it and brings it back with the screen), or the window never opened. Before this rule all three paused the
++ * video, which is why locking the phone or pressing Home cut the sound. No Android classes, so the rule is unit-tested.
++ */
++object LeavePolicy {
++    fun onStop(
++        pipUiActive: Boolean,
++        changingConfigurations: Boolean,
++        inPipWindow: Boolean,
++        screenOn: Boolean
++    ): StopAction = when {
++        !pipUiActive || changingConfigurations -> StopAction.NOTHING
++        !inPipWindow -> StopAction.RESET_ONLY
++        screenOn -> StopAction.PAUSE_AND_RESET
++        else -> StopAction.NOTHING
++    }
++}
+diff --git a/app/src/main/java/com/example/cleantube/MainActivity.kt b/app/src/main/java/com/example/cleantube/MainActivity.kt
+index bfd5b6f..34370ef 100644
+--- a/app/src/main/java/com/example/cleantube/MainActivity.kt
++++ b/app/src/main/java/com/example/cleantube/MainActivity.kt
+@@ -15,6 +15,7 @@ import android.net.NetworkCapabilities
+ import android.graphics.Color
+ import android.os.Build
+ import android.os.Bundle
++import android.os.PowerManager
+ import android.os.SystemClock
+ import android.util.Rational
+ import android.view.View
+@@ -50,10 +51,13 @@ import androidx.lifecycle.lifecycleScope
+ import androidx.lifecycle.Lifecycle
+ import androidx.lifecycle.repeatOnLifecycle
+ import androidx.media3.common.Player
++import com.example.cleantube.diag.AudioSampler
+ import com.example.cleantube.diag.Diag
+ import com.example.cleantube.diag.DiagActions
+ import com.example.cleantube.diag.DiagnosticsDialog
++import com.example.cleantube.diag.EventBudget
+ import com.example.cleantube.diag.MemorySampler
++import com.example.cleantube.diag.PlaybackDiag
+ import com.example.cleantube.diag.WebDiag
+ import kotlinx.coroutines.launch
+ import java.io.ByteArrayInputStream
+@@ -100,10 +104,13 @@ class MainActivity : AppCompatActivity() {
+     private var pipSourceRect: Rect? = null
+     private var webVideoBounds: RectF? = null
+     private var webVideoAspectRatio = 16f / 9f
++    // read by the page's bridge thread as well as the main thread
++    @Volatile
+     private var screenStarted = false
+     private var pendingWebPageUrl: String? = null
+     private var recoveryStartedAt = 0L
+     private val webReloadLimiter = ReloadLimiter()
++    private val mediaEventBudget = EventBudget(max = 40, windowMs = 60_000L)
+ 
+     private val notificationPermissionLauncher =
+         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+@@ -187,6 +194,7 @@ class MainActivity : AppCompatActivity() {
+         screenStarted = true
+         startAudioKeepAlive("onStart")
+         loadPendingWebPage()
++        if (isVideoPlaying) logPlaybackStateSoon("back on screen", 500L)
+     }
+ 
+     /** Starts the keep-alive service. Android 12 and later can refuse that from the background; a refusal must not crash the app. */
+@@ -201,10 +209,23 @@ class MainActivity : AppCompatActivity() {
+     override fun onStop() {
+         super.onStop()
+         screenStarted = false
+-        if (pipUiActive && !isChangingConfigurations) {
+-            offlinePlayer?.pause()
+-            pauseWebPlayback()
+-            setPipPresentation(false)
++        val screenOn = isScreenOn()
++        val playingWhenLeft = isVideoPlaying || offlinePlayer?.isPlaying == true
++        Diag.i("playback", "screen stopped: " + playbackSummary() + ", picture-in-picture window: " + isInPictureInPictureMode + ", screen on: " + screenOn)
++        // Leaving the app must not silence it: only a closed floating window (screen on) pauses the video
++        when (LeavePolicy.onStop(pipUiActive, isChangingConfigurations, isInPictureInPictureMode, screenOn)) {
++            StopAction.PAUSE_AND_RESET -> {
++                Diag.i("playback", "the picture-in-picture window was closed: pausing the video")
++                offlinePlayer?.pause()
++                pauseWebPlayback()
++                setPipPresentation(false)
++            }
++            StopAction.RESET_ONLY -> setPipPresentation(false)
++            StopAction.NOTHING -> {}
++        }
++        if (playingWhenLeft && !isFinishing) {
++            logPlaybackStateSoon("2 s after leaving", 2_000L)
++            logPlaybackStateSoon("12 s after leaving", 12_000L)
+         }
+         if (!isFinishing) {
+             startAudioKeepAlive("onStop")
+@@ -215,6 +236,7 @@ class MainActivity : AppCompatActivity() {
+ 
+     override fun onUserLeaveHint() {
+         super.onUserLeaveHint()
++        Diag.i("playback", "leaving the app: " + playbackSummary())
+         if (!canEnterPictureInPicture()) return
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+             preparePictureInPicture()
+@@ -246,22 +268,22 @@ class MainActivity : AppCompatActivity() {
+     @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
+     override fun onPictureInPictureUiStateChanged(pipState: PictureInPictureUiState) {
+         super.onPictureInPictureUiStateChanged(pipState)
+-        if (pipState.isTransitioningToPip) preparePictureInPicture()
++        if (pipState.isTransitioningToPip && canEnterPictureInPicture()) preparePictureInPicture()
+     }
+ 
+     private fun handleAppBack() {
+-        when (navigationState.backAction(isFullscreen, webView.canGoBack(), canEnterPictureInPicture())) {
+-            BackAction.ENTER_PICTURE_IN_PICTURE -> {
+-                if (!requestPictureInPicture()) {
+-                    Toast.makeText(this, R.string.player_pip_unavailable, Toast.LENGTH_SHORT).show()
+-                }
+-            }
++        val action = navigationState.backAction(
++            isFullscreen, webView.canGoBack(), AppNavigationState.isVideoPage(currentPageUrl)
++        )
++        Diag.i("playback", "Back pressed: " + action.name + ", " + playbackSummary())
++        when (action) {
+             BackAction.EXIT_FULLSCREEN -> {
+                 if (customView != null) hideCustomView() else exitFullscreen()
+             }
+             BackAction.CLOSE_OFFLINE_PLAYER -> showOfflineLibrary()
+             BackAction.SHOW_BROWSER -> showDestination(AppDestination.BROWSER)
+             BackAction.WEB_HISTORY -> webView.goBack()
++            BackAction.LOAD_START_PAGE -> webView.loadUrl(WebRecovery.START_URL)
+             BackAction.FINISH -> finish()
+         }
+     }
+@@ -271,7 +293,39 @@ class MainActivity : AppCompatActivity() {
+             packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+ 
+     private fun canEnterPictureInPicture(): Boolean =
+-        supportsPictureInPicture() && isVideoPlaying && !isFinishing && !isDestroyed
++        supportsPictureInPicture() && !isFinishing && !isDestroyed &&
++            playbackState.canEnterPictureInPicture(navigationState.destination, WEB_PICTURE_IN_PICTURE)
++
++    private fun isScreenOn(): Boolean =
++        getSystemService(PowerManager::class.java)?.isInteractive ?: true
++
++    /** One short line about what is playing and what the Back and Home buttons would do, for the event log. */
++    private fun playbackSummary(): String {
++        val destination = navigationState.destination.name
++        val offline = offlinePlayer?.isPlaying == true
++        val picture = canEnterPictureInPicture()
++        return "destination " + destination + ", video playing " + isVideoPlaying + ", offline player playing " + offline +
++            ", fullscreen " + isFullscreen + ", picture-in-picture allowed " + picture
++    }
++
++    /** After [delayMs], writes what Android says about sound and what the page's video says about itself. */
++    private fun logPlaybackStateSoon(label: String, delayMs: Long) {
++        rootContainer.postDelayed({
++            if (isDestroyed) return@postDelayed
++            AudioSampler.snapshot(this, "audio $label")
++            logPageVideoState(label)
++        }, delayMs)
++    }
++
++    private fun logPageVideoState(label: String) {
++        try {
++            webView.evaluateJavascript(VIDEO_STATE_SCRIPT) { value ->
++                Diag.i("playback", "page video " + label + ": " + PlaybackDiag.cleanDetail(value))
++            }
++        } catch (e: RuntimeException) {
++            Diag.w("playback", "could not read the page video ($label)", e)
++        }
++    }
+ 
+     private fun requestPictureInPicture(): Boolean {
+         if (isInPictureInPictureMode || pipUiActive) return true
+@@ -547,8 +601,7 @@ class MainActivity : AppCompatActivity() {
+     private fun updateNavigationBar() {
+         if (!::navigationBar.isInitialized) return
+         val browser = navigationState.destination == AppDestination.BROWSER && customView == null
+-        val showSave = browser &&
+-            (currentPageUrl.contains("/watch") || currentPageUrl.contains("/shorts/"))
++        val showSave = browser && AppNavigationState.isVideoPage(currentPageUrl)
+         saveButton.visibility = if (showSave) View.VISIBLE else View.GONE
+         navigationBar.visibility = if (isFullscreen || pipUiActive || isInPictureInPictureMode) View.GONE else View.VISIBLE
+         val home = navigationBar.findViewById<TextView>(R.id.navigation_home)
+@@ -944,6 +997,7 @@ class MainActivity : AppCompatActivity() {
+             runOnUiThread {
+                 if (isDestroyed) return@runOnUiThread
+                 playbackState.browserPlaying = playing
++                Diag.i("playback", "browser video playing: " + playing)
+                 updatePictureInPictureParams()
+             }
+         }
+@@ -980,6 +1034,20 @@ class MainActivity : AppCompatActivity() {
+         fun onUrlChanged(url: String) {
+             runOnUiThread { updateCurrentPage(url) }
+         }
++
++        /** True while the app's screen is stopped: the page uses it to tell a change it should not undo from one the person made. */
++        @JavascriptInterface
++        @Keep
++        fun isAppInBackground(): Boolean = !screenStarted
++
++        /** What the page's video did, for the event log. Counted and cleaned before it is written: the page is not trusted with the log. */
++        @JavascriptInterface
++        @Keep
++        fun onMediaEvent(kind: String, detail: String) {
++            if (!mediaEventBudget.tryTake(SystemClock.elapsedRealtime())) return
++            val line = PlaybackDiag.mediaEventLine(kind, detail) ?: return
++            Diag.i("playback", line)
++        }
+     }
+ 
+     companion object {
+@@ -987,6 +1055,14 @@ class MainActivity : AppCompatActivity() {
+         private const val STATE_OFFLINE_ITEM_ID = "offline_item_id"
+         private const val STATE_OFFLINE_POSITION = "offline_position"
+ 
++        /** The floating window for a video inside the YouTube page did not work on the phone (12 Dec); false keeps it off. */
++        private const val WEB_PICTURE_IN_PICTURE = false
++
++        private const val VIDEO_STATE_SCRIPT =
++            "(function(){var v=document.querySelector('video');if(!v)return 'no video';" +
++                "return 'paused='+v.paused+' muted='+v.muted+' volume='+v.volume.toFixed(2)+" +
++                "' t='+v.currentTime.toFixed(1)+' ready='+v.readyState;})()"
++
+         private val CLEANUP_SCRIPT = """
+             (() => {
+               if (window.__cleanTubeInstalled) return;
+@@ -1028,6 +1104,29 @@ class MainActivity : AppCompatActivity() {
+               const recordUserTap = () => { lastUserTap = Date.now(); };
+               window.addEventListener('pointerdown', recordUserTap, true);
+               window.addEventListener('touchstart', recordUserTap, true);
++              const appInBackground = () => {
++                try { return Boolean(window.CleanTubeBridge && window.CleanTubeBridge.isAppInBackground()); } catch (_) { return false; }
++              };
++              let mediaReports = [];
++              const reportMedia = (kind, video) => {
++                try {
++                  const now = Date.now();
++                  mediaReports = mediaReports.filter(time => now - time < 60000);
++                  if (mediaReports.length >= 30) return;
++                  mediaReports.push(now);
++                  window.CleanTubeBridge?.onMediaEvent(kind, 't=' + video.currentTime.toFixed(1) + ' muted=' + video.muted +
++                    ' volume=' + video.volume.toFixed(2) + ' ready=' + video.readyState + ' net=' + video.networkState +
++                    ' app=' + (appInBackground() ? 'background' : 'screen'));
++                } catch (_) {}
++              };
++              let guardActions = [];
++              const guardMayAct = () => {
++                const now = Date.now();
++                guardActions = guardActions.filter(time => now - time < 30000);
++                if (guardActions.length >= 3) return false;
++                guardActions.push(now);
++                return true;
++              };
+               const playingVideo = () => Array.from(document.querySelectorAll('video'))
+                 .find(video => !video.paused && !video.ended);
+               let lastReportedPlaying;
+@@ -1055,9 +1154,22 @@ class MainActivity : AppCompatActivity() {
+               const attachVideo = video => {
+                 if (video.__cleanTubePlaybackAttached) return;
+                 video.__cleanTubePlaybackAttached = true;
+-                ['play', 'playing', 'pause', 'ended', 'emptied', 'loadedmetadata', 'resize'].forEach(eventName => {
++                ['play', 'playing', 'pause', 'ended', 'emptied', 'loadedmetadata', 'resize', 'volumechange', 'error', 'stalled'].forEach(eventName => {
+                   video.addEventListener(eventName, () => {
+                     reportPlaybackState(video);
++                    if (['play', 'pause', 'ended', 'volumechange', 'error', 'stalled'].includes(eventName)) reportMedia(eventName, video);
++                    // a volume the person just set is the one to keep; a mute the page sets on its own while the app is left is undone
++                    if (eventName === 'volumechange' && Date.now() - lastUserTap < 1500) {
++                      transitionAudio.set(video, { muted: video.muted, volume: video.volume });
++                    }
++                    if (eventName === 'volumechange' && appInBackground() && Date.now() - lastUserTap > 1500) {
++                      const saved = transitionAudio.get(video);
++                      if (saved && !saved.muted && saved.volume > 0 && (video.muted || video.volume === 0) && guardMayAct()) {
++                        reportMedia('guard-volume', video);
++                        video.muted = false;
++                        video.volume = saved.volume;
++                      }
++                    }
+                     if (eventName === 'playing') {
+                       transitionAudio.set(video, { muted: video.muted, volume: video.volume });
+                     }
+@@ -1066,6 +1178,7 @@ class MainActivity : AppCompatActivity() {
+                       Date.now() - lastUserTap > 1000 &&
+                       Date.now() - lastFocusLoss < 1500
+                     ) {
++                      reportMedia('guard-resume', video);
+                       const audio = transitionAudio.get(video);
+                       if (audio && !audio.muted) {
+                         video.muted = false;
+diff --git a/app/src/main/java/com/example/cleantube/VideoPlaybackState.kt b/app/src/main/java/com/example/cleantube/VideoPlaybackState.kt
+index 5f560aa..9fb42be 100644
+--- a/app/src/main/java/com/example/cleantube/VideoPlaybackState.kt
++++ b/app/src/main/java/com/example/cleantube/VideoPlaybackState.kt
+@@ -10,4 +10,16 @@ class VideoPlaybackState {
+         AppDestination.OFFLINE_PLAYER -> offlinePlaying && !offlineAudioOnly
+         AppDestination.OFFLINE_LIBRARY -> false
+     }
+-}
+\ No newline at end of file
++
++    /**
++     * Picture-in-picture is for a video the app draws itself: the offline player's picture is a plain surface that the floating
++     * window shows as it is. A video inside the YouTube page is not that. The window would show the whole page, and the layout
++     * tricks that cut the page down to the video did not work on the phone (reported on 12 Dec). So a browser video keeps
++     * playing as sound when the app is left, and [allowBrowser] is the switch for trying the floating window again.
++     */
++    fun canEnterPictureInPicture(destination: AppDestination, allowBrowser: Boolean = false): Boolean = when (destination) {
++        AppDestination.BROWSER -> allowBrowser && browserPlaying
++        AppDestination.OFFLINE_PLAYER -> offlinePlaying && !offlineAudioOnly
++        AppDestination.OFFLINE_LIBRARY -> false
++    }
++}
+diff --git a/app/src/main/java/com/example/cleantube/diag/Probes.kt b/app/src/main/java/com/example/cleantube/diag/Probes.kt
+index 1fc36fa..e2d75e0 100644
+--- a/app/src/main/java/com/example/cleantube/diag/Probes.kt
++++ b/app/src/main/java/com/example/cleantube/diag/Probes.kt
+@@ -499,3 +499,51 @@ object WebDiag {
+         return (if (end >= 0) rest.substring(0, end) else rest).substringAfterLast('@').substringBefore(':').lowercase()
+     }
+ }
++
++/**
++ * Allows at most [max] events inside any window of [windowMs]. The page can call the app's bridge as often as it likes, so
++ * what it reports about its video is counted here before it reaches the log. Safe to call from any thread.
++ */
++class EventBudget(private val max: Int, private val windowMs: Long) {
++    private val times = ArrayDeque<Long>()
++
++    @Synchronized
++    fun tryTake(nowMs: Long): Boolean {
++        while (times.isNotEmpty() && nowMs - times.first() > windowMs) times.removeFirst()
++        if (times.size >= max) return false
++        times.addLast(nowMs)
++        return true
++    }
++}
++
++/**
++ * Turns what the page's video reports about itself, and what Android says about sound, into short event-log lines. Leaving
++ * the app is when the sound has been cutting out, so these lines are what the next report is read for. The page is not
++ * trusted with the log: only known kinds get through and the detail is cut and cleaned. No Android classes.
++ */
++object PlaybackDiag {
++    private val KINDS = setOf("play", "pause", "ended", "volumechange", "error", "stalled", "guard-resume", "guard-volume")
++    private val UNSAFE = Regex("[^A-Za-z0-9 =.,:_/-]")
++
++    /** The log line for a video event the page sent, or null when the kind is not one of the known ones. */
++    fun mediaEventLine(kind: String?, detail: String?): String? {
++        val name = kind?.trim()?.lowercase() ?: return null
++        if (name !in KINDS) return null
++        return "page video $name: ${cleanDetail(detail)}"
++    }
++
++    /** The text of one reading, cut to 120 characters, with everything but letters, digits and a few signs replaced by ?. */
++    fun cleanDetail(detail: String?): String {
++        val text = (detail ?: "").trim().trim('"').take(120)
++        return UNSAFE.replace(text, "?")
++    }
++
++    /** What Android says about sound right now; [activeSessions] is below zero when the phone cannot say. */
++    fun audioLine(musicActive: Boolean, volume: Int, maxVolume: Int, muted: Boolean, activeSessions: Int): String {
++        val sessions = if (activeSessions < 0) "unknown" else activeSessions.toString()
++        return "music playing on the phone: ${yesNo(musicActive)}; media volume $volume of $maxVolume; " +
++            "media muted: ${yesNo(muted)}; active playback sessions: $sessions"
++    }
++
++    private fun yesNo(value: Boolean): String = if (value) "yes" else "no"
++}
+diff --git a/app/src/main/java/com/example/cleantube/diag/SystemProbes.kt b/app/src/main/java/com/example/cleantube/diag/SystemProbes.kt
+index ea4101b..5b59d9d 100644
+--- a/app/src/main/java/com/example/cleantube/diag/SystemProbes.kt
++++ b/app/src/main/java/com/example/cleantube/diag/SystemProbes.kt
+@@ -3,6 +3,7 @@ package com.example.cleantube.diag
+ import android.app.ActivityManager
+ import android.app.ApplicationExitInfo
+ import android.content.Context
++import android.media.AudioManager
+ import android.os.Build
+ import android.os.Handler
+ import android.os.Looper
+@@ -274,3 +275,27 @@ object MemorySampler {
+         }
+     }
+ }
++
++/**
++ * Asks Android what it thinks of the phone's sound and writes one line for the event log. Called a few seconds after the app is
++ * left with a video playing, and again when it comes back, so a report can say whether the sound was still on. Each call is a
++ * few quick system calls; it never throws.
++ */
++object AudioSampler {
++    fun snapshot(context: Context, reason: String) {
++        try {
++            val manager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
++            val sessions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) manager.activePlaybackConfigurations.size else -1
++            val line = PlaybackDiag.audioLine(
++                manager.isMusicActive,
++                manager.getStreamVolume(AudioManager.STREAM_MUSIC),
++                manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC),
++                manager.isStreamMute(AudioManager.STREAM_MUSIC),
++                sessions
++            )
++            Diag.i("playback", "$reason: $line")
++        } catch (t: Throwable) {
++            Diag.w("playback", "could not read the sound state ($reason)", t)
++        }
++    }
++}
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 3e62fe2..02ce3d0 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -49,7 +49,6 @@
+     <string name="player_zoom_in_description">Zoom in on video</string>
+     <string name="player_zoom_reset">Reset zoom</string>
+     <string name="player_zoom_reset_description">Reset video zoom</string>
+-    <string name="player_pip_unavailable">Picture-in-picture is unavailable. Check the app’s picture-in-picture permission in Settings.</string>
+     <string name="diag_title">Diagnostics %1$s</string>
+     <string name="diag_share">Share report</string>
+     <string name="diag_save">Save to Downloads</string>
+diff --git a/app/src/test/java/com/example/cleantube/AppNavigationStateTest.kt b/app/src/test/java/com/example/cleantube/AppNavigationStateTest.kt
+index 92dc575..a08c2ab 100644
+--- a/app/src/test/java/com/example/cleantube/AppNavigationStateTest.kt
++++ b/app/src/test/java/com/example/cleantube/AppNavigationStateTest.kt
+@@ -7,12 +7,31 @@ import org.junit.Test
+ 
+ class AppNavigationStateTest {
+     @Test
+-    fun backMinimizesPlayingVideoBeforeFullscreenOrNavigation() {
+-        for (destination in listOf(AppDestination.BROWSER, AppDestination.OFFLINE_PLAYER)) {
+-            val navigation = AppNavigationState(destination)
+-            assertEquals(BackAction.ENTER_PICTURE_IN_PICTURE, navigation.backAction(true, true, true))
+-            assertEquals(BackAction.ENTER_PICTURE_IN_PICTURE, navigation.backAction(false, true, true))
+-        }
++    fun backNeverStartsPictureInPictureAndGoesBackOneStep() {
++        // a playing video no longer changes what Back does: it exits fullscreen, then goes back, then leaves
++        val browser = AppNavigationState(AppDestination.BROWSER)
++        assertEquals(BackAction.EXIT_FULLSCREEN, browser.backAction(isFullscreen = true, webCanGoBack = true, onVideoPage = true))
++        assertEquals(BackAction.WEB_HISTORY, browser.backAction(isFullscreen = false, webCanGoBack = true, onVideoPage = true))
++        val player = AppNavigationState(AppDestination.OFFLINE_PLAYER)
++        assertEquals(BackAction.EXIT_FULLSCREEN, player.backAction(isFullscreen = true, webCanGoBack = true, onVideoPage = true))
++        assertEquals(BackAction.CLOSE_OFFLINE_PLAYER, player.backAction(isFullscreen = false, webCanGoBack = true, onVideoPage = true))
++    }
++
++    @Test
++    fun backFromAVideoPageWithNoHistoryShowsTheStartPageInsteadOfLeaving() {
++        val browser = AppNavigationState(AppDestination.BROWSER)
++
++        assertEquals(BackAction.LOAD_START_PAGE, browser.backAction(isFullscreen = false, webCanGoBack = false, onVideoPage = true))
++        assertEquals(BackAction.FINISH, browser.backAction(isFullscreen = false, webCanGoBack = false, onVideoPage = false))
++    }
++
++    @Test
++    fun aVideoPageIsAWatchPageOrAShort() {
++        assertTrue(AppNavigationState.isVideoPage("https://m.youtube.com/watch?v=abc"))
++        assertTrue(AppNavigationState.isVideoPage("https://m.youtube.com/shorts/abc"))
++        assertFalse(AppNavigationState.isVideoPage("https://m.youtube.com/"))
++        assertFalse(AppNavigationState.isVideoPage("https://m.youtube.com/results?search_query=a"))
++        assertFalse(AppNavigationState.isVideoPage(""))
+     }
+ 
+     @Test
+diff --git a/app/src/test/java/com/example/cleantube/LeavePolicyTest.kt b/app/src/test/java/com/example/cleantube/LeavePolicyTest.kt
+new file mode 100644
+index 0000000..e066f3f
+--- /dev/null
++++ b/app/src/test/java/com/example/cleantube/LeavePolicyTest.kt
+@@ -0,0 +1,50 @@
++package com.example.cleantube
++
++import org.junit.Assert.assertEquals
++import org.junit.Test
++
++class LeavePolicyTest {
++    @Test
++    fun closingTheFloatingWindowWithTheScreenOnPausesTheVideo() {
++        assertEquals(
++            StopAction.PAUSE_AND_RESET,
++            LeavePolicy.onStop(pipUiActive = true, changingConfigurations = false, inPipWindow = true, screenOn = true)
++        )
++    }
++
++    @Test
++    fun theScreenTurningOffInTheFloatingWindowKeepsTheSoundGoing() {
++        assertEquals(
++            StopAction.NOTHING,
++            LeavePolicy.onStop(pipUiActive = true, changingConfigurations = false, inPipWindow = true, screenOn = false)
++        )
++    }
++
++    @Test
++    fun aFloatingWindowThatNeverOpenedPutsTheScreenBackButDoesNotPause() {
++        assertEquals(
++            StopAction.RESET_ONLY,
++            LeavePolicy.onStop(pipUiActive = true, changingConfigurations = false, inPipWindow = false, screenOn = true)
++        )
++        assertEquals(
++            StopAction.RESET_ONLY,
++            LeavePolicy.onStop(pipUiActive = true, changingConfigurations = false, inPipWindow = false, screenOn = false)
++        )
++    }
++
++    @Test
++    fun aConfigurationChangeOrNoFloatingWindowChangesNothing() {
++        assertEquals(
++            StopAction.NOTHING,
++            LeavePolicy.onStop(pipUiActive = true, changingConfigurations = true, inPipWindow = true, screenOn = true)
++        )
++        assertEquals(
++            StopAction.NOTHING,
++            LeavePolicy.onStop(pipUiActive = false, changingConfigurations = false, inPipWindow = true, screenOn = true)
++        )
++        assertEquals(
++            StopAction.NOTHING,
++            LeavePolicy.onStop(pipUiActive = false, changingConfigurations = false, inPipWindow = false, screenOn = false)
++        )
++    }
++}
+diff --git a/app/src/test/java/com/example/cleantube/VideoPlaybackStateTest.kt b/app/src/test/java/com/example/cleantube/VideoPlaybackStateTest.kt
+index 823d5d7..480a03c 100644
+--- a/app/src/test/java/com/example/cleantube/VideoPlaybackStateTest.kt
++++ b/app/src/test/java/com/example/cleantube/VideoPlaybackStateTest.kt
+@@ -32,4 +32,27 @@ class VideoPlaybackStateTest {
+         playback.browserPlaying = false
+         assertFalse(playback.isVideoPlaying(AppDestination.BROWSER))
+     }
+-}
+\ No newline at end of file
++
++    @Test
++    fun aBrowserVideoDoesNotEnterPictureInPictureUnlessAllowed() {
++        val playback = VideoPlaybackState().apply { browserPlaying = true }
++
++        assertFalse(playback.canEnterPictureInPicture(AppDestination.BROWSER))
++        assertTrue(playback.canEnterPictureInPicture(AppDestination.BROWSER, allowBrowser = true))
++        playback.browserPlaying = false
++        assertFalse(playback.canEnterPictureInPicture(AppDestination.BROWSER, allowBrowser = true))
++    }
++
++    @Test
++    fun anOfflineVideoEntersPictureInPictureButAudioAndTheLibraryDoNot() {
++        val playback = VideoPlaybackState().apply { offlinePlaying = true }
++
++        assertTrue(playback.canEnterPictureInPicture(AppDestination.OFFLINE_PLAYER))
++        assertFalse(playback.canEnterPictureInPicture(AppDestination.OFFLINE_LIBRARY))
++        playback.offlineAudioOnly = true
++        assertFalse(playback.canEnterPictureInPicture(AppDestination.OFFLINE_PLAYER))
++        playback.offlineAudioOnly = false
++        playback.offlinePlaying = false
++        assertFalse(playback.canEnterPictureInPicture(AppDestination.OFFLINE_PLAYER))
++    }
++}
+diff --git a/app/src/test/java/com/example/cleantube/diag/ProbesTest.kt b/app/src/test/java/com/example/cleantube/diag/ProbesTest.kt
+index 66e5729..7993159 100644
+--- a/app/src/test/java/com/example/cleantube/diag/ProbesTest.kt
++++ b/app/src/test/java/com/example/cleantube/diag/ProbesTest.kt
+@@ -384,4 +384,56 @@ class ProbesTest {
+         assertEquals("unknown (7)", WebDiag.rendererPriorityName(7))
+         assertEquals("unknown (-1)", WebDiag.rendererPriorityName(-1))
+     }
++
++    // ---- what the page's video reports, and the sound state --------------------------------------------------------
++
++    @Test
++    fun aKnownVideoEventBecomesALogLine() {
++        assertEquals(
++            "page video pause: t=12.3 muted=false volume=1.00 ready=4 net=2",
++            PlaybackDiag.mediaEventLine("pause", "t=12.3 muted=false volume=1.00 ready=4 net=2")
++        )
++        assertEquals("page video guard-resume: t=1.0", PlaybackDiag.mediaEventLine(" Guard-Resume ", "t=1.0"))
++    }
++
++    @Test
++    fun anUnknownOrMissingKindIsDropped() {
++        assertNull(PlaybackDiag.mediaEventLine("cookie", "a=b"))
++        assertNull(PlaybackDiag.mediaEventLine("", "x"))
++        assertNull(PlaybackDiag.mediaEventLine(null, "x"))
++    }
++
++    @Test
++    fun theDetailIsCutAndCleanedBecauseThePageIsNotTrusted() {
++        assertEquals("a?b?c", PlaybackDiag.cleanDetail("a\nb\tc"))
++        assertEquals("x?y?", PlaybackDiag.cleanDetail("x<y>"))
++        assertEquals("paused=false t=3.5", PlaybackDiag.cleanDetail("\"paused=false t=3.5\""))
++        assertEquals("", PlaybackDiag.cleanDetail(null))
++        assertEquals(120, PlaybackDiag.cleanDetail("a".repeat(500)).length)
++    }
++
++    @Test
++    fun theSoundLineSaysWhatAndroidReports() {
++        assertEquals(
++            "music playing on the phone: yes; media volume 7 of 15; media muted: no; active playback sessions: 2",
++            PlaybackDiag.audioLine(true, 7, 15, false, 2)
++        )
++        assertEquals(
++            "music playing on the phone: no; media volume 0 of 15; media muted: yes; active playback sessions: unknown",
++            PlaybackDiag.audioLine(false, 0, 15, true, -1)
++        )
++    }
++
++    @Test
++    fun theEventBudgetLetsInAFewAndTheWindowSlides() {
++        val budget = EventBudget(max = 3, windowMs = 1000L)
++        assertTrue(budget.tryTake(0L))
++        assertTrue(budget.tryTake(100L))
++        assertTrue(budget.tryTake(200L))
++        assertFalse(budget.tryTake(300L))       // full
++        assertFalse(budget.tryTake(1000L))      // the first is exactly one window old: still counts
++        assertTrue(budget.tryTake(1001L))       // now it has expired
++        assertFalse(budget.tryTake(1002L))      // 100 / 200 / 1001 are inside the window
++        assertTrue(budget.tryTake(1101L))       // 100 expired
++    }
+ }
+diff --git a/docs/milestones/M21.md b/docs/milestones/M21.md
+new file mode 100644
+index 0000000..2b81085
+--- /dev/null
++++ b/docs/milestones/M21.md
+@@ -0,0 +1,129 @@
++# M21 back-and-pip
++
++Follow-up to M03c, built from the report you sent on 12 Dec (15:02, debug build `1.9.0-m03c-debug`) and the three things you
++told me about the app afterwards. It is the whole M03c app and diagnostics kit plus milestone M21 (Back and picture-in-picture)
++and the first part of M12 (leaving the app must not silence it). Those two are earlier than their numbers because they are
++what you ran into; M03 is closed. M04 waits for your report on this build.
++
++## What the report showed
++
++1. **Recovery from a lost page process works.** Test 1 (app on screen): the tool fired at 14:53:17, the page's process died at
++   14:53:33, the log has `web page process lost: it crashed … app on screen: yes`, and the page was back 6.5 seconds later.
++   The app's own process stayed open (the same pid as before).
++2. **In the background Android can still end the app, but it is no longer a crash.** In test 2 (Home, then the tool) and in the
++   real event at 14:56:40, Android ended the page's process for memory (the phone had about 570 MB free). The app stopped its
++   audio service as designed, and Android then ended the app itself 0.2 to 0.7 seconds later as a "cached" process: an app
++   with no foreground service is the first thing the system removes. Reopening it restored the page (`created (restored=true)`).
++   I did not change this here.
++3. **Leaving a playing video:** every time you pressed Home the log shows the picture-in-picture flag going on (`pip=true`),
++   then the screen stopping 4 to 7 seconds later (the floating window closed, or the screen turned off). The old `onStop`
++   code paused the video whenever that flag was on. That is the likeliest reason for "even a second silences it", but the
++   M03c log has no line that says so, so this build records what the video and the phone's sound are doing.
++
++## What you told me
++
++- Leaving the playing video, even for a second, mutes its sound.
++- Back during a video leaves the app and opens picture-in-picture.
++- Picture-in-picture only works for a video played from the offline tab.
++
++## What changed
++
++- **Back never starts picture-in-picture.** In the browser it goes back one step in the YouTube history; on a video page with
++  nothing to go back to it shows the start page instead of leaving; on the start page it leaves the app. The offline player
++  goes back to the library, the library to the browser, and fullscreen closes first (as before).
++- **A video inside the YouTube page no longer goes to picture-in-picture**, on Home or any other way. It did not work on your
++  phone and depends on a page layout hack that YouTube can break. One switch, `WEB_PICTURE_IN_PICTURE` in `MainActivity`
++  (false), keeps it off. The page's video keeps playing the way it did before picture-in-picture existed: the audio
++  keep-alive service keeps the app running and the page script keeps the page believing it is visible. The offline player
++  keeps picture-in-picture (video files only, not audio-only items).
++- **Leaving the app no longer pauses a video.** The one case that does is the offline player's floating window being closed
++  with the screen on (the cross on the window), which is how you stop a floating video. A screen that turns off while the
++  window is up does not pause it. The rule is `LeavePolicy.kt`, with tests.
++- **A mute the page applies by itself while the app is left is undone** (at most 3 times in 30 seconds). A volume you set
++  yourself, with a tap on the page's own controls, is kept. Nothing fights a pause: a pause can come from a phone call, and
++  Android's audio focus must be left alone.
++- **Swiping the app away from the recent apps stops the audio service** (`android:stopWithTask`), so the notification and
++  the wake lock do not stay behind.
++- **Event log, new `playback` lines**:
++  - `Back pressed: <action>, destination …, video playing …, picture-in-picture allowed …`
++  - `leaving the app: …` (Home) and `screen stopped: …, picture-in-picture window: …, screen on: …`
++  - `the picture-in-picture window was closed: pausing the video` (only in that one case)
++  - 2 and 12 seconds after leaving with a video playing, and again 0.5 seconds after you come back:
++    `audio <when>: music playing on the phone: yes/no; media volume V of M; media muted: yes/no; active playback sessions: N`
++    and `page video <when>: paused=… muted=… volume=… t=… ready=…`
++  - `page video play | pause | ended | volumechange | error | stalled: t=… muted=… volume=… ready=… net=… app=background|screen`,
++    and `guard-resume` / `guard-volume` when the page script undoes a pause or a mute. Counted: at most 30 a minute from the
++    page and 40 a minute in the app, and only known kinds are written.
++  - `browser video playing: true|false`
++- The unused text "Picture-in-picture is unavailable…" is removed. The instrumented test `PictureInPictureTransitionTest`,
++  which asserted the old Back and Home behaviour, now asserts the new one (needs a device; not run here).
++- Version name `1.9.0-m21` (debug: `1.9.0-m21-debug`); the version code stays 8.
++
++Not changed on purpose: when Android ends the page's process for memory while you are away, the sound stops (the player lives
++in that process) and the app follows a moment later. That is the platform's limit; if the report shows it is what you hear, the
++fix is a player that does not live in the page's process, which is a larger piece of work for later. The rest of M12 (the
++audio service only while something plays, a timeout on the wake lock, no service start from `onStop`) stays in M12.
++
++Files: `gradle.properties`, `AndroidManifest.xml`, `MainActivity.kt`, `AppNavigationState.kt`, `VideoPlaybackState.kt`,
++`LeavePolicy.kt` (new), `diag/Probes.kt`, `diag/SystemProbes.kt`, `res/values/strings.xml`, `README.md`, and the tests
++`AppNavigationStateTest.kt`, `VideoPlaybackStateTest.kt`, `LeavePolicyTest.kt` (new), `ProbesTest.kt`,
++`PictureInPictureTransitionTest.kt` (device test).
++
++## What I ran here
++
++- **111 unit tests** pass with the real Kotlin compiler (98 in M03c): 2 for Back, 2 for who may float, 4 for what leaving does,
++  5 for the new log lines and the event counter.
++- Static checks (26 XML files, 303 resource references) and the missing-import check: clean apart from the same false alarms as
++  before (`RegexOption`, `CustomViewCallback`).
++- The before/after compile without the Android SDK, against M03c: no syntax errors; every new message is an Android class
++  this workspace does not have (`PowerManager`, `AudioManager`, `JavascriptInterface`, …) or follows from one. As before, this
++  cannot prove that the Android-bound files compile.
++- I read the whole `MainActivity` diff line by line, and Android 17's page on background audio.
++
++## What only your laptop and phone can confirm
++
++- That the build compiles (new Android calls: `PowerManager.isInteractive`, `AudioManager.isMusicActive`,
++  `activePlaybackConfigurations`, `isStreamMute`, `postDelayed`, `evaluateJavascript`). If a line is rejected, send me the
++  first lines of the error.
++- Whether the sound now survives Home and a locked screen. I could not reproduce your muting here and I do not know its cause;
++  the report will say what the video and Android did.
++- That the page script's additions behave on the real YouTube page.
++
++## Test on the phone
++
++1. Build the **debug** variant and install it over M03c (same version code; your data stays). The title of Logs reads
++   `Diagnostics 1.9.0-m21-debug`.
++2. Open a YouTube video from the browser, sound on, and press **Home**. No floating window should appear. Listen for 20
++   seconds: the sound should go on. Come back: the video is still playing with sound.
++3. Again, but press the **power button** instead of Home, wait 20 seconds, wake the phone.
++4. Press **Back** while a video plays: it should go back one YouTube page, not leave the app and not float. Repeat until you
++   are on the start page; one more Back leaves the app.
++5. Open a downloaded video in the **Offline** tab and press **Home**: the floating window appears and plays. Tap it to come
++   back. Back in the offline player returns to the library.
++6. Play a video, then swipe CleanTube away from the recent apps: the sound stops and the "CleanTube Background Audio"
++   notification disappears.
++7. If the sound stops at any point, even for a second, write down the time. Logs > **Add a note** ("sound stopped at 15:20
++   after Home" or "all fine"), then **Share report** (or **Save to Downloads**), and send me the file.
++
++## What the report should show
++
++- For each Home or power-button test: `leaving the app: …`, `screen stopped: …`, then `audio 2 s after leaving: …` and
++  `page video 2 s after leaving: …` (and the same at 12 s), then the lines for coming back.
++- `picture-in-picture allowed false` for a browser video and `true` for an offline video.
++- `Back pressed: WEB_HISTORY, …` (or `FINISH` on the start page).
++
++## If it fails
++
++- **A compile error**: send me the first lines. To carry on meanwhile, build M03c again.
++- **The sound still stops**: the lines above say which it was. `paused=true` means the page paused it; `muted=true` or
++  `volume=0.00` means the page muted it; `paused=false` with `music playing on the phone: no` means Android silenced the app;
++  no lines at all after `web page process lost` means Android ended the page's process.
++- **Back leaves the app when it should not**: the `Back pressed:` line says which action ran and what the app thought was
++  open.
++- **You want a floating window for browser videos**: tell me. The switch is one line, but I would rather build it on a player
++  of our own than on the page's layout.
++
++## Revert
++
++Install the M03c build (same version code, so it replaces this one), or uninstall "CleanTube debug". Nothing outside this
++folder was touched.
+diff --git a/gradle.properties b/gradle.properties
+index 0c91838..06a6d00 100644
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -2,4 +2,4 @@ android.useAndroidX=true
+ kotlin.code.style=official
+ org.gradle.jvmargs=-Xmx2048m
+ # Changes with every milestone zip; part of the version name
+-cleantube.milestone=m03c
++cleantube.milestone=m21

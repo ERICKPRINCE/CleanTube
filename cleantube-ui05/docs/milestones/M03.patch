@@ -1,0 +1,4224 @@
+diff --git a/README.md b/README.md
+index 67f82e3..ff1a497 100644
+--- a/README.md
++++ b/README.md
+@@ -16,15 +16,33 @@ Then, from this folder (`gradlew.bat` instead of `./gradlew` on Windows):
+ 
+ ```
+ ./gradlew testDebugUnitTest assembleDebug
+-adb install -r app/build/outputs/apk/debug/app-debug.apk
+ ```
+ 
++The APK is `app/build/outputs/apk/debug/app-debug.apk`. To install it, copy it to the phone (USB cable in file-transfer
++mode, a cloud drive, or a chat with yourself), open it from the Files app and allow **Install unknown apps** for that app
++when Android asks. A newer build installs over an older one and keeps its data. Developer options and adb are not needed.
++
+ The first run downloads Gradle 8.10.2 and the dependencies, so it needs the network. In Android Studio, open this
+ folder, wait for the sync, and press Run.
+ 
+ The debug build installs as **CleanTube debug** (`com.example.cleantube.debug`). It sits beside a release build or any
+ older installed copy and has its own sign-in, library and downloads. Its version name carries the milestone, for example
+-`1.9.0-m01-debug`; Settings > Apps shows it.
++`1.9.0-m03-debug`; Settings > Apps shows it, and so does the title of the Diagnostics screen.
++
++## Diagnostics (no adb, no developer options)
++
++Every build records what happens inside the app and can export it as one text file. Tap **Logs** in the bottom bar.
++
++- **Share report** builds the report and opens the share sheet, so the file can go to a chat or a cloud drive.
++- **Save to Downloads** puts the same file in `Downloads/CleanTube/` (Android 10 and later). Attach it from the Files app.
++- **Add a note** writes a sentence of yours into the report at that moment, for example "tapped Save, nothing happened".
++- **Run checks** shows storage, network, battery limits, notifications, WebView and the log store, and logs the result.
++- **Debug tools** (debug build only) are a test crash, a six second freeze and a log flood, to prove the report catches them.
++- The text area shows the newest events; **Copy text** copies what it shows.
++
++The report has the build and device, crashes, freezes of the main thread, why earlier runs of the app ended (Android's
++own exit records), StrictMode warnings (debug build), the checks, the system log lines of this app where the phone allows
++them, and the event log. Cookies, tokens, signed URL parameters, e-mail and IP addresses are removed; video IDs stay.
+ 
+ ## Release build and signing key
+ 
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 0b41f3f..1674fcb 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -26,7 +26,7 @@ android {
+         applicationId = "com.example.cleantube"
+         minSdk = 24
+         targetSdk = 35
+-        // Every milestone build keeps this version code, so adb install -r works in both directions.
++        // Every milestone build keeps this version code, so any build installs over any other without an uninstall.
+         versionCode = 8
+         versionName = "1.9.0-$milestone"
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 24823cc..9d7620a 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -10,6 +10,7 @@
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+ 
+     <application
++        android:name=".CleanTubeApp"
+         android:allowBackup="true"
+         android:label="${appLabel}"
+         android:supportsRtl="true"
+@@ -42,5 +43,16 @@
+                 <action android:name="android.intent.action.DOWNLOAD_COMPLETE" />
+             </intent-filter>
+         </receiver>
++
++        <!-- Lets the share sheet read the diagnostic report. Only the cache folder named in diag_file_paths.xml. -->
++        <provider
++            android:name=".diag.DiagFileProvider"
++            android:authorities="${applicationId}.diagnostics"
++            android:exported="false"
++            android:grantUriPermissions="true">
++            <meta-data
++                android:name="android.support.FILE_PROVIDER_PATHS"
++                android:resource="@xml/diag_file_paths" />
++        </provider>
+     </application>
+ </manifest>
+diff --git a/app/src/main/java/com/example/cleantube/AudioKeepAliveService.kt b/app/src/main/java/com/example/cleantube/AudioKeepAliveService.kt
+index 3506521..fddabf4 100644
+--- a/app/src/main/java/com/example/cleantube/AudioKeepAliveService.kt
++++ b/app/src/main/java/com/example/cleantube/AudioKeepAliveService.kt
+@@ -11,6 +11,7 @@ import android.os.Build
+ import android.os.IBinder
+ import android.os.PowerManager
+ import androidx.core.app.NotificationCompat
++import com.example.cleantube.diag.Diag
+ 
+ class AudioKeepAliveService : Service() {
+     companion object {
+@@ -23,11 +24,14 @@ class AudioKeepAliveService : Service() {
+ 
+     override fun onCreate() {
+         super.onCreate()
++        Diag.i("service", "audio service created")
+         createNotificationChannel()
+     }
+ 
+     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
++        Diag.i("service", "audio service start command action=${intent?.action} startId=$startId flags=$flags")
+         if (intent?.action == ACTION_STOP) {
++            Diag.i("service", "audio service stop requested")
+             stopForeground(STOP_FOREGROUND_REMOVE)
+             stopSelf()
+             return START_NOT_STICKY
+@@ -50,12 +54,14 @@ class AudioKeepAliveService : Service() {
+     override fun onBind(intent: Intent?): IBinder? = null
+ 
+     override fun onDestroy() {
++        val held = audioWakeLock?.isHeld == true
+         audioWakeLock?.let { wakeLock ->
+             if (wakeLock.isHeld) {
+                 wakeLock.release()
+             }
+         }
+         audioWakeLock = null
++        Diag.i("service", "audio service destroyed (wake lock was held: $held)")
+         super.onDestroy()
+     }
+ 
+@@ -69,6 +75,7 @@ class AudioKeepAliveService : Service() {
+             setReferenceCounted(false)
+             acquire()
+         }
++        Diag.i("service", "audio wake lock acquired")
+     }
+ 
+     private fun buildNotification(): Notification {
+diff --git a/app/src/main/java/com/example/cleantube/CleanTubeApp.kt b/app/src/main/java/com/example/cleantube/CleanTubeApp.kt
+new file mode 100644
+index 0000000..abfc139
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/CleanTubeApp.kt
+@@ -0,0 +1,43 @@
++package com.example.cleantube
++
++import android.app.Application
++import android.util.Log
++import com.example.cleantube.diag.Counters
++import com.example.cleantube.diag.Diag
++import com.example.cleantube.diag.DiagRuntime
++import com.example.cleantube.diag.ProcessInfo
++import com.example.cleantube.diag.SystemNames
++
++/**
++ * The application object. It exists to start the diagnostics (event log, crash file, probes) before anything else runs.
++ * Only the main process starts them; a second process, such as LeakCanary's analyser, is left alone.
++ */
++class CleanTubeApp : Application() {
++    override fun onCreate() {
++        super.onCreate()
++        try {
++            if (ProcessInfo.isMain(this)) DiagRuntime.start(this)
++        } catch (t: Throwable) {
++            Log.e("CleanTube", "diagnostics could not start", t)
++        }
++    }
++
++    override fun onTrimMemory(level: Int) {
++        super.onTrimMemory(level)
++        try {
++            val name = SystemNames.trimLevel(level)
++            Counters.inc("memory.trim.$name")
++            Diag.w("memory", "onTrimMemory $name")
++        } catch (_: Throwable) {
++        }
++    }
++
++    override fun onLowMemory() {
++        super.onLowMemory()
++        try {
++            Counters.inc("memory.lowMemory")
++            Diag.w("memory", "onLowMemory")
++        } catch (_: Throwable) {
++        }
++    }
++}
+diff --git a/app/src/main/java/com/example/cleantube/DiagnosticLog.kt b/app/src/main/java/com/example/cleantube/DiagnosticLog.kt
+index 7d0a92c..1c96b0e 100644
+--- a/app/src/main/java/com/example/cleantube/DiagnosticLog.kt
++++ b/app/src/main/java/com/example/cleantube/DiagnosticLog.kt
+@@ -1,52 +1,19 @@
+ package com.example.cleantube
+ 
+ import android.content.Context
+-import android.util.Log
+-import java.io.File
+-import java.text.SimpleDateFormat
+-import java.util.Date
+-import java.util.Locale
++import com.example.cleantube.diag.Diag
+ 
++/**
++ * The old logging entry point, kept so the existing call sites still compile. Everything now goes to the capped, redacted
++ * event log in the diag package; the Context argument is no longer needed.
++ */
+ object DiagnosticLog {
+-    private const val tag = "CleanTube"
+-    private const val fileName = "cleantube-diagnostics.log"
+-    private val lock = Any()
++    @Suppress("UNUSED_PARAMETER")
++    fun info(context: Context, message: String) = Diag.i("app", message)
+ 
+-    fun info(context: Context, message: String) = write(context, Log.INFO, "INFO", message, null)
++    @Suppress("UNUSED_PARAMETER")
++    fun error(context: Context, message: String, error: Throwable? = null) = Diag.e("app", message, error)
+ 
+-    fun error(context: Context, message: String, error: Throwable? = null) =
+-        write(context, Log.ERROR, "ERROR", message, error)
+-
+-    fun file(context: Context): File =
+-        File(context.getExternalFilesDir(null) ?: context.filesDir, fileName)
+-
+-    fun read(context: Context): String =
+-        synchronized(lock) {
+-            file(context).takeIf(File::exists)?.readText().orEmpty()
+-        }
+-
+-    private fun write(
+-        context: Context,
+-        priority: Int,
+-        level: String,
+-        message: String,
+-        error: Throwable?
+-    ) {
+-        val suffix = error?.let { " | ${it.javaClass.simpleName}: ${it.message}" }.orEmpty()
+-        val line = "${timestamp()} [$level] $message$suffix"
+-        Log.println(priority, tag, line)
+-        synchronized(lock) {
+-            runCatching {
+-                file(context).apply {
+-                    parentFile?.mkdirs()
+-                    appendText("$line\n")
+-                }
+-            }.onFailure {
+-                Log.e(tag, "Unable to write diagnostics file", it)
+-            }
+-        }
+-    }
+-
+-    private fun timestamp(): String =
+-        SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
++    @Suppress("UNUSED_PARAMETER")
++    fun read(context: Context): String = Diag.readAll()
+ }
+diff --git a/app/src/main/java/com/example/cleantube/MainActivity.kt b/app/src/main/java/com/example/cleantube/MainActivity.kt
+index 272fbf6..3609ce3 100644
+--- a/app/src/main/java/com/example/cleantube/MainActivity.kt
++++ b/app/src/main/java/com/example/cleantube/MainActivity.kt
+@@ -19,6 +19,7 @@ import android.util.Rational
+ import android.view.View
+ import android.view.ViewGroup
+ import android.view.WindowManager
++import android.webkit.ConsoleMessage
+ import android.webkit.JavascriptInterface
+ import android.webkit.CookieManager
+ import android.webkit.WebChromeClient
+@@ -47,6 +48,8 @@ import androidx.lifecycle.lifecycleScope
+ import androidx.lifecycle.Lifecycle
+ import androidx.lifecycle.repeatOnLifecycle
+ import androidx.media3.common.Player
++import com.example.cleantube.diag.DiagnosticsDialog
++import com.example.cleantube.diag.WebDiag
+ import kotlinx.coroutines.launch
+ import java.io.ByteArrayInputStream
+ 
+@@ -154,6 +157,7 @@ class MainActivity : AppCompatActivity() {
+         webView.webViewClient = object : WebViewClient() {
+             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                 super.onPageStarted(view, url, favicon)
++                WebDiag.page("started", url)
+                 playbackState.browserPlaying = false
+                 webVideoBounds = null
+                 webVideoAspectRatio = 16f / 9f
+@@ -164,12 +168,14 @@ class MainActivity : AppCompatActivity() {
+ 
+             override fun onPageFinished(view: WebView, url: String) {
+                 super.onPageFinished(view, url)
++                WebDiag.page("finished", url)
+                 updateCurrentPage(url)
+                 view.evaluateJavascript(CLEANUP_SCRIPT, null)
+             }
+ 
+             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+                 super.doUpdateVisitedHistory(view, url, isReload)
++                if (url != null && url != currentPageUrl) WebDiag.page("navigated", url)
+                 updateCurrentPage(url.orEmpty())
+             }
+ 
+@@ -179,10 +185,7 @@ class MainActivity : AppCompatActivity() {
+                 error: android.webkit.WebResourceError
+             ) {
+                 super.onReceivedError(view, request, error)
+-                DiagnosticLog.error(
+-                    this@MainActivity,
+-                    "WebView error ${error.errorCode}: ${error.description} url=${request.url}"
+-                )
++                WebDiag.loadError(error.errorCode, error.description?.toString(), request.url.toString(), request.isForMainFrame)
+                 if (
+                     request.isForMainFrame && !isOnline() &&
+                     AppNavigationState.shouldOpenOfflineLibraryOnNetworkLoss(
+@@ -194,6 +197,15 @@ class MainActivity : AppCompatActivity() {
+                 ) showOfflineLibrary()
+             }
+ 
++            override fun onReceivedHttpError(
++                view: WebView,
++                request: WebResourceRequest,
++                errorResponse: WebResourceResponse
++            ) {
++                super.onReceivedHttpError(view, request, errorResponse)
++                WebDiag.httpError(errorResponse.statusCode, request.method, request.url.toString(), request.isForMainFrame)
++            }
++
+             override fun shouldInterceptRequest(
+                 view: WebView,
+                 request: WebResourceRequest
+@@ -225,6 +237,16 @@ class MainActivity : AppCompatActivity() {
+             }
+         }
+         webView.webChromeClient = object : WebChromeClient() {
++            override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
++                WebDiag.console(
++                    consoleMessage.messageLevel().name,
++                    consoleMessage.message(),
++                    consoleMessage.sourceId(),
++                    consoleMessage.lineNumber()
++                )
++                return super.onConsoleMessage(consoleMessage)
++            }
++
+             override fun onShowCustomView(view: View, callback: CustomViewCallback) {
+                 if (customView != null) {
+                     callback.onCustomViewHidden()
+@@ -512,26 +534,7 @@ class MainActivity : AppCompatActivity() {
+     }
+ 
+     private fun showDiagnostics() {
+-        val content = android.widget.TextView(this).apply {
+-            text = DiagnosticLog.read(this@MainActivity).ifBlank { "No diagnostics recorded yet." }
+-            setTextIsSelectable(true)
+-            setPadding(24, 16, 24, 16)
+-            typeface = android.graphics.Typeface.MONOSPACE
+-            textSize = 12f
+-        }
+-        val scroll = android.widget.ScrollView(this).apply { addView(content) }
+-        android.app.AlertDialog.Builder(this)
+-            .setTitle("CleanTube diagnostics")
+-            .setView(scroll)
+-            .setPositiveButton("Close", null)
+-            .setNeutralButton("Copy") { _, _ ->
+-                val clipboard = getSystemService(android.content.ClipboardManager::class.java)
+-                clipboard.setPrimaryClip(
+-                    android.content.ClipData.newPlainText("CleanTube diagnostics", content.text)
+-                )
+-                Toast.makeText(this, "Diagnostics copied", Toast.LENGTH_SHORT).show()
+-            }
+-            .show()
++        DiagnosticsDialog.show(this)
+     }
+ 
+     private fun updateCurrentPage(url: String) {
+diff --git a/app/src/main/java/com/example/cleantube/OfflineDownloadService.kt b/app/src/main/java/com/example/cleantube/OfflineDownloadService.kt
+index d9d3a5f..1ef52b3 100644
+--- a/app/src/main/java/com/example/cleantube/OfflineDownloadService.kt
++++ b/app/src/main/java/com/example/cleantube/OfflineDownloadService.kt
+@@ -12,6 +12,7 @@ import android.os.IBinder
+ import android.os.SystemClock
+ import androidx.core.app.NotificationCompat
+ import androidx.core.app.ServiceCompat
++import com.example.cleantube.diag.Diag
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.Job
+@@ -35,6 +36,7 @@ class OfflineDownloadService : Service() {
+ 
+     override fun onCreate() {
+         super.onCreate()
++        Diag.i("service", "download service created")
+         repository = OfflineRepository.getInstance(this)
+         createNotificationChannel()
+         serviceScope.launch {
+@@ -46,6 +48,11 @@ class OfflineDownloadService : Service() {
+     }
+ 
+     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
++        Diag.i(
++            "service",
++            "download service start command action=${intent?.action} item=${intent?.getStringExtra(EXTRA_ITEM_ID)} " +
++                "startId=$startId queued=${queue.size} active=$activeItemId"
++        )
+         startForegroundNow(buildNotification())
+         val action = intent?.action
+         val itemId = intent?.getStringExtra(EXTRA_ITEM_ID)
+@@ -86,11 +93,13 @@ class OfflineDownloadService : Service() {
+     override fun onBind(intent: Intent?): IBinder? = null
+ 
+     override fun onDestroy() {
++        Diag.i("service", "download service destroyed (active=$activeItemId, queued=${queue.size})")
+         serviceScope.cancel()
+         super.onDestroy()
+     }
+ 
+     override fun onTimeout(startId: Int, fgsType: Int) {
++        Diag.w("service", "download service timed out (startId=$startId, fgsType=$fgsType, active=$activeItemId): pausing it")
+         activeItemId?.let(repository::pauseDownload)
+         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_DETACH)
+         stopSelf(startId)
+diff --git a/app/src/main/java/com/example/cleantube/diag/CrashFormat.kt b/app/src/main/java/com/example/cleantube/diag/CrashFormat.kt
+new file mode 100644
+index 0000000..74fd766
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/diag/CrashFormat.kt
+@@ -0,0 +1,116 @@
++package com.example.cleantube.diag
++
++import java.io.File
++import java.util.IdentityHashMap
++
++/** Stack traces as text, with a cap on frames and causes and protection against cause cycles. */
++object CrashFormat {
++    fun stackText(error: Throwable, maxFrames: Int = 30, maxCauses: Int = 6): String {
++        val out = StringBuilder()
++        val seen = IdentityHashMap<Throwable, Boolean>()
++        var current: Throwable? = error
++        var depth = 0
++        while (current != null && depth <= maxCauses && seen.put(current, true) == null) {
++            if (depth > 0) out.append("Caused by: ")
++            out.append(current.javaClass.name)
++            val message = try {
++                current.message
++            } catch (_: Throwable) {
++                null
++            }
++            if (message != null) out.append(": ").append(message)
++            out.append('\n')
++            val frames = current.stackTrace
++            val shown = minOf(frames.size, maxFrames)
++            for (i in 0 until shown) out.append("    at ").append(frames[i].toString()).append('\n')
++            if (frames.size > shown) out.append("    ... ").append(frames.size - shown).append(" more\n")
++            current = current.cause
++            depth++
++        }
++        return out.toString().trimEnd()
++    }
++}
++
++/** Crash files, one per crash, newest kept: `crash-<epoch millis>.txt`. */
++class CrashStore(private val dir: File, private val keep: Int = 5) {
++    /** Returns the file, or null when the disk refused; never throws. */
++    fun write(epochMs: Long, text: String): File? = try {
++        dir.mkdirs()
++        val file = File(dir, "crash-$epochMs.txt")
++        file.writeText(text, Charsets.UTF_8)
++        files().drop(keep).forEach { it.delete() }
++        file
++    } catch (_: Throwable) {
++        null
++    }
++
++    /** Newest first. */
++    fun files(): List<File> =
++        (dir.listFiles() ?: emptyArray<File>())
++            .filter { it.name.startsWith("crash-") && it.name.endsWith(".txt") }
++            .sortedByDescending { epochOf(it) }
++
++    fun epochOf(file: File): Long =
++        file.name.removePrefix("crash-").removeSuffix(".txt").toLongOrNull() ?: 0L
++
++    fun count(): Int = files().size
++
++    /** (epoch, text) for the newest [max] crashes, each text cut to [maxChars]. */
++    fun readRecent(max: Int, maxChars: Int): List<Pair<Long, String>> =
++        files().take(max).map { file ->
++            val text = try {
++                file.readText(Charsets.UTF_8)
++            } catch (t: Throwable) {
++                "(could not read ${file.name}: ${t.javaClass.simpleName})"
++            }
++            epochOf(file) to (if (text.length > maxChars) text.substring(0, maxChars) + "\n...(cut)" else text)
++        }
++}
++
++/**
++ * Installed as the default uncaught-exception handler. It writes the crash to a file first, then hands the exception to
++ * the handler that was there before, so Android still shows its crash dialog and ends the process. Whatever goes wrong
++ * inside this class is swallowed: a diagnostic must never make a crash worse.
++ */
++class CrashHandler(
++    private val store: CrashStore,
++    private val previous: Thread.UncaughtExceptionHandler?,
++    private val header: () -> String,
++    private val recentLines: () -> List<String>,
++    private val redact: (String) -> String,
++    private val clock: () -> Long,
++    private val formatTime: (Long) -> String,
++    private val flushLog: (Long) -> Unit,
++    private val logLine: (String, Throwable) -> Unit
++) : Thread.UncaughtExceptionHandler {
++    @Volatile
++    private var handling = false
++
++    override fun uncaughtException(thread: Thread, error: Throwable) {
++        if (!handling) {
++            handling = true
++            try {
++                val now = clock()
++                val text = buildString {
++                    append("CleanTube crash\n")
++                    append("Time: ").append(formatTime(now)).append('\n')
++                    append("Thread: ").append(thread.name).append('\n')
++                    append(try { header() } catch (_: Throwable) { "" })
++                    append("\nException:\n")
++                    append(CrashFormat.stackText(error))
++                    append("\n\nLast events before the crash:\n")
++                    val lines = try { recentLines() } catch (_: Throwable) { emptyList() }
++                    for (line in lines.takeLast(60)) append(line).append('\n')
++                }
++                store.write(now, redact(text))
++                logLine("Uncaught exception on thread ${thread.name}", error)
++                flushLog(500)
++            } catch (_: Throwable) {
++            }
++        }
++        try {
++            previous?.uncaughtException(thread, error)
++        } catch (_: Throwable) {
++        }
++    }
++}
+diff --git a/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt b/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt
+new file mode 100644
+index 0000000..6ff218e
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt
+@@ -0,0 +1,163 @@
++package com.example.cleantube.diag
++
++import android.os.Build
++import android.os.Handler
++import android.os.Looper
++import android.util.Log
++import java.util.UUID
++
++/**
++ * The checks and debug tools every build has. Later milestones add their own with [DiagRegistry.addCheck] and
++ * [DiagRegistry.addTool]; they show up in Logs without any change here.
++ *
++ * Checks only read; they exist in release builds too. Tools crash or flood on purpose, so they are registered in debug builds only.
++ */
++object DiagBuiltins {
++    private const val GB = 1024L * 1024L * 1024L
++    private const val MB = 1024L * 1024L
++
++    fun register() {
++        DiagRegistry.addCheck(DiagCheck("storage", "Storage") { storage() })
++        DiagRegistry.addCheck(DiagCheck("network", "Network") { network() })
++        DiagRegistry.addCheck(DiagCheck("battery", "Battery and background limits") { battery() })
++        DiagRegistry.addCheck(DiagCheck("notifications", "Notifications") { notifications() })
++        DiagRegistry.addCheck(DiagCheck("webview", "WebView") { webView() })
++        DiagRegistry.addCheck(DiagCheck("diagnostics", "Diagnostics store") { store() })
++        DiagRegistry.addCheck(DiagCheck("systemlog", "System log access") { systemLog() })
++
++        if (DiagRuntime.debuggable) {
++            DiagRegistry.addTool(
++                DiagTool(
++                    "crash",
++                    "Test crash (the app closes)",
++                    "Throws an exception on the main thread. After you reopen the app, Crashes in the report starts with it."
++                ) { testCrash() }
++            )
++            DiagRegistry.addTool(
++                DiagTool(
++                    "freeze",
++                    "Freeze the UI for 6 seconds",
++                    "Blocks the main thread. Do not touch the screen until it ends; the report then lists the freeze and the line that blocked."
++                ) { freeze() }
++            )
++            DiagRegistry.addTool(
++                DiagTool(
++                    "flood",
++                    "Write 5,000 log lines",
++                    "Fills the event log past its cap to prove it rotates instead of growing."
++                ) { flood() }
++            )
++        }
++    }
++
++    private fun context() = DiagRuntime.appContext()
++
++    // ---- checks ------------------------------------------------------------------------------------------------
++
++    private fun storage(): CheckResult {
++        val space = DiagInfo.internalSpace(context())
++        val text = "${Sizes.human(space.freeBytes)} free of ${Sizes.human(space.totalBytes)}"
++        return when {
++            space.freeBytes < 300 * MB -> CheckResult(CheckStatus.FAIL, "$text: downloads will fail")
++            space.freeBytes < GB -> CheckResult(CheckStatus.WARN, "$text: low for video downloads")
++            else -> CheckResult(CheckStatus.OK, text)
++        }
++    }
++
++    private fun network(): CheckResult {
++        val n = DiagInfo.networkState(context())
++        val dataSaver = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) DiagInfo.dataSaver(context()) else 1
++        return when {
++            !n.connected -> CheckResult(CheckStatus.WARN, "not connected")
++            !n.validated -> CheckResult(CheckStatus.WARN, "${n.kind} is connected but Android has not confirmed internet access (sign-in page?)")
++            dataSaver == 3 -> CheckResult(CheckStatus.WARN, "${n.kind}, but Data Saver restricts this app in the background")
++            else -> CheckResult(CheckStatus.OK, "${n.kind}, validated, metered ${n.metered}, VPN ${n.vpn}")
++        }
++    }
++
++    private fun battery(): CheckResult {
++        val ctx = context()
++        val problems = ArrayList<String>()
++        var failed = false
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
++            if (DiagInfo.backgroundRestricted(ctx)) {
++                problems.add("background use is restricted for this app")
++                failed = true
++            }
++            val bucket = DiagInfo.standbyBucket(ctx)
++            if (bucket >= 45) {
++                problems.add("standby bucket ${SystemNames.standbyBucket(bucket)}")
++                failed = true
++            } else if (bucket >= 40) {
++                problems.add("standby bucket ${SystemNames.standbyBucket(bucket)}")
++            }
++        }
++        if (DiagInfo.powerSaveOn(ctx)) problems.add("power saver is on")
++        if (DiagInfo.ignoringBatteryOptimisation(ctx) == false) problems.add("this app is not exempt from battery optimisation")
++        return when {
++            failed -> CheckResult(CheckStatus.FAIL, problems.joinToString("; "))
++            problems.isNotEmpty() -> CheckResult(CheckStatus.WARN, problems.joinToString("; "))
++            else -> CheckResult(CheckStatus.OK, "no limits found")
++        }
++    }
++
++    private fun notifications(): CheckResult {
++        val s = DiagInfo.notificationState(context())
++        return when {
++            !s.enabled -> CheckResult(CheckStatus.WARN, "notifications are off: download and playback controls will not show")
++            s.permissionGranted == false -> CheckResult(CheckStatus.WARN, "the notification permission is not granted")
++            s.blockedChannels.isNotEmpty() -> CheckResult(CheckStatus.WARN, "blocked channels: ${s.blockedChannels.joinToString()}")
++            else -> CheckResult(CheckStatus.OK, "enabled; channels: ${s.channels}")
++        }
++    }
++
++    private fun webView(): CheckResult {
++        val version = DiagInfo.webViewVersion()
++        return if (version == null) CheckResult(CheckStatus.WARN, "version unknown on this Android version") else CheckResult(CheckStatus.OK, version)
++    }
++
++    private fun store(): CheckResult {
++        val s = Diag.stats() ?: return CheckResult(CheckStatus.FAIL, "the event log did not start")
++        val text = "event log ${Sizes.human(s.bytesOnDisk)}, ${s.linesWritten} lines written, ${s.linesDropped} dropped, " +
++            "${s.writeFailures} write failures, ${s.internalErrors} internal errors"
++        return if (s.writeFailures > 0 || s.internalErrors > 0) CheckResult(CheckStatus.WARN, text) else CheckResult(CheckStatus.OK, text)
++    }
++
++    /** Writes one line to the system log and looks for it again: proves whether the System log tail in the report works. */
++    private fun systemLog(): CheckResult {
++        val marker = "probe-" + UUID.randomUUID().toString().substring(0, 8)
++        Log.i("CleanTubeProbe", marker)
++        val result = LogcatReader.read(300, 3000)
++        return when {
++            !result.ok -> CheckResult(CheckStatus.WARN, "this phone does not let the app read the system log (${result.note}); the report goes without it")
++            LogcatTail.containsMarker(result.lines, marker) -> CheckResult(CheckStatus.OK, "readable (${result.lines.size} lines)")
++            else -> CheckResult(CheckStatus.WARN, "the system log is readable but did not show this app's newest line")
++        }
++    }
++
++    // ---- debug tools -------------------------------------------------------------------------------------------
++
++    private fun testCrash(): String {
++        Diag.w("tool", "Test crash requested from Logs")
++        Handler(Looper.getMainLooper()).postDelayed({
++            throw IllegalStateException("Test crash from Logs > Debug tools")
++        }, 300)
++        return "The app will close in a moment. Reopen it, then open Logs and share the report."
++    }
++
++    private fun freeze(): String {
++        Diag.w("tool", "Freeze requested from Logs: blocking the main thread for 6 s")
++        // Starts after a short delay so the screen can first show what is about to happen.
++        Handler(Looper.getMainLooper()).postDelayed({ Thread.sleep(6000) }, 400)
++        return "The screen will not respond for 6 seconds. Wait, then open Logs and share the report."
++    }
++
++    private fun flood(): String {
++        val padding = "x".repeat(80)
++        for (i in 1..5000) Diag.d("flood", "line $i $padding")
++        Diag.flush(5000)
++        val s = Diag.stats() ?: return "Wrote 5,000 lines."
++        return "Wrote 5,000 lines. The log on disk is ${Sizes.human(s.bytesOnDisk)} in ${s.filesOnDisk} file(s); " +
++            "its cap is 512 KB. Dropped lines: ${s.linesDropped}."
++    }
++}
+diff --git a/app/src/main/java/com/example/cleantube/diag/DiagFileProvider.kt b/app/src/main/java/com/example/cleantube/diag/DiagFileProvider.kt
+new file mode 100644
+index 0000000..ef291d3
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/diag/DiagFileProvider.kt
+@@ -0,0 +1,9 @@
++package com.example.cleantube.diag
++
++import androidx.core.content.FileProvider
++
++/**
++ * Hands the shared report to the share sheet. It is a subclass, not the stock FileProvider, so a library that declares its own
++ * FileProvider can never collide with it when the manifests are merged.
++ */
++class DiagFileProvider : FileProvider()
+diff --git a/app/src/main/java/com/example/cleantube/diag/DiagInfo.kt b/app/src/main/java/com/example/cleantube/diag/DiagInfo.kt
+new file mode 100644
+index 0000000..06324cd
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/diag/DiagInfo.kt
+@@ -0,0 +1,282 @@
++package com.example.cleantube.diag
++
++import android.Manifest
++import android.app.ActivityManager
++import android.app.NotificationManager
++import android.app.usage.UsageStatsManager
++import android.content.Context
++import android.content.pm.PackageInfo
++import android.content.pm.PackageManager
++import android.net.ConnectivityManager
++import android.net.NetworkCapabilities
++import android.os.BatteryManager
++import android.os.Build
++import android.os.Debug
++import android.os.Environment
++import android.os.PowerManager
++import android.os.StatFs
++import android.webkit.WebView
++import androidx.annotation.RequiresApi
++import androidx.core.app.NotificationManagerCompat
++import androidx.core.content.ContextCompat
++import java.io.File
++import java.time.ZoneId
++import java.time.ZonedDateTime
++import java.util.Locale
++
++/**
++ * Reads the facts that go into the header of a report: the build, the phone, storage, memory, network and the settings that
++ * decide whether Android lets the app run in the background. Each reading is independent and wrapped, so a phone that refuses
++ * one answer still gives the others ("(unavailable: SecurityException)").
++ */
++object DiagInfo {
++    private class Lines {
++        val text = StringBuilder()
++
++        fun put(name: String, block: () -> Any?) {
++            val value = try {
++                block()?.toString() ?: "n/a"
++            } catch (t: Throwable) {
++                "(unavailable: ${t.javaClass.simpleName})"
++            }
++            text.append(name).append(": ").append(value).append('\n')
++        }
++    }
++
++    // ---- build -------------------------------------------------------------------------------------------------
++
++    @Suppress("DEPRECATION")
++    private fun packageInfo(context: Context): PackageInfo =
++        context.packageManager.getPackageInfo(context.packageName, 0)
++
++    fun versionName(context: Context): String =
++        try {
++            packageInfo(context).versionName ?: "?"
++        } catch (_: Throwable) {
++            "?"
++        }
++
++    @Suppress("DEPRECATION")
++    private fun versionCode(info: PackageInfo): Long =
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else info.versionCode.toLong()
++
++    fun isDebuggable(): Boolean = DiagRuntime.debuggable
++
++    /** The few lines at the top of a crash file: short, and cheap enough to build while the app is dying. */
++    fun shortHeader(context: Context): String {
++        val l = Lines()
++        l.put("App") { "${context.packageName} ${versionName(context)}" }
++        l.put("Process") { "pid ${android.os.Process.myPid()}, up ${duration(ProcessInfo.uptimeMs())}" }
++        l.put("Device") { "${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})" }
++        return l.text.toString()
++    }
++
++    fun buildAndDevice(context: Context): String {
++        val l = Lines()
++        val formatter = DiagRuntime.formatter
++        l.put("App") {
++            val info = packageInfo(context)
++            "${context.packageName} ${info.versionName} (code ${versionCode(info)})"
++        }
++        l.put("Build type") { if (isDebuggable()) "debug (debuggable)" else "release" }
++        l.put("Installed") {
++            val info = packageInfo(context)
++            "first ${formatter.time(info.firstInstallTime)}, last update ${formatter.time(info.lastUpdateTime)}"
++        }
++        l.put("Process") {
++            val app = context.applicationContext as android.app.Application
++            "pid ${android.os.Process.myPid()}, ${ProcessInfo.name(app)}, up ${duration(ProcessInfo.uptimeMs())}"
++        }
++        l.put("Device") { "${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE}, ${Build.BRAND})" }
++        l.put("Android") {
++            "${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}), security patch ${Build.VERSION.SECURITY_PATCH}, build ${Build.DISPLAY}"
++        }
++        l.put("ABIs") { Build.SUPPORTED_ABIS.joinToString(", ") }
++        l.put("Locale and time zone") {
++            "${Locale.getDefault()}, ${ZoneId.systemDefault()} (UTC${ZonedDateTime.now().offset})"
++        }
++        l.put("Screen") {
++            val m = context.resources.displayMetrics
++            "${m.widthPixels}x${m.heightPixels} px, density ${m.density}"
++        }
++        l.put("Picture-in-picture") { context.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) }
++        l.put("WebView") { webViewVersion() }
++        return l.text.toString()
++    }
++
++    /** `package version` of the installed WebView, or null before Android 8 or when none is installed. */
++    fun webViewVersion(): String? {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
++        val info = WebView.getCurrentWebViewPackage() ?: return null
++        return "${info.packageName} ${info.versionName}"
++    }
++
++    // ---- storage and memory ------------------------------------------------------------------------------------
++
++    class Space(val freeBytes: Long, val totalBytes: Long)
++
++    fun internalSpace(context: Context): Space {
++        val stat = StatFs(context.filesDir.absolutePath)
++        return Space(stat.availableBytes, stat.totalBytes)
++    }
++
++    fun storageAndMemory(context: Context): String {
++        val l = Lines()
++        l.put("Internal storage") {
++            val s = internalSpace(context)
++            "${Sizes.human(s.freeBytes)} free of ${Sizes.human(s.totalBytes)}"
++        }
++        l.put("Offline library folder") {
++            val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_MOVIES), "CleanTubeDownloads")
++            val files = dir.listFiles() ?: emptyArray<File>()
++            val library = File(dir, "offline-items.json")
++            "${files.size} files, ${Sizes.human(files.sumOf { it.length() })}; library file " +
++                (if (library.exists()) Sizes.human(library.length()) else "missing")
++        }
++        l.put("Diagnostics files") {
++            val s = Diag.stats()
++            if (s == null) "not started" else
++                "event log ${Sizes.human(s.bytesOnDisk)} in ${s.filesOnDisk} file(s), ${DiagRuntime.crashStore.count()} crash file(s)"
++        }
++        l.put("Device memory") {
++            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
++            val info = ActivityManager.MemoryInfo()
++            am.getMemoryInfo(info)
++            "${Sizes.human(info.availMem)} available of ${Sizes.human(info.totalMem)}, " +
++                "low-memory flag ${info.lowMemory}, threshold ${Sizes.human(info.threshold)}, " +
++                "low-RAM device ${am.isLowRamDevice}, heap class ${am.memoryClass} MB (large ${am.largeMemoryClass} MB)"
++        }
++        l.put("App memory") {
++            val rt = Runtime.getRuntime()
++            "Java heap ${Sizes.human(rt.totalMemory() - rt.freeMemory())} used of ${Sizes.human(rt.maxMemory())}, " +
++                "native heap ${Sizes.human(Debug.getNativeHeapAllocatedSize())}"
++        }
++        return l.text.toString()
++    }
++
++    // ---- network and power -------------------------------------------------------------------------------------
++
++    fun networkAndPower(context: Context): String {
++        val l = Lines()
++        l.put("Network") { network(context) }
++        l.put("Data Saver") {
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) SystemNames.dataSaver(dataSaver(context)) else "n/a"
++        }
++        l.put("Battery") {
++            val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
++            "${bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)}%, charging ${bm.isCharging}"
++        }
++        l.put("Battery optimisation") {
++            when (ignoringBatteryOptimisation(context)) {
++                true -> "this app is exempt"
++                false -> "this app is NOT exempt (Android may limit it in the background)"
++                null -> "n/a"
++            }
++        }
++        l.put("Power saver") { powerManager(context).isPowerSaveMode }
++        l.put("Doze (device idle)") { powerManager(context).isDeviceIdleMode }
++        l.put("App standby bucket") {
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) SystemNames.standbyBucket(standbyBucket(context)) else "n/a"
++        }
++        l.put("Background restricted") {
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) backgroundRestricted(context) else "n/a"
++        }
++        l.put("Notifications") { notifications(context) }
++        return l.text.toString()
++    }
++
++    class NetworkState(
++        val connected: Boolean,
++        val kind: String,
++        val validated: Boolean,
++        val metered: Boolean,
++        val vpn: Boolean
++    )
++
++    fun networkState(context: Context): NetworkState {
++        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
++        val net = cm.activeNetwork ?: return NetworkState(false, "none", false, false, false)
++        val caps = cm.getNetworkCapabilities(net) ?: return NetworkState(false, "none", false, false, false)
++        val kind = when {
++            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
++            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "mobile data"
++            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
++            caps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH) -> "Bluetooth"
++            else -> "other"
++        }
++        return NetworkState(
++            connected = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
++            kind = kind,
++            validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
++            metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
++            vpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
++        )
++    }
++
++    private fun network(context: Context): String {
++        val n = networkState(context)
++        if (!n.connected) return "not connected"
++        return "${n.kind}, internet validated ${n.validated}, metered ${n.metered}, VPN ${n.vpn}"
++    }
++
++    fun dataSaver(context: Context): Int {
++        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
++        return cm.restrictBackgroundStatus
++    }
++
++    private fun powerManager(context: Context): PowerManager =
++        context.getSystemService(Context.POWER_SERVICE) as PowerManager
++
++    fun ignoringBatteryOptimisation(context: Context): Boolean? =
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) powerManager(context).isIgnoringBatteryOptimizations(context.packageName) else null
++
++    fun powerSaveOn(context: Context): Boolean = powerManager(context).isPowerSaveMode
++
++    @RequiresApi(Build.VERSION_CODES.P)
++    fun standbyBucket(context: Context): Int {
++        val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
++        return usm.appStandbyBucket
++    }
++
++    @RequiresApi(Build.VERSION_CODES.P)
++    fun backgroundRestricted(context: Context): Boolean {
++        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
++        return am.isBackgroundRestricted
++    }
++
++    class NotificationState(val enabled: Boolean, val permissionGranted: Boolean?, val blockedChannels: List<String>, val channels: String)
++
++    fun notificationState(context: Context): NotificationState {
++        val enabled = NotificationManagerCompat.from(context).areNotificationsEnabled()
++        val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
++        } else {
++            null
++        }
++        val blocked = ArrayList<String>()
++        var summary = "none created yet"
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
++            val channels = nm.notificationChannels
++            if (channels.isNotEmpty()) {
++                summary = channels.joinToString(", ") { "${it.id}=${SystemNames.notificationImportance(it.importance)}" }
++            }
++            for (channel in channels) if (channel.importance == NotificationManager.IMPORTANCE_NONE) blocked.add(channel.id)
++        }
++        return NotificationState(enabled, permission, blocked, summary)
++    }
++
++    private fun notifications(context: Context): String {
++        val s = notificationState(context)
++        return "enabled ${s.enabled}, permission ${s.permissionGranted ?: "n/a"}, channels: ${s.channels}"
++    }
++
++    fun duration(ms: Long): String {
++        val seconds = ms / 1000
++        return when {
++            seconds < 60 -> "${seconds}s"
++            seconds < 3600 -> "${seconds / 60}m ${seconds % 60}s"
++            else -> "${seconds / 3600}h ${(seconds % 3600) / 60}m"
++        }
++    }
++}
+diff --git a/app/src/main/java/com/example/cleantube/diag/DiagLogger.kt b/app/src/main/java/com/example/cleantube/diag/DiagLogger.kt
+new file mode 100644
+index 0000000..2c61b54
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/diag/DiagLogger.kt
+@@ -0,0 +1,212 @@
++package com.example.cleantube.diag
++
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.LinkedBlockingQueue
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicLong
++
++/**
++ * The event logger. A call to [log] formats and redacts the line on the calling thread (a few microseconds), keeps it in a
++ * small in-memory ring and queues it; a daemon thread writes the queue to the [RotatingLog]. Nothing here touches the
++ * disk on the caller's thread, so logging from the main thread does not trip StrictMode, and nothing here throws.
++ */
++class DiagLogger(
++    private val log: RotatingLog?,
++    private val formatter: LineFormatter,
++    private val redact: (String) -> String = Redactor::redact,
++    private val clock: () -> Long = System::currentTimeMillis,
++    private val mirror: ((Level, String, String) -> Unit)? = null,
++    private val ringCapacity: Int = 400,
++    queueCapacity: Int = 10_000,
++    threadName: String = "diag-writer"
++) {
++    private sealed class Entry {
++        class Line(val text: String) : Entry()
++        class Flush(val latch: CountDownLatch) : Entry()
++    }
++
++    private val queue = LinkedBlockingQueue<Entry>(queueCapacity)
++    private val ring = ArrayDeque<String>()
++    private val ringLock = Any()
++    private val dropped = AtomicLong(0)
++    private val written = AtomicLong(0)
++    private val internalErrors = AtomicLong(0)
++
++    @Volatile
++    private var stopped = false
++    private val writer = Thread({ drain() }, threadName).apply {
++        isDaemon = true
++        start()
++    }
++
++    fun log(level: Level, tag: String, message: String, error: Throwable? = null) {
++        logAt(clock(), Thread.currentThread().name, level, tag, message, error)
++    }
++
++    fun logAt(epochMs: Long, thread: String, level: Level, tag: String, message: String, error: Throwable?) {
++        try {
++            val text = if (error == null) message else message + "\n" + CrashFormat.stackText(error, 12, 4)
++            val safe = redact(text)
++            val line = formatter.format(epochMs, level, thread, tag, safe)
++            synchronized(ringLock) {
++                ring.addLast(line)
++                while (ring.size > ringCapacity) ring.removeFirst()
++            }
++            try {
++                mirror?.invoke(level, tag, safe)
++            } catch (_: Throwable) {
++                internalErrors.incrementAndGet()
++            }
++            if (!queue.offer(Entry.Line(line))) dropped.incrementAndGet()
++        } catch (_: Throwable) {
++            internalErrors.incrementAndGet()
++        }
++    }
++
++    /** The newest [count] formatted lines since this logger started, from memory. */
++    fun recent(count: Int): List<String> = synchronized(ringLock) { ring.toList().takeLast(count) }
++
++    /** Waits until everything queued so far is on disk; false when that took longer than [timeoutMs]. */
++    fun flush(timeoutMs: Long): Boolean {
++        if (log == null) return true
++        return try {
++            val latch = CountDownLatch(1)
++            if (!queue.offer(Entry.Flush(latch), timeoutMs, TimeUnit.MILLISECONDS)) false
++            else latch.await(timeoutMs, TimeUnit.MILLISECONDS)
++        } catch (_: Throwable) {
++            false
++        }
++    }
++
++    /** Everything on disk (previous file, then current), after a flush. */
++    fun readAll(): String {
++        flush(1000)
++        return log?.readAll().orEmpty()
++    }
++
++    fun stats(): Stats = Stats(
++        linesWritten = written.get(),
++        linesDropped = dropped.get(),
++        internalErrors = internalErrors.get(),
++        writeFailures = log?.failures ?: 0,
++        bytesOnDisk = log?.totalBytes() ?: 0L,
++        filesOnDisk = log?.fileCount() ?: 0
++    )
++
++    data class Stats(
++        val linesWritten: Long,
++        val linesDropped: Long,
++        val internalErrors: Long,
++        val writeFailures: Int,
++        val bytesOnDisk: Long,
++        val filesOnDisk: Int
++    )
++
++    fun shutdown() {
++        stopped = true
++        writer.interrupt()
++    }
++
++    private fun drain() {
++        val batch = ArrayList<Entry>(256)
++        while (!stopped) {
++            try {
++                val first = queue.poll(1, TimeUnit.SECONDS) ?: continue
++                batch.add(first)
++                queue.drainTo(batch, 255)
++                writeBatch(batch)
++            } catch (_: InterruptedException) {
++                return
++            } catch (_: Throwable) {
++                internalErrors.incrementAndGet()
++            } finally {
++                for (entry in batch) if (entry is Entry.Flush) entry.latch.countDown()
++                batch.clear()
++            }
++        }
++    }
++
++    private fun writeBatch(batch: List<Entry>) {
++        val lines = ArrayList<String>(batch.size + 1)
++        val lost = dropped.getAndSet(0)
++        if (lost > 0) {
++            lines.add(
++                formatter.format(clock(), Level.WARN, "diag-writer", "diag", "$lost log lines were dropped: the writer was too busy")
++            )
++        }
++        for (entry in batch) if (entry is Entry.Line) lines.add(entry.text)
++        if (lines.isNotEmpty()) {
++            try {
++                log?.append(lines)
++                written.addAndGet(lines.size.toLong())
++            } catch (_: Throwable) {
++                internalErrors.incrementAndGet()
++            }
++        }
++    }
++}
++
++/**
++ * The one place the rest of the app logs to. Lines logged before [install] (for example from a content provider that
++ * starts before the Application) are kept, up to 200, and replayed with their original times.
++ */
++object Diag {
++    private class Pending(
++        val at: Long,
++        val thread: String,
++        val level: Level,
++        val tag: String,
++        val message: String,
++        val error: Throwable?
++    )
++
++    private val lock = Any()
++    private var pending: ArrayList<Pending>? = ArrayList()
++
++    @Volatile
++    private var logger: DiagLogger? = null
++
++    fun install(newLogger: DiagLogger) {
++        val early: List<Pending>
++        synchronized(lock) {
++            logger = newLogger
++            early = pending ?: emptyList()
++            pending = null
++        }
++        for (p in early) newLogger.logAt(p.at, p.thread, p.level, p.tag, p.message, p.error)
++    }
++
++    fun log(level: Level, tag: String, message: String, error: Throwable? = null) {
++        try {
++            val current = logger
++            if (current != null) {
++                current.log(level, tag, message, error)
++                return
++            }
++            var queued = false
++            synchronized(lock) {
++                val list = pending
++                if (list != null) {
++                    if (list.size < 200) {
++                        list.add(Pending(System.currentTimeMillis(), Thread.currentThread().name, level, tag, message, error))
++                    }
++                    queued = true
++                }
++            }
++            if (!queued) logger?.log(level, tag, message, error)
++        } catch (_: Throwable) {
++        }
++    }
++
++    fun d(tag: String, message: String, error: Throwable? = null) = log(Level.DEBUG, tag, message, error)
++    fun i(tag: String, message: String, error: Throwable? = null) = log(Level.INFO, tag, message, error)
++    fun w(tag: String, message: String, error: Throwable? = null) = log(Level.WARN, tag, message, error)
++    fun e(tag: String, message: String, error: Throwable? = null) = log(Level.ERROR, tag, message, error)
++    fun note(text: String) = log(Level.NOTE, "note", text)
++
++    fun recent(count: Int): List<String> = logger?.recent(count) ?: emptyList()
++    fun flush(timeoutMs: Long): Boolean = logger?.flush(timeoutMs) ?: false
++    fun readAll(): String = logger?.readAll().orEmpty()
++    fun stats(): DiagLogger.Stats? = logger?.stats()
++    fun isInstalled(): Boolean = logger != null
++}
+diff --git a/app/src/main/java/com/example/cleantube/diag/DiagReport.kt b/app/src/main/java/com/example/cleantube/diag/DiagReport.kt
+new file mode 100644
+index 0000000..14d638d
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/diag/DiagReport.kt
+@@ -0,0 +1,58 @@
++package com.example.cleantube.diag
++
++import android.content.Context
++
++/**
++ * Builds the text file the user attaches in the chat. It is assembled from independent sections, so one that fails shows as one
++ * line and the rest still arrive. Call it from a background thread: it reads files, runs the checks and the system log.
++ */
++object DiagReport {
++    const val FORMAT = 1
++
++    fun build(context: Context): String {
++        Diag.flush(1500)
++        val formatter = DiagRuntime.formatter
++        val eventLog = Diag.readAll()
++        val preamble = buildString {
++            append("CleanTube diagnostic report\n")
++            append("Report format: ").append(FORMAT).append('\n')
++            append("Generated: ").append(formatter.time(System.currentTimeMillis())).append('\n')
++            append("Cookies, tokens, e-mail and IP addresses are removed; video IDs are kept.\n")
++            append("Attach this file in the chat.\n")
++        }
++        val sections = listOf(
++            ReportSection("Build and device", 8_000) { DiagInfo.buildAndDevice(context) },
++            ReportSection("Storage and memory", 4_000) { DiagInfo.storageAndMemory(context) },
++            ReportSection("Network and power", 4_000) { DiagInfo.networkAndPower(context) },
++            ReportSection("Notes from you", 8_000) {
++                Redactor.redact(DiagRuntime.notes.readAll { formatter.time(it) }).ifBlank { "(none)" }
++            },
++            ReportSection("Crashes (newest first)", 40_000) { crashes() },
++            ReportSection("Why earlier processes ended", 16_000) { ExitInfoReader.describeAll(context) },
++            ReportSection("Freezes of the main thread", 12_000) { EventLogFilter.byTag(eventLog, "stall", 12) },
++            ReportSection("StrictMode (debug build only)", 12_000) { strictMode(eventLog) },
++            ReportSection("Checks", 8_000) { CheckRunner.format(CheckRunner.runAll(DiagRegistry.checks(), 4_000)) },
++            ReportSection("Counters", 4_000) { Counters.format() },
++            ReportSection("System log tail (this app only)", 50_000, Keep.TAIL) { systemLog() },
++            ReportSection("Event log (oldest first)", 300_000, Keep.TAIL) { eventLog.ifBlank { "(empty)" } }
++        )
++        return ReportBuilder.build(preamble, sections)
++    }
++
++    private fun crashes(): String {
++        val list = DiagRuntime.crashStore.readRecent(3, 12_000)
++        if (list.isEmpty()) return "(none recorded)"
++        return list.joinToString("\n\n") { (at, text) -> "--- crash at ${DiagRuntime.formatter.time(at)} ---\n$text" }
++    }
++
++    private fun strictMode(eventLog: String): String {
++        if (!DiagRuntime.debuggable) return "(off: StrictMode runs in the debug build only)"
++        return StrictModeSetup.violations.summary() + "\n\n" + EventLogFilter.byTag(eventLog, "strictmode", 10)
++    }
++
++    private fun systemLog(): String {
++        val result = LogcatReader.read(500)
++        if (!result.ok) return "(not available on this phone: ${result.note})"
++        return LogcatTail.process(result.lines, 400, 45_000) { Redactor.redact(it) }
++    }
++}
+diff --git a/app/src/main/java/com/example/cleantube/diag/DiagRuntime.kt b/app/src/main/java/com/example/cleantube/diag/DiagRuntime.kt
+new file mode 100644
+index 0000000..925d736
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/diag/DiagRuntime.kt
+@@ -0,0 +1,171 @@
++package com.example.cleantube.diag
++
++import android.app.Activity
++import android.app.Application
++import android.content.Context
++import android.content.pm.ApplicationInfo
++import android.os.Build
++import android.os.Bundle
++import android.os.Process
++import android.os.SystemClock
++import android.util.Log
++import java.io.File
++import java.time.ZoneId
++
++/**
++ * Starts the diagnostics once, from [com.example.cleantube.CleanTubeApp]. Every step runs on its own inside a try block, so a
++ * failure in one probe cannot stop the app or the other probes. The crash handler goes first.
++ */
++object DiagRuntime {
++    private const val LOG_TAG = "CleanTube"
++
++    private var context: Context? = null
++
++    lateinit var formatter: LineFormatter
++        private set
++    lateinit var crashStore: CrashStore
++        private set
++    lateinit var notes: NotesStore
++        private set
++
++    @Volatile
++    var debuggable: Boolean = false
++        private set
++
++    @Volatile
++    var started: Boolean = false
++        private set
++
++    fun appContext(): Context = context ?: throw IllegalStateException("diagnostics have not started")
++
++    fun start(app: Application) {
++        if (started) return
++        context = app
++        debuggable = (app.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
++        val base = File(app.filesDir, "diag")
++        formatter = LineFormatter(ZoneId.systemDefault())
++        crashStore = CrashStore(File(base, "crashes"))
++        notes = NotesStore(File(base, "notes.txt"))
++        Diag.install(
++            DiagLogger(
++                log = RotatingLog(base),
++                formatter = formatter,
++                mirror = { level, tag, message -> Log.println(level.androidPriority, LOG_TAG, "$tag: $message") }
++            )
++        )
++        started = true
++
++        step("crash handler") { installCrashHandler(app) }
++        step("process start line") {
++            Diag.i(
++                "app",
++                "process start pid=${Process.myPid()} name=${ProcessInfo.name(app)} version=${DiagInfo.versionName(app)} " +
++                    "debuggable=$debuggable android=${Build.VERSION.RELEASE}/${Build.VERSION.SDK_INT} " +
++                    "device=${Build.MANUFACTURER} ${Build.MODEL}"
++            )
++        }
++        step("lifecycle logger") { app.registerActivityLifecycleCallbacks(LifecycleLogger()) }
++        step("checks and tools") { DiagBuiltins.register() }
++        if (debuggable) step("StrictMode") { StrictModeSetup.install() }
++        step("stall watchdog") { StallWatchdog.start() }
++        step("exit records") {
++            val thread = Thread({
++                try {
++                    ExitInfoReader.logNewExits(app)
++                } catch (t: Throwable) {
++                    Diag.e("exit", "could not read the exit records", t)
++                }
++            }, "diag-exit-records")
++            thread.isDaemon = true
++            thread.start()
++        }
++    }
++
++    private fun step(name: String, block: () -> Unit) {
++        try {
++            block()
++        } catch (t: Throwable) {
++            Log.e(LOG_TAG, "diagnostics step failed: $name", t)
++            Diag.e("diag", "start-up step failed: $name", t)
++        }
++    }
++
++    private fun installCrashHandler(app: Application) {
++        val previous = Thread.getDefaultUncaughtExceptionHandler()
++        Thread.setDefaultUncaughtExceptionHandler(
++            CrashHandler(
++                store = crashStore,
++                previous = previous,
++                header = { DiagInfo.shortHeader(app) },
++                recentLines = { Diag.recent(100) },
++                redact = Redactor::redact,
++                clock = System::currentTimeMillis,
++                formatTime = { formatter.time(it) },
++                flushLog = { Diag.flush(it) },
++                logLine = { message, error -> Diag.e("crash", message, error) }
++            )
++        )
++    }
++}
++
++/** Which process this is: the app also gets a second process when LeakCanary is added in a later milestone. */
++object ProcessInfo {
++    fun name(app: Application): String {
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) return Application.getProcessName()
++        return try {
++            String(File("/proc/self/cmdline").readBytes(), Charsets.UTF_8).trim('\u0000')
++        } catch (_: Throwable) {
++            app.packageName
++        }
++    }
++
++    fun isMain(app: Application): Boolean = name(app) == app.packageName
++
++    fun uptimeMs(): Long = SystemClock.elapsedRealtime() - Process.getStartElapsedRealtime()
++}
++
++/** Logs every activity's lifecycle and tells the freeze detector when the app is in the foreground. */
++class LifecycleLogger : Application.ActivityLifecycleCallbacks {
++    private var startedCount = 0
++
++    override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
++        Diag.i("lifecycle", "${activity.localClassName} created (restored=${savedInstanceState != null})")
++    }
++
++    override fun onActivityStarted(activity: Activity) {
++        startedCount++
++        StallWatchdog.setForeground(startedCount > 0)
++        Diag.i("lifecycle", "${activity.localClassName} started")
++    }
++
++    override fun onActivityResumed(activity: Activity) {
++        Diag.i("lifecycle", "${activity.localClassName} resumed")
++    }
++
++    override fun onActivityPaused(activity: Activity) {
++        Diag.i("lifecycle", "${activity.localClassName} paused (pip=${pipOf(activity)})")
++    }
++
++    override fun onActivityStopped(activity: Activity) {
++        startedCount--
++        StallWatchdog.setForeground(startedCount > 0)
++        Diag.i(
++            "lifecycle",
++            "${activity.localClassName} stopped (pip=${pipOf(activity)}, changingConfig=${activity.isChangingConfigurations})"
++        )
++    }
++
++    override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {
++        Diag.d("lifecycle", "${activity.localClassName} saving state")
++    }
++
++    override fun onActivityDestroyed(activity: Activity) {
++        Diag.i(
++            "lifecycle",
++            "${activity.localClassName} destroyed (finishing=${activity.isFinishing}, changingConfig=${activity.isChangingConfigurations})"
++        )
++    }
++
++    private fun pipOf(activity: Activity): Boolean =
++        Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity.isInPictureInPictureMode
++}
+diff --git a/app/src/main/java/com/example/cleantube/diag/DiagnosticsDialog.kt b/app/src/main/java/com/example/cleantube/diag/DiagnosticsDialog.kt
+new file mode 100644
+index 0000000..5a8f864
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/diag/DiagnosticsDialog.kt
+@@ -0,0 +1,317 @@
++package com.example.cleantube.diag
++
++import android.app.Activity
++import android.app.AlertDialog
++import android.content.ClipData
++import android.content.ClipboardManager
++import android.content.Context
++import android.graphics.Typeface
++import android.text.InputType
++import android.util.TypedValue
++import android.view.Gravity
++import android.view.ViewGroup
++import android.view.WindowManager
++import android.widget.Button
++import android.widget.EditText
++import android.widget.FrameLayout
++import android.widget.LinearLayout
++import android.widget.ScrollView
++import android.widget.TextView
++import android.widget.Toast
++import com.example.cleantube.R
++import java.util.concurrent.Executors
++
++/** One background thread for everything the Diagnostics screen does that is slow; it starts on first use. */
++private val diagWorker = Executors.newSingleThreadExecutor { runnable ->
++    Thread(runnable, "diag-ui-work").apply { isDaemon = true }
++}
++
++/**
++ * The Diagnostics screen behind the Logs button. It is built in code (no layout file) and does all slow work, reading files,
++ * running checks, building the report, on one background thread, so the main thread only draws.
++ *
++ *  - Share report / Save to Downloads: the whole report as one text file (see [DiagReport]).
++ *  - Add a note: a sentence from you, stored in the report and in the event log at the moment you wrote it.
++ *  - Run checks: the read-only probes, shown here and written to the event log.
++ *  - Debug tools (debug build only): crash, freeze and flood tests that prove the diagnostics work.
++ *  - The text area shows the newest events first; Copy text copies whatever it shows.
++ */
++object DiagnosticsDialog {
++    fun show(activity: Activity) {
++        try {
++            Screen(activity).open()
++        } catch (t: Throwable) {
++            Diag.e("diag", "could not open the diagnostics screen", t)
++            Toast.makeText(activity, "Diagnostics could not open: ${t.javaClass.simpleName}", Toast.LENGTH_LONG).show()
++        }
++    }
++
++    private class Screen(private val activity: Activity) {
++        private val app: Context = activity.applicationContext
++        private val builder = AlertDialog.Builder(activity)
++        private val ctx: Context = builder.context
++        private val scroll = ScrollView(ctx)
++        private val summary = TextView(ctx)
++        private val output = TextView(ctx)
++        private val buttons = ArrayList<Button>()
++        private var shownText = ""
++
++        fun open() {
++            val column = LinearLayout(ctx).apply {
++                orientation = LinearLayout.VERTICAL
++                setPadding(dp(20), dp(4), dp(20), dp(8))
++            }
++            summary.textSize = 12f
++            summary.alpha = 0.75f
++            summary.text = ctx.getString(R.string.diag_working)
++            column.addView(summary, wide())
++
++            val rows = ArrayList<LinearLayout>()
++            fun addButton(label: Int, action: () -> Unit) {
++                val last = rows.lastOrNull()
++                val row = if (last == null || last.childCount >= 2) {
++                    val created = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
++                    rows.add(created)
++                    column.addView(created, wide())
++                    created
++                } else {
++                    last
++                }
++                val button = Button(ctx).apply {
++                    text = ctx.getString(label)
++                    isAllCaps = false
++                    setOnClickListener { action() }
++                }
++                buttons.add(button)
++                val params = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
++                params.setMargins(dp(2), 0, dp(2), 0)
++                row.addView(button, params)
++            }
++            addButton(R.string.diag_share) { share() }
++            addButton(R.string.diag_save) { save() }
++            addButton(R.string.diag_note) { addNote() }
++            addButton(R.string.diag_checks) { runChecks() }
++            addButton(R.string.diag_copy) { copy() }
++            if (DiagRuntime.debuggable) addButton(R.string.diag_tools) { chooseTool() }
++
++            val hint = TextView(ctx)
++            hint.textSize = 12f
++            hint.alpha = 0.75f
++            hint.text = ctx.getString(R.string.diag_hint_recent)
++            hint.setPadding(0, dp(10), 0, 0)
++            column.addView(hint, wide())
++
++            output.typeface = Typeface.MONOSPACE
++            output.textSize = 11f
++            output.setTextIsSelectable(true)
++            output.setPadding(0, dp(8), 0, 0)
++            column.addView(output, wide())
++
++            scroll.addView(column, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
++            val title = ctx.getString(R.string.diag_title, DiagInfo.versionName(app))
++            val dialog = builder.setTitle(title).setView(scroll).setPositiveButton(R.string.diag_close, null).create()
++            dialog.show()
++            refresh()
++        }
++
++        // ---- actions -------------------------------------------------------------------------------------------
++
++        private fun refresh() {
++            background("refresh") {
++                val stats = Diag.stats()
++                val log = if (stats == null) "event log not running" else "event log ${Sizes.human(stats.bytesOnDisk)}"
++                val line = ctx.getString(
++                    R.string.diag_summary,
++                    log,
++                    DiagRuntime.crashStore.count(),
++                    DiagRuntime.notes.count(),
++                    DiagInfo.duration(ProcessInfo.uptimeMs())
++                )
++                val recent = Diag.recent(60)
++                val text = if (recent.isEmpty()) ctx.getString(R.string.diag_no_events) else recent.asReversed().joinToString("\n").take(20_000)
++                onUi {
++                    summary.text = line
++                    showText(text)
++                }
++            }
++        }
++
++        private fun share() {
++            setBusy(true)
++            showText(ctx.getString(R.string.diag_building))
++            background("share report") {
++                val text = DiagReport.build(app)
++                val uri = DiagnosticsExport.prepareShare(app, text)
++                Diag.i("diag", "report built for sharing: ${text.length} characters")
++                onUi {
++                    setBusy(false)
++                    try {
++                        DiagnosticsExport.launchShare(activity, uri, ctx.getString(R.string.diag_share_title))
++                        showText("")
++                    } catch (t: Throwable) {
++                        Diag.e("diag", "could not open the share sheet", t)
++                        showText(ctx.getString(R.string.diag_open_failed))
++                    }
++                }
++            }
++        }
++
++        private fun save() {
++            setBusy(true)
++            showText(ctx.getString(R.string.diag_building))
++            background("save report") {
++                val text = DiagReport.build(app)
++                val where = DiagnosticsExport.saveToDownloads(app, text)
++                Diag.i("diag", "report saved to $where (${text.length} characters)")
++                onUi {
++                    setBusy(false)
++                    showText(ctx.getString(R.string.diag_saved, where))
++                }
++            }
++        }
++
++        private fun addNote() {
++            val noteBuilder = AlertDialog.Builder(activity)
++            val noteCtx = noteBuilder.context
++            val input = EditText(noteCtx).apply {
++                hint = noteCtx.getString(R.string.diag_note_hint)
++                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
++                minLines = 3
++                gravity = Gravity.TOP or Gravity.START
++            }
++            val holder = FrameLayout(noteCtx)
++            holder.setPadding(dp(20), dp(8), dp(20), 0)
++            holder.addView(input, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
++            val noteDialog = noteBuilder
++                .setTitle(R.string.diag_note)
++                .setView(holder)
++                .setPositiveButton(R.string.diag_note_save) { _, _ ->
++                    val text = input.text.toString().trim()
++                    if (text.isNotEmpty()) {
++                        background("add note") {
++                            DiagRuntime.notes.add(System.currentTimeMillis(), text)
++                            Diag.note(text)
++                            onUi {
++                                Toast.makeText(activity, R.string.diag_note_added, Toast.LENGTH_SHORT).show()
++                                refresh()
++                            }
++                        }
++                    }
++                }
++                .setNegativeButton(R.string.diag_cancel, null)
++                .create()
++            noteDialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
++            noteDialog.show()
++            input.requestFocus()
++        }
++
++        private fun runChecks() {
++            setBusy(true)
++            showText(ctx.getString(R.string.diag_working))
++            background("run checks") {
++                val results = CheckRunner.runAll(DiagRegistry.checks(), 4000)
++                for ((check, result) in results) {
++                    val level = when (result.status) {
++                        CheckStatus.OK, CheckStatus.SKIPPED -> Level.INFO
++                        CheckStatus.WARN -> Level.WARN
++                        CheckStatus.FAIL -> Level.ERROR
++                    }
++                    Diag.log(level, "check", "${check.id}: ${result.status.name} ${result.detail}")
++                }
++                val text = CheckRunner.format(results)
++                onUi {
++                    setBusy(false)
++                    showText(text)
++                }
++            }
++        }
++
++        private fun chooseTool() {
++            val tools = DiagRegistry.tools()
++            if (tools.isEmpty()) {
++                showText(ctx.getString(R.string.diag_no_tools))
++                return
++            }
++            val labels = tools.map { it.title }.toTypedArray()
++            AlertDialog.Builder(activity)
++                .setTitle(R.string.diag_tools)
++                .setItems(labels) { _, which -> confirmTool(tools[which]) }
++                .setNegativeButton(R.string.diag_cancel, null)
++                .show()
++        }
++
++        private fun confirmTool(tool: DiagTool) {
++            AlertDialog.Builder(activity)
++                .setTitle(tool.title)
++                .setMessage(tool.hint)
++                .setPositiveButton(R.string.diag_run) { _, _ -> runTool(tool) }
++                .setNegativeButton(R.string.diag_cancel, null)
++                .show()
++        }
++
++        private fun runTool(tool: DiagTool) {
++            setBusy(true)
++            showText(ctx.getString(R.string.diag_working))
++            background("tool ${tool.id}") {
++                Diag.w("tool", "running debug tool ${tool.id}")
++                val message = tool.run()
++                onUi {
++                    setBusy(false)
++                    showText(message)
++                }
++            }
++        }
++
++        private fun copy() {
++            val text = shownText
++            if (text.isBlank()) return
++            val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
++            clipboard.setPrimaryClip(ClipData.newPlainText("CleanTube diagnostics", text))
++            Toast.makeText(activity, R.string.diag_copied, Toast.LENGTH_SHORT).show()
++        }
++
++        // ---- helpers -------------------------------------------------------------------------------------------
++
++        private fun showText(text: String) {
++            shownText = text
++            output.text = text
++            scroll.post { scroll.scrollTo(0, 0) }
++        }
++
++        private fun setBusy(busy: Boolean) {
++            for (button in buttons) button.isEnabled = !busy
++        }
++
++        /** Runs [work] on the background thread; an exception is logged and shown instead of crashing the app. */
++        private fun background(name: String, work: () -> Unit) {
++            diagWorker.execute {
++                try {
++                    work()
++                } catch (t: Throwable) {
++                    Diag.e("diag", "$name failed", t)
++                    onUi {
++                        setBusy(false)
++                        showText(ctx.getString(R.string.diag_failed, "${t.javaClass.simpleName}: ${t.message}"))
++                    }
++                }
++            }
++        }
++
++        private fun onUi(block: () -> Unit) {
++            activity.runOnUiThread {
++                if (!activity.isFinishing && !activity.isDestroyed) {
++                    try {
++                        block()
++                    } catch (t: Throwable) {
++                        Diag.e("diag", "screen update failed", t)
++                    }
++                }
++            }
++        }
++
++        private fun wide() = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
++
++        private fun dp(value: Int): Int =
++            TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), ctx.resources.displayMetrics).toInt()
++    }
++}
+diff --git a/app/src/main/java/com/example/cleantube/diag/DiagnosticsExport.kt b/app/src/main/java/com/example/cleantube/diag/DiagnosticsExport.kt
+new file mode 100644
+index 0000000..f4be775
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/diag/DiagnosticsExport.kt
+@@ -0,0 +1,87 @@
++package com.example.cleantube.diag
++
++import android.app.Activity
++import android.content.ClipData
++import android.content.ContentValues
++import android.content.Context
++import android.content.Intent
++import android.net.Uri
++import android.os.Build
++import android.os.Environment
++import android.provider.MediaStore
++import androidx.core.content.FileProvider
++import java.io.File
++import java.io.IOException
++import java.time.ZoneId
++import java.time.ZonedDateTime
++import java.time.format.DateTimeFormatter
++
++/**
++ * Gets the report out of the app, two ways that need no developer options and no extra permission:
++ * share it (the file goes to the cache folder and is handed to the share sheet through a FileProvider) or save it to
++ * Downloads/CleanTube (MediaStore, Android 10 and later).
++ */
++object DiagnosticsExport {
++    private const val SHARE_DIR = "diag-share"
++
++    fun fileName(context: Context): String {
++        val stamp = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss").format(ZonedDateTime.now(ZoneId.systemDefault()))
++        return "cleantube-report-${DiagInfo.versionName(context)}-$stamp.txt"
++    }
++
++    /** Writes the report into the cache folder (older shared reports are removed) and returns the content URI for it. */
++    fun prepareShare(context: Context, text: String): Uri {
++        val dir = File(context.cacheDir, SHARE_DIR)
++        dir.mkdirs()
++        dir.listFiles()?.forEach { it.delete() }
++        val file = File(dir, fileName(context))
++        file.writeText(text, Charsets.UTF_8)
++        return FileProvider.getUriForFile(context, "${context.packageName}.diagnostics", file)
++    }
++
++    fun launchShare(activity: Activity, uri: Uri, title: String) {
++        val send = Intent(Intent.ACTION_SEND).apply {
++            type = "text/plain"
++            putExtra(Intent.EXTRA_STREAM, uri)
++            putExtra(Intent.EXTRA_SUBJECT, "CleanTube report ${DiagInfo.versionName(activity)}")
++            clipData = ClipData.newRawUri("CleanTube report", uri)
++            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
++        }
++        activity.startActivity(Intent.createChooser(send, title))
++    }
++
++    /** Saves the report and returns where it went, in words the user can find it by. Call from a background thread. */
++    fun saveToDownloads(context: Context, text: String): String {
++        val name = fileName(context)
++        val bytes = text.toByteArray(Charsets.UTF_8)
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++            val values = ContentValues().apply {
++                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
++                put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
++                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/CleanTube")
++                put(MediaStore.MediaColumns.IS_PENDING, 1)
++            }
++            val resolver = context.contentResolver
++            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
++                ?: throw IOException("Android refused to create the file in Downloads")
++            try {
++                val stream = resolver.openOutputStream(uri) ?: throw IOException("could not open the new file")
++                stream.use { it.write(bytes) }
++                val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
++                resolver.update(uri, done, null, null)
++            } catch (t: Throwable) {
++                try {
++                    resolver.delete(uri, null, null)
++                } catch (_: Throwable) {
++                }
++                throw t
++            }
++            return "Downloads/CleanTube/$name"
++        }
++        // Android 9 and older: no storage permission is asked for, so the file goes to the app's own Download folder.
++        val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: throw IOException("no external storage")
++        dir.mkdirs()
++        File(dir, name).writeBytes(bytes)
++        return "Android/data/${context.packageName}/files/Download/$name"
++    }
++}
+diff --git a/app/src/main/java/com/example/cleantube/diag/LogFormat.kt b/app/src/main/java/com/example/cleantube/diag/LogFormat.kt
+new file mode 100644
+index 0000000..eb23812
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/diag/LogFormat.kt
+@@ -0,0 +1,60 @@
++package com.example.cleantube.diag
++
++import java.time.Instant
++import java.time.ZoneId
++import java.time.format.DateTimeFormatter
++
++/** Severity of an event-log line. NOTE is a line the user typed with Add a note. */
++enum class Level(val letter: Char, val androidPriority: Int) {
++    DEBUG('D', 3),
++    INFO('I', 4),
++    WARN('W', 5),
++    ERROR('E', 6),
++    NOTE('N', 4)
++}
++
++/**
++ * Turns one event into one record of the event log:
++ * `2026-12-07T12:45:03.123+03:00 I [main] tag: message`. A message with several lines (a stack trace) keeps them all;
++ * the continuation lines start with four spaces, so a record always begins with a digit.
++ */
++class LineFormatter(private val zone: ZoneId, private val maxChars: Int = 3000) {
++    private val timestamp = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSXXX")
++
++    fun time(epochMs: Long): String = timestamp.format(Instant.ofEpochMilli(epochMs).atZone(zone))
++
++    fun format(epochMs: Long, level: Level, thread: String, tag: String, message: String): String {
++        val clean = sanitize(message)
++        val body = if (clean.length > maxChars) {
++            clean.substring(0, maxChars) + " ...(+${clean.length - maxChars} chars)"
++        } else {
++            clean
++        }
++        val head = "${time(epochMs)} ${level.letter} [${sanitize(thread).take(24)}] ${sanitize(tag).take(24)}: "
++        return head + body.replace("\n", "\n    ")
++    }
++
++    companion object {
++        /** Drops carriage returns and replaces other control characters (except tab and newline) with a space. */
++        fun sanitize(text: String): String {
++            var clean = true
++            for (ch in text) {
++                if (ch == '\r' || (ch < ' ' && ch != '\n' && ch != '\t') || ch == '\u007f') {
++                    clean = false
++                    break
++                }
++            }
++            if (clean) return text
++            val out = StringBuilder(text.length)
++            for (ch in text) {
++                when {
++                    ch == '\r' -> Unit
++                    ch < ' ' && ch != '\n' && ch != '\t' -> out.append(' ')
++                    ch == '\u007f' -> out.append(' ')
++                    else -> out.append(ch)
++                }
++            }
++            return out.toString()
++        }
++    }
++}
+diff --git a/app/src/main/java/com/example/cleantube/diag/Probes.kt b/app/src/main/java/com/example/cleantube/diag/Probes.kt
+new file mode 100644
+index 0000000..e01f080
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/diag/Probes.kt
+@@ -0,0 +1,325 @@
++package com.example.cleantube.diag
++
++/**
++ * The logic of the probes that need no Android classes: names for Android's numeric codes, the exit record, the freeze
++ * state machine, the StrictMode de-duplication, the system-log tail and the rate limiter. The Android calls that feed
++ * them are in the files that import android.*, and each of those is a thin wrapper around one of these.
++ */
++object SystemNames {
++    /** `ApplicationExitInfo.getReason()`, Android 11 and later. */
++    fun exitReason(reason: Int): String = when (reason) {
++        0 -> "UNKNOWN"
++        1 -> "EXIT_SELF"
++        2 -> "SIGNALED"
++        3 -> "LOW_MEMORY"
++        4 -> "CRASH"
++        5 -> "CRASH_NATIVE"
++        6 -> "ANR"
++        7 -> "INITIALIZATION_FAILURE"
++        8 -> "PERMISSION_CHANGE"
++        9 -> "EXCESSIVE_RESOURCE_USAGE"
++        10 -> "USER_REQUESTED"
++        11 -> "USER_STOPPED"
++        12 -> "DEPENDENCY_DIED"
++        13 -> "OTHER"
++        14 -> "FREEZER"
++        15 -> "PACKAGE_STATE_CHANGE"
++        16 -> "PACKAGE_UPDATED"
++        else -> "REASON_$reason"
++    }
++
++    fun exitExplanation(reason: Int): String = when (reason) {
++        1 -> "the app ended itself"
++        2 -> "killed by a signal (the system or a native crash; see the description)"
++        3 -> "Android ended it because the phone was low on memory"
++        4 -> "an uncaught Java or Kotlin exception (the stack trace is under Crashes)"
++        5 -> "a native crash"
++        6 -> "Android declared it not responding (a freeze)"
++        7 -> "it failed while starting"
++        8 -> "a permission was changed in Settings"
++        9 -> "Android stopped it for using too many resources"
++        10 -> "swiped away from recents, Force stop, or Stop in Active apps"
++        11 -> "the Android user or profile was stopped"
++        12 -> "a process it depends on died"
++        13 -> "another reason; see the description"
++        14 -> "frozen by the system's app freezer"
++        15, 16 -> "the app was updated or its state changed"
++        else -> "no explanation known"
++    }
++
++    /** `RunningAppProcessInfo.IMPORTANCE_*` values. */
++    fun importance(value: Int): String = when (value) {
++        100 -> "FOREGROUND"
++        125 -> "FOREGROUND_SERVICE"
++        150 -> "TOP_SLEEPING"
++        200 -> "VISIBLE"
++        230 -> "PERCEPTIBLE"
++        270 -> "CANT_SAVE_STATE"
++        300 -> "SERVICE"
++        400 -> "CACHED"
++        1000 -> "GONE"
++        else -> "IMPORTANCE_$value"
++    }
++
++    /** `UsageStatsManager.getAppStandbyBucket()`, Android 9 and later. */
++    fun standbyBucket(value: Int): String = when (value) {
++        5 -> "EXEMPTED"
++        10 -> "ACTIVE"
++        20 -> "WORKING_SET"
++        30 -> "FREQUENT"
++        40 -> "RARE"
++        45 -> "RESTRICTED"
++        50 -> "NEVER"
++        else -> "BUCKET_$value"
++    }
++
++    /** `ConnectivityManager.getRestrictBackgroundStatus()`, Data Saver. */
++    fun dataSaver(value: Int): String = when (value) {
++        1 -> "off"
++        2 -> "on, but this app is allowed"
++        3 -> "on, and this app is restricted"
++        else -> "unknown ($value)"
++    }
++
++    /** `ComponentCallbacks2.onTrimMemory(level)`. */
++    fun trimLevel(level: Int): String = when (level) {
++        5 -> "RUNNING_MODERATE"
++        10 -> "RUNNING_LOW"
++        15 -> "RUNNING_CRITICAL"
++        20 -> "UI_HIDDEN"
++        40 -> "BACKGROUND"
++        60 -> "MODERATE"
++        80 -> "COMPLETE"
++        else -> "LEVEL_$level"
++    }
++
++    /** `NotificationManager.IMPORTANCE_*`. */
++    fun notificationImportance(value: Int): String = when (value) {
++        0 -> "NONE (blocked)"
++        1 -> "MIN"
++        2 -> "LOW"
++        3 -> "DEFAULT"
++        4 -> "HIGH"
++        5 -> "MAX"
++        else -> "IMPORTANCE_$value"
++    }
++}
++
++/** One entry of `ApplicationExitInfo`, copied into plain fields so it can be formatted and tested here. */
++class ExitRecord(
++    val timestampMs: Long,
++    val pid: Int,
++    val processName: String?,
++    val reason: Int,
++    val status: Int,
++    val importance: Int,
++    val description: String?,
++    val pssKb: Long,
++    val rssKb: Long,
++    val trace: String?
++)
++
++object ExitReasons {
++    /** True for the reasons that mean the app did not end by itself or by the user: worth a warning line. */
++    fun isAbnormal(reason: Int): Boolean = reason in setOf(2, 3, 4, 5, 6, 7, 9, 12)
++
++    fun format(record: ExitRecord, formatTime: (Long) -> String): String {
++        val out = StringBuilder()
++        out.append(formatTime(record.timestampMs))
++            .append("  ")
++            .append(SystemNames.exitReason(record.reason)).append('(').append(record.reason).append(')')
++            .append("  pid ").append(record.pid)
++        record.processName?.let { out.append("  ").append(it) }
++        out.append("\n    ").append(SystemNames.exitExplanation(record.reason))
++        out.append("\n    importance ").append(SystemNames.importance(record.importance))
++            .append(", status ").append(record.status)
++        if (record.pssKb > 0 || record.rssKb > 0) {
++            out.append(", memory pss ").append(Sizes.human(record.pssKb * 1024))
++                .append(" rss ").append(Sizes.human(record.rssKb * 1024))
++        }
++        if (!record.description.isNullOrBlank()) out.append("\n    description: ").append(record.description)
++        if (!record.trace.isNullOrBlank()) {
++            out.append("\n    trace:")
++            for (line in record.trace.lines().take(60)) out.append("\n      ").append(line.take(200))
++        }
++        return out.toString()
++    }
++}
++
++/**
++ * Decides when the main thread counts as frozen. The watchdog thread calls [tick] every half second: the first call posts a
++ * ping to the main thread, later calls say when it has been unanswered for the threshold, twice and four times as long
++ * (a stack sample each time). When the main thread answers, [pong] gives the total time it was blocked, if it was.
++ */
++class StallTracker(private val thresholdMs: Long = 2000, private val maxSamples: Int = 3) {
++    sealed class Action {
++        object None : Action()
++        object PostPing : Action()
++        class Sample(val blockedMs: Long, val number: Int) : Action()
++    }
++
++    private var pingSentAt = -1L
++    private var samples = 0
++
++    @Synchronized
++    fun tick(now: Long): Action {
++        if (pingSentAt < 0) {
++            pingSentAt = now
++            samples = 0
++            return Action.PostPing
++        }
++        val blocked = now - pingSentAt
++        if (samples < maxSamples && blocked >= (thresholdMs shl samples)) {
++            samples++
++            return Action.Sample(blocked, samples)
++        }
++        return Action.None
++    }
++
++    /** The total blocked time when the answered ping had been reported as a stall; null otherwise. */
++    @Synchronized
++    fun pong(now: Long): Long? {
++        if (pingSentAt < 0) return null
++        val blocked = now - pingSentAt
++        val reported = samples > 0
++        pingSentAt = -1
++        samples = 0
++        return if (reported) blocked else null
++    }
++
++    @Synchronized
++    fun reset() {
++        pingSentAt = -1
++        samples = 0
++    }
++}
++
++/**
++ * Counts StrictMode violations by kind and place. Only violations with a frame in the app count: the rest come from
++ * the system or the WebView itself and cannot be fixed here.
++ */
++class ViolationAggregator(private val appPrefix: String = "com.example.cleantube", private val maxKinds: Int = 60) {
++    class Kind(val type: String, val where: String, var count: Int, val frames: String)
++
++    private val kinds = LinkedHashMap<String, Kind>()
++
++    @Volatile
++    var ignored = 0
++        private set
++
++    /** The new kind the first time a type and place are seen; null for repeats and for violations with no app frame. */
++    @Synchronized
++    fun record(type: String, frames: List<String>): Kind? {
++        val appFrame = frames.firstOrNull { it.startsWith(appPrefix) }
++        if (appFrame == null) {
++            ignored++
++            return null
++        }
++        val key = "$type@$appFrame"
++        val existing = kinds[key]
++        if (existing != null) {
++            existing.count++
++            return null
++        }
++        if (kinds.size >= maxKinds) {
++            ignored++
++            return null
++        }
++        val kind = Kind(type, appFrame, 1, frames.take(14).joinToString("\n") { "    at $it" })
++        kinds[key] = kind
++        return kind
++    }
++
++    @Synchronized
++    fun summary(): String {
++        if (kinds.isEmpty()) return "(none recorded; $ignored without an app frame)"
++        val out = StringBuilder()
++        for (kind in kinds.values.sortedByDescending { it.count }) {
++            out.append(kind.type).append(" x").append(kind.count).append(" at ").append(kind.where).append('\n')
++        }
++        out.append("($ignored more without an app frame, ignored)")
++        return out.toString()
++    }
++
++    @Synchronized
++    fun kindCount(): Int = kinds.size
++}
++
++/** Shapes the lines read from the system log: newest lines only, each cut and redacted, the whole under a size cap. */
++object LogcatTail {
++    fun process(lines: List<String>, maxLines: Int, maxChars: Int, redact: (String) -> String): String {
++        val kept = lines.takeLast(maxLines).map { redact(it.take(400)) }
++        val text = kept.joinToString("\n")
++        if (text.length <= maxChars) return text
++        val cut = text.indexOf('\n', text.length - maxChars)
++        return if (cut < 0) text.takeLast(maxChars) else text.substring(cut + 1)
++    }
++
++    fun containsMarker(lines: List<String>, marker: String): Boolean = lines.any { it.contains(marker) }
++}
++
++/** Lets the first few occurrences of each key through, then every Nth one: noisy pages cannot flood the log. */
++class Throttle(private val firstN: Int = 3, private val thenEvery: Int = 50, private val maxKeys: Int = 300) {
++    private val counts = HashMap<String, Int>()
++
++    @Synchronized
++    fun shouldLog(key: String): Boolean {
++        if (counts.size >= maxKeys && !counts.containsKey(key)) counts.clear()
++        val n = (counts[key] ?: 0) + 1
++        counts[key] = n
++        return n <= firstN || n % thenEvery == 0
++    }
++
++    @Synchronized
++    fun count(key: String): Int = counts[key] ?: 0
++}
++
++/** Turns what the page and the WebView report into short event-log lines. No Android classes: the hooks in MainActivity call this. */
++object WebDiag {
++    private val throttle = Throttle(firstN = 3, thenEvery = 50)
++
++    fun page(event: String, url: String?) {
++        Diag.i("web", "page $event ${url.orEmpty()}")
++    }
++
++    fun console(level: String, message: String?, sourceId: String?, line: Int) {
++        Counters.inc("web.console.$level")
++        val text = message.orEmpty()
++        val interesting = level == "ERROR" || level == "WARNING" || text.contains("CleanTube", ignoreCase = true)
++        if (!interesting) return
++        if (!throttle.shouldLog("$level|${text.take(80)}")) return
++        val where = source(sourceId, line)
++        Diag.log(
++            if (level == "ERROR") Level.WARN else Level.INFO,
++            "web",
++            "console $level: ${text.take(400)}${if (where.isEmpty()) "" else " ($where)"}"
++        )
++    }
++
++    fun httpError(status: Int, method: String?, url: String?, mainFrame: Boolean) {
++        Counters.inc("web.http.$status")
++        val host = hostOf(url)
++        if (!mainFrame && !throttle.shouldLog("http $status $host")) return
++        Diag.w("web", "http $status ${method.orEmpty()} ${url.orEmpty()} mainFrame=$mainFrame")
++    }
++
++    fun loadError(code: Int, description: String?, url: String?, mainFrame: Boolean) {
++        Counters.inc("web.loadError")
++        Diag.w("web", "load error $code ${description.orEmpty()} mainFrame=$mainFrame url=${url.orEmpty()}")
++    }
++
++    /** `sourceId:line` for a console message, with the script's URL cut to host and path by the redactor later. */
++    fun source(sourceId: String?, line: Int): String {
++        if (sourceId.isNullOrBlank()) return ""
++        return if (line > 0) "$sourceId:$line" else sourceId
++    }
++
++    fun hostOf(url: String?): String {
++        if (url == null) return ""
++        val start = url.indexOf("://")
++        if (start < 0) return ""
++        val rest = url.substring(start + 3)
++        val end = rest.indexOfAny(charArrayOf('/', '?', '#'))
++        return (if (end >= 0) rest.substring(0, end) else rest).substringAfterLast('@').substringBefore(':').lowercase()
++    }
++}
+diff --git a/app/src/main/java/com/example/cleantube/diag/Redactor.kt b/app/src/main/java/com/example/cleantube/diag/Redactor.kt
+new file mode 100644
+index 0000000..8e8346c
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/diag/Redactor.kt
+@@ -0,0 +1,122 @@
++package com.example.cleantube.diag
++
++/**
++ * Takes personal data out of text before it is logged, shown or exported.
++ *
++ * Removed: cookie and authorization headers, secrets written as name=value (tokens, passwords, signatures, session
++ * ids), long opaque tokens, JWTs, user-info and signed parameters in URLs, e-mail addresses and IPv4, IPv6 and MAC
++ * addresses. Kept: the video id of a YouTube link (v=...) and the host and shape of the path, because those are what
++ * is needed to reproduce a problem. Running it twice gives the same result.
++ *
++ * Plain Kotlin with no Android classes, so it is covered by ordinary unit tests.
++ */
++object Redactor {
++    /** URL parameters that survive: the video id and the start time. Everything else is counted and dropped. */
++    private val KEPT_PARAMS = setOf("v", "t")
++    private const val MAX_PATH_CHARS = 100
++    private const val MAX_INPUT_CHARS = 200_000
++
++    private val SAFE_VALUE = Regex("[A-Za-z0-9_-]{1,16}")
++    private val URL = Regex("""https?://[^\s"'<>\\]+""", RegexOption.IGNORE_CASE)
++    private val HEADER = Regex(
++        """\b(set-cookie|cookie|authorization|proxy-authorization)(\s*[:=]\s*)[^\r\n"']*""",
++        RegexOption.IGNORE_CASE
++    )
++    private val SECRET_PAIR = Regex(
++        """\b(access_token|refresh_token|id_token|auth_token|session_token|oauth_token|identity_token|""" +
++            """token|password|passwd|pwd|secret|client_secret|api_key|apikey|key|signature|sig|lsig|""" +
++            """sapisid|sapisidhash|sid|ssid|hsid|apisid|visitor_data|po_token|sessionid)""" +
++            """(["']?\s*[:=]\s*)(["']?)([^\s&;,"'<>)\]]{2,})""",
++        RegexOption.IGNORE_CASE
++    )
++    private val JWT = Regex("""\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*""")
++    // Bounded quantifiers keep this linear on long runs of letters; an address has at most 64 characters before the @.
++    private val EMAIL = Regex(
++        """[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}"""
++    )
++    private val MAC = Regex("""\b[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}\b""")
++    private val IPV4 = Regex(
++        """(?<![\w./-])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\w-]|\.\d)"""
++    )
++    private val IPV6 = Regex(
++        """(?<![\w:.])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|""" +
++            """(?:[0-9A-Fa-f]{1,4}:){1,7}:(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6})?|""" +
++            """::[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6})(?![\w:])"""
++    )
++    private val LONG_RUN = Regex("[A-Za-z0-9_-]{32,}")
++    private val IPV4_LITERAL = Regex("""\d{1,3}(?:\.\d{1,3}){3}""")
++
++    fun redact(input: String): String {
++        if (input.isEmpty()) return input
++        var text = if (input.length > MAX_INPUT_CHARS) input.substring(0, MAX_INPUT_CHARS) else input
++        text = URL.replace(text) { redactUrl(it.value) }
++        text = HEADER.replace(text) { it.groupValues[1] + it.groupValues[2] + "<redacted>" }
++        text = SECRET_PAIR.replace(text) {
++            it.groupValues[1] + it.groupValues[2] + it.groupValues[3] + "<redacted>"
++        }
++        text = JWT.replace(text, "<jwt>")
++        text = EMAIL.replace(text, "<email>")
++        text = MAC.replace(text, "<mac>")
++        text = IPV4.replace(text, "<ip>")
++        text = IPV6.replace(text, "<ip>")
++        text = LONG_RUN.replace(text) { if (looksLikeToken(it.value)) "<token>" else it.value }
++        return text
++    }
++
++    /** One URL: scheme and host stay, user-info and fragment go, the path loses opaque segments, the query keeps v and t. */
++    internal fun redactUrl(raw: String): String {
++        var url = raw
++        var trailing = ""
++        while (url.isNotEmpty() && url.last() in ".,;:!?)]}") {
++            trailing = url.last() + trailing
++            url = url.dropLast(1)
++        }
++        val schemeEnd = url.indexOf("://")
++        if (schemeEnd < 0) return raw
++        val scheme = url.substring(0, schemeEnd).lowercase()
++        var rest = url.substring(schemeEnd + 3)
++        val hash = rest.indexOf('#')
++        if (hash >= 0) rest = rest.substring(0, hash)
++        var query = ""
++        val questionMark = rest.indexOf('?')
++        if (questionMark >= 0) {
++            query = rest.substring(questionMark + 1)
++            rest = rest.substring(0, questionMark)
++        }
++        val slash = rest.indexOf('/')
++        var authority = if (slash >= 0) rest.substring(0, slash) else rest
++        val path = if (slash >= 0) rest.substring(slash) else ""
++        val at = authority.lastIndexOf('@')
++        if (at >= 0) authority = authority.substring(at + 1)
++        authority = if (isIpLiteral(authority)) "<ip>" else authority.lowercase()
++        val kept = ArrayList<String>()
++        var removed = 0
++        for (param in query.split('&')) {
++            if (param.isEmpty()) continue
++            val equals = param.indexOf('=')
++            val name = (if (equals >= 0) param.substring(0, equals) else param).lowercase()
++            val value = if (equals >= 0) param.substring(equals + 1) else ""
++            if (name in KEPT_PARAMS && SAFE_VALUE.matches(value)) kept.add("$name=$value") else removed++
++        }
++        val queryText = if (kept.isEmpty()) "" else "?" + kept.joinToString("&")
++        val marker = if (removed > 0) " (+$removed params removed)" else ""
++        return "$scheme://$authority${redactPath(path)}$queryText$marker$trailing"
++    }
++
++    private fun redactPath(path: String): String {
++        if (path.isEmpty()) return ""
++        val cleaned = path.split('/').joinToString("/") { segment ->
++            if (segment.length >= 25 && looksLikeToken(segment)) "<id>" else segment
++        }
++        return if (cleaned.length > MAX_PATH_CHARS) cleaned.substring(0, MAX_PATH_CHARS) + "…" else cleaned
++    }
++
++    private fun isIpLiteral(authority: String): Boolean {
++        if (authority.startsWith("[")) return true
++        val host = authority.substringBefore(':')
++        return IPV4_LITERAL.matches(host)
++    }
++
++    private fun looksLikeToken(text: String): Boolean =
++        text.any { it.isDigit() } && text.any { it.isLetter() }
++}
+diff --git a/app/src/main/java/com/example/cleantube/diag/Report.kt b/app/src/main/java/com/example/cleantube/diag/Report.kt
+new file mode 100644
+index 0000000..9d7fb71
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/diag/Report.kt
+@@ -0,0 +1,247 @@
++package com.example.cleantube.diag
++
++import java.io.File
++import java.util.TreeMap
++import java.util.concurrent.Callable
++import java.util.concurrent.ConcurrentHashMap
++import java.util.concurrent.CopyOnWriteArrayList
++import java.util.concurrent.ExecutionException
++import java.util.concurrent.Executors
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.TimeoutException
++import java.util.concurrent.atomic.AtomicLong
++
++/** Which end of an over-long section survives: the start (crashes) or the end (logs). */
++enum class Keep { HEAD, TAIL }
++
++class ReportSection(
++    val title: String,
++    val maxChars: Int = 20_000,
++    val keep: Keep = Keep.HEAD,
++    val body: () -> String
++)
++
++/**
++ * Joins the sections into one text file. A section that throws becomes one line saying so and the report carries on;
++ * a section that is too long is cut at a line boundary with a note saying how much went.
++ */
++object ReportBuilder {
++    fun build(preamble: String, sections: List<ReportSection>): String {
++        val out = StringBuilder(preamble)
++        if (!preamble.endsWith("\n")) out.append('\n')
++        for (section in sections) {
++            out.append("\n==== ").append(section.title).append(" ====\n")
++            val text = try {
++                section.body()
++            } catch (t: Throwable) {
++                "(this section failed: ${t.javaClass.simpleName}: ${t.message})"
++            }
++            out.append(cap(text.trimEnd(), section.maxChars, section.keep)).append('\n')
++        }
++        return out.toString()
++    }
++
++    fun cap(text: String, maxChars: Int, keep: Keep): String {
++        if (text.length <= maxChars) return text
++        return when (keep) {
++            Keep.HEAD -> {
++                var cut = text.lastIndexOf('\n', maxChars)
++                if (cut <= 0) cut = maxChars
++                text.substring(0, cut) + "\n...(${text.length - cut} more characters cut)"
++            }
++            Keep.TAIL -> {
++                var cut = text.indexOf('\n', text.length - maxChars)
++                cut = if (cut < 0) text.length - maxChars else cut + 1
++                "...(${cut} earlier characters cut)\n" + text.substring(cut)
++            }
++        }
++    }
++}
++
++/** Named numbers that later milestones fill in (players created, wake locks held...); they appear in every report. */
++class CounterSet {
++    private val values = ConcurrentHashMap<String, AtomicLong>()
++
++    fun inc(name: String, by: Long = 1) {
++        values.computeIfAbsent(name) { AtomicLong() }.addAndGet(by)
++    }
++
++    fun set(name: String, value: Long) {
++        values.computeIfAbsent(name) { AtomicLong() }.set(value)
++    }
++
++    fun get(name: String): Long = values[name]?.get() ?: 0L
++
++    fun snapshot(): Map<String, Long> {
++        val sorted = TreeMap<String, Long>()
++        for ((key, value) in values) sorted[key] = value.get()
++        return sorted
++    }
++
++    fun format(): String {
++        val snap = snapshot()
++        if (snap.isEmpty()) return "(none yet)"
++        return snap.entries.joinToString("\n") { "${it.key} = ${it.value}" }
++    }
++}
++
++object Counters {
++    private val all = CounterSet()
++    fun inc(name: String, by: Long = 1) = all.inc(name, by)
++    fun set(name: String, value: Long) = all.set(name, value)
++    fun get(name: String): Long = all.get(name)
++    fun snapshot(): Map<String, Long> = all.snapshot()
++    fun format(): String = all.format()
++}
++
++/** Notes the user typed with Add a note, one per line in a small file; the oldest go first. */
++class NotesStore(private val file: File, private val maxNotes: Int = 60, private val maxChars: Int = 2000) {
++    private val lock = Any()
++
++    fun add(epochMs: Long, text: String) {
++        val flat = text.replace("\r", "").replace("\n", " / ").trim().take(maxChars)
++        if (flat.isEmpty()) return
++        synchronized(lock) {
++            try {
++                file.parentFile?.mkdirs()
++                val lines = (if (file.exists()) file.readLines(Charsets.UTF_8) else emptyList()) + "$epochMs\t$flat"
++                file.writeText(lines.takeLast(maxNotes).joinToString("\n") + "\n", Charsets.UTF_8)
++            } catch (_: Throwable) {
++            }
++        }
++    }
++
++    fun readAll(formatTime: (Long) -> String): String = synchronized(lock) {
++        try {
++            if (!file.exists()) return@synchronized ""
++            file.readLines(Charsets.UTF_8).mapNotNull { line ->
++                val tab = line.indexOf('\t')
++                val at = if (tab > 0) line.substring(0, tab).toLongOrNull() else null
++                if (at == null) null else formatTime(at) + "  " + line.substring(tab + 1)
++            }.joinToString("\n")
++        } catch (_: Throwable) {
++            ""
++        }
++    }
++
++    fun count(): Int = synchronized(lock) {
++        try {
++            if (file.exists()) file.readLines(Charsets.UTF_8).count { it.isNotBlank() } else 0
++        } catch (_: Throwable) {
++            0
++        }
++    }
++}
++
++/** Picks the records of one tag out of the event log text, for the report's Freezes and StrictMode sections. */
++object EventLogFilter {
++    /**
++     * A record starts at a line that begins with a digit (the time) and continues over the lines indented by four spaces.
++     * Returns the newest [maxRecords] records whose tag is [tag], oldest first, or a note when there are none.
++     */
++    fun byTag(log: String, tag: String, maxRecords: Int): String {
++        val marker = "] $tag: "
++        val records = ArrayList<String>()
++        var current: StringBuilder? = null
++        var wanted = false
++        fun close() {
++            val done = current
++            if (done != null && wanted) records.add(done.toString().trimEnd())
++            current = null
++            wanted = false
++        }
++        for (line in log.lineSequence()) {
++            if (line.isNotEmpty() && line[0].isDigit()) {
++                close()
++                current = StringBuilder(line).append('\n')
++                wanted = line.contains(marker)
++            } else {
++                current?.append(line)?.append('\n')
++            }
++        }
++        close()
++        if (records.isEmpty()) return "(none recorded)"
++        return records.takeLast(maxRecords).joinToString("\n")
++    }
++}
++
++enum class CheckStatus(val label: String) { OK("OK  "), WARN("WARN"), FAIL("FAIL"), SKIPPED("SKIP") }
++
++class CheckResult(val status: CheckStatus, val detail: String)
++
++/** A read-only probe. It is started with Run checks and listed in the report; it exists in release builds too. */
++class DiagCheck(val id: String, val title: String, val run: () -> CheckResult)
++
++/** A test that crashes or damages something on purpose to prove recovery. Offered in debug builds only. */
++class DiagTool(val id: String, val title: String, val hint: String, val run: () -> String)
++
++/** Where later milestones register their checks and tools; registering the same id again replaces the old entry. */
++object DiagRegistry {
++    private val checkList = CopyOnWriteArrayList<DiagCheck>()
++    private val toolList = CopyOnWriteArrayList<DiagTool>()
++
++    fun addCheck(check: DiagCheck) {
++        checkList.removeAll { it.id == check.id }
++        checkList.add(check)
++    }
++
++    fun addTool(tool: DiagTool) {
++        toolList.removeAll { it.id == tool.id }
++        toolList.add(tool)
++    }
++
++    fun checks(): List<DiagCheck> = checkList.toList()
++    fun tools(): List<DiagTool> = toolList.toList()
++}
++
++object CheckRunner {
++    /** Runs every check at the same time, each with its own time limit; a check that throws or hangs becomes a FAIL line. */
++    fun runAll(checks: List<DiagCheck>, perCheckTimeoutMs: Long): List<Pair<DiagCheck, CheckResult>> {
++        if (checks.isEmpty()) return emptyList()
++        val pool = Executors.newCachedThreadPool { runnable ->
++            Thread(runnable, "diag-check").apply { isDaemon = true }
++        }
++        try {
++            val started = checks.map { check -> check to pool.submit(Callable { check.run() }) }
++            return started.map { (check, future) ->
++                val result = try {
++                    future.get(perCheckTimeoutMs, TimeUnit.MILLISECONDS)
++                } catch (_: TimeoutException) {
++                    future.cancel(true)
++                    CheckResult(CheckStatus.FAIL, "did not finish within $perCheckTimeoutMs ms")
++                } catch (e: ExecutionException) {
++                    val cause = e.cause
++                    CheckResult(CheckStatus.FAIL, "threw ${cause?.javaClass?.simpleName}: ${cause?.message}")
++                } catch (_: InterruptedException) {
++                    Thread.currentThread().interrupt()
++                    CheckResult(CheckStatus.FAIL, "interrupted")
++                }
++                check to result
++            }
++        } finally {
++            pool.shutdown()
++        }
++    }
++
++    fun format(results: List<Pair<DiagCheck, CheckResult>>): String {
++        if (results.isEmpty()) return "(no checks registered)"
++        return results.joinToString("\n") { (check, result) ->
++            "[${result.status.label}] ${check.title}: ${result.detail}"
++        }
++    }
++}
++
++object Sizes {
++    fun human(bytes: Long): String {
++        if (bytes < 0) return "unknown"
++        if (bytes < 1024) return "$bytes B"
++        val units = arrayOf("KB", "MB", "GB", "TB")
++        var value = bytes.toDouble()
++        var index = -1
++        while (value >= 1024.0 && index < units.lastIndex) {
++            value /= 1024.0
++            index++
++        }
++        return String.format(java.util.Locale.US, "%.1f %s", value, units[index])
++    }
++}
+diff --git a/app/src/main/java/com/example/cleantube/diag/RotatingLog.kt b/app/src/main/java/com/example/cleantube/diag/RotatingLog.kt
+new file mode 100644
+index 0000000..ea2b029
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/diag/RotatingLog.kt
+@@ -0,0 +1,103 @@
++package com.example.cleantube.diag
++
++import java.io.BufferedOutputStream
++import java.io.File
++import java.io.FileOutputStream
++
++/**
++ * The event log on disk: two files of at most [maxBytes] each (`events.log` and `events.1.log`). When the current file
++ * is full it becomes the previous one and the oldest lines are gone, so the log can never grow past about twice the cap.
++ * All methods are safe to call from any thread; a failing disk never throws out of here.
++ */
++class RotatingLog(
++    private val dir: File,
++    baseName: String = "events",
++    private val maxBytes: Long = 256 * 1024
++) {
++    private val lock = Any()
++    private val current = File(dir, "$baseName.log")
++    private val previous = File(dir, "$baseName.1.log")
++    private var out: BufferedOutputStream? = null
++    private var size = 0L
++
++    @Volatile
++    var failures = 0
++        private set
++
++    /** Appends each line followed by a newline, rotating first when the current file would pass the cap. */
++    fun append(lines: List<String>) {
++        if (lines.isEmpty()) return
++        synchronized(lock) {
++            try {
++                for (line in lines) {
++                    val bytes = (line + "\n").toByteArray(Charsets.UTF_8)
++                    var stream = open()
++                    if (size > 0 && size + bytes.size > maxBytes) {
++                        rotate()
++                        stream = open()
++                    }
++                    stream.write(bytes)
++                    size += bytes.size
++                }
++                out?.flush()
++            } catch (t: Throwable) {
++                failures++
++                closeQuietly()
++            }
++        }
++    }
++
++    /** The previous file followed by the current one, as text. Empty when nothing was written yet. */
++    fun readAll(): String = synchronized(lock) {
++        try {
++            out?.flush()
++            val first = if (previous.exists()) previous.readText(Charsets.UTF_8) else ""
++            val second = if (current.exists()) current.readText(Charsets.UTF_8) else ""
++            first + second
++        } catch (t: Throwable) {
++            failures++
++            ""
++        }
++    }
++
++    fun totalBytes(): Long = synchronized(lock) {
++        (if (previous.exists()) previous.length() else 0L) + (if (current.exists()) current.length() else 0L)
++    }
++
++    fun fileCount(): Int = synchronized(lock) {
++        (if (previous.exists()) 1 else 0) + (if (current.exists()) 1 else 0)
++    }
++
++    fun clear() {
++        synchronized(lock) {
++            closeQuietly()
++            previous.delete()
++            current.delete()
++            size = 0L
++        }
++    }
++
++    private fun open(): BufferedOutputStream {
++        out?.let { return it }
++        dir.mkdirs()
++        size = if (current.exists()) current.length() else 0L
++        val stream = BufferedOutputStream(FileOutputStream(current, true), 16 * 1024)
++        out = stream
++        return stream
++    }
++
++    private fun rotate() {
++        closeQuietly()
++        previous.delete()
++        if (!current.renameTo(previous)) current.delete()
++        size = 0L
++    }
++
++    private fun closeQuietly() {
++        try {
++            out?.close()
++        } catch (_: Throwable) {
++        }
++        out = null
++    }
++}
+diff --git a/app/src/main/java/com/example/cleantube/diag/SystemProbes.kt b/app/src/main/java/com/example/cleantube/diag/SystemProbes.kt
+new file mode 100644
+index 0000000..345d162
+--- /dev/null
++++ b/app/src/main/java/com/example/cleantube/diag/SystemProbes.kt
+@@ -0,0 +1,231 @@
++package com.example.cleantube.diag
++
++import android.app.ActivityManager
++import android.app.ApplicationExitInfo
++import android.content.Context
++import android.os.Build
++import android.os.Handler
++import android.os.Looper
++import android.os.StrictMode
++import android.os.SystemClock
++import androidx.annotation.RequiresApi
++import java.util.concurrent.Executors
++
++/**
++ * Why did the last process end? Android 11 and later keep a short history of how each process of the app ended (user swipe,
++ * crash, low memory, freeze). It is the one source that explains a silent disappearance, so it is read at every start,
++ * written to the event log, and listed in full in the report.
++ */
++object ExitInfoReader {
++    @RequiresApi(Build.VERSION_CODES.R)
++    fun read(context: Context, max: Int): List<ExitRecord> {
++        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
++        val infos = am.getHistoricalProcessExitReasons(context.packageName, 0, max)
++        return infos.map { info ->
++            ExitRecord(
++                timestampMs = info.timestamp,
++                pid = info.pid,
++                processName = info.processName,
++                reason = info.reason,
++                status = info.status,
++                importance = info.importance,
++                description = info.description,
++                pssKb = info.pss,
++                rssKb = info.rss,
++                trace = if (info.reason == ApplicationExitInfo.REASON_ANR) readTrace(info) else null
++            )
++        }
++    }
++
++    /** The first 8,000 characters of an ANR trace; null when the system kept none. */
++    @RequiresApi(Build.VERSION_CODES.R)
++    private fun readTrace(info: ApplicationExitInfo): String? =
++        try {
++            info.traceInputStream?.use { stream ->
++                stream.bufferedReader().use { reader ->
++                    val buffer = CharArray(8000)
++                    val count = reader.read(buffer)
++                    if (count > 0) String(buffer, 0, count) else null
++                }
++            }
++        } catch (_: Throwable) {
++            null
++        }
++
++    /** Writes one line per exit that is newer than the last one seen, then remembers the newest. Call from a background thread. */
++    fun logNewExits(context: Context) {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
++            Diag.i("exit", "exit records need Android 11 or newer; this phone has API ${Build.VERSION.SDK_INT}")
++            return
++        }
++        val prefs = context.getSharedPreferences("diag_state", Context.MODE_PRIVATE)
++        val last = prefs.getLong("last_exit_ts", 0L)
++        var newest = last
++        for (record in read(context, 8).sortedBy { it.timestampMs }) {
++            if (record.timestampMs <= last) continue
++            val level = if (ExitReasons.isAbnormal(record.reason)) Level.WARN else Level.INFO
++            val description = record.description?.let { " desc=$it" }.orEmpty()
++            Diag.log(
++                level,
++                "exit",
++                "previous process ended: ${SystemNames.exitReason(record.reason)}(${record.reason}) at " +
++                    "${DiagRuntime.formatter.time(record.timestampMs)} pid ${record.pid} " +
++                    "importance ${SystemNames.importance(record.importance)}$description"
++            )
++            Counters.inc("exit.${SystemNames.exitReason(record.reason)}")
++            if (record.timestampMs > newest) newest = record.timestampMs
++        }
++        if (newest != last) prefs.edit().putLong("last_exit_ts", newest).apply()
++    }
++
++    fun describeAll(context: Context): String {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return "(needs Android 11 or newer; this phone has API ${Build.VERSION.SDK_INT})"
++        val records = read(context, 10)
++        if (records.isEmpty()) return "(Android has no exit records for this app yet)"
++        return Redactor.redact(records.joinToString("\n\n") { ExitReasons.format(it) { ms -> DiagRuntime.formatter.time(ms) } })
++    }
++}
++
++/**
++ * StrictMode in debug builds: reports disk, network and slow calls on the main thread, and leaked objects, each counted once
++ * per place in the app's own code. Release builds do not run it.
++ */
++object StrictModeSetup {
++    val violations = ViolationAggregator()
++
++    fun install() {
++        val executor = Executors.newSingleThreadExecutor { runnable ->
++            Thread(runnable, "strictmode-report").apply { isDaemon = true }
++        }
++        val threadPolicy = StrictMode.ThreadPolicy.Builder().detectAll().penaltyLog()
++        val vmPolicy = StrictMode.VmPolicy.Builder().detectAll().penaltyLog()
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
++            threadPolicy.penaltyListener(executor, StrictMode.OnThreadViolationListener { violation -> report(violation) })
++            vmPolicy.penaltyListener(executor, StrictMode.OnVmViolationListener { violation -> report(violation) })
++        }
++        StrictMode.setThreadPolicy(threadPolicy.build())
++        StrictMode.setVmPolicy(vmPolicy.build())
++        Diag.i("strictmode", "StrictMode is on (debug build)")
++    }
++
++    private fun report(violation: Throwable) {
++        try {
++            val type = violation.javaClass.simpleName
++            Counters.inc("strictmode.$type")
++            val kind = violations.record(type, violation.stackTrace.map { it.toString() })
++            if (kind != null) Diag.w("strictmode", "$type at ${kind.where}\n${kind.frames}")
++        } catch (_: Throwable) {
++        }
++    }
++}
++
++/**
++ * Notices when the main thread stops answering. While the app is in the foreground a daemon thread asks the main thread, twice a
++ * second, to answer a ping. If it has not answered after two seconds the main thread's stack is written to the event log, and
++ * again at four and eight seconds; the first frame in the app's own code is the line that blocked.
++ */
++object StallWatchdog {
++    private val tracker = StallTracker(thresholdMs = 2000)
++    private val main = Handler(Looper.getMainLooper())
++
++    @Volatile
++    private var foreground = false
++
++    @Volatile
++    private var running = false
++
++    private val ping = Runnable {
++        val blocked = tracker.pong(SystemClock.uptimeMillis())
++        if (blocked != null) {
++            Counters.inc("stall.count")
++            Diag.w("stall", "main thread answered again after $blocked ms")
++        }
++    }
++
++    fun start() {
++        if (running) return
++        running = true
++        val thread = Thread({ loop() }, "stall-watchdog")
++        thread.isDaemon = true
++        thread.start()
++    }
++
++    fun setForeground(value: Boolean) {
++        foreground = value
++        if (!value) tracker.reset()
++    }
++
++    private fun loop() {
++        while (running) {
++            try {
++                Thread.sleep(500)
++                if (!foreground) continue
++                when (val action = tracker.tick(SystemClock.uptimeMillis())) {
++                    is StallTracker.Action.PostPing -> main.post(ping)
++                    is StallTracker.Action.Sample -> sample(action)
++                    is StallTracker.Action.None -> Unit
++                }
++            } catch (_: InterruptedException) {
++                return
++            } catch (_: Throwable) {
++            }
++        }
++    }
++
++    private fun sample(action: StallTracker.Action.Sample) {
++        val frames = Looper.getMainLooper().thread.stackTrace.map { it.toString() }
++        val firstApp = frames.firstOrNull { it.startsWith("com.example.cleantube") } ?: "(none in the app's code)"
++        Counters.inc("stall.samples")
++        Diag.w(
++            "stall",
++            "main thread blocked for ${action.blockedMs} ms (sample ${action.number}); first app frame: $firstApp\n" +
++                frames.take(25).joinToString("\n") { "    at $it" }
++        )
++    }
++}
++
++/**
++ * Reads the end of the system log. Without developer options the app can still ask `logcat` for its own entries on most
++ * phones; the report says plainly when this phone refuses.
++ */
++object LogcatReader {
++    class Result(val ok: Boolean, val lines: List<String>, val note: String)
++
++    fun read(maxLines: Int, timeoutMs: Long = 4000): Result {
++        var process: Process? = null
++        try {
++            val started: Process = ProcessBuilder("logcat", "-d", "-v", "threadtime", "-t", maxLines.toString())
++                .redirectErrorStream(true)
++                .start()
++            process = started
++            val lines = ArrayList<String>()
++            val reader = Thread({
++                try {
++                    started.inputStream.bufferedReader().useLines { sequence ->
++                        for (line in sequence) synchronized(lines) { lines.add(line) }
++                    }
++                } catch (_: Throwable) {
++                }
++            }, "diag-logcat")
++            reader.isDaemon = true
++            reader.start()
++            reader.join(timeoutMs)
++            val finished = !reader.isAlive
++            if (!finished) started.destroy()
++            val copy = synchronized(lines) { ArrayList(lines) }
++            val note = when {
++                !finished -> "stopped after $timeoutMs ms"
++                copy.isEmpty() -> "the system log returned no lines"
++                else -> "ok"
++            }
++            return Result(copy.isNotEmpty(), copy, note)
++        } catch (t: Throwable) {
++            return Result(false, emptyList(), "could not run logcat: ${t.javaClass.simpleName}: ${t.message}")
++        } finally {
++            try {
++                process?.destroy()
++            } catch (_: Throwable) {
++            }
++        }
++    }
++}
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 9f52701..d52289b 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -49,6 +49,30 @@
+     <string name="player_zoom_reset">Reset zoom</string>
+     <string name="player_zoom_reset_description">Reset video zoom</string>
+     <string name="player_pip_unavailable">Picture-in-picture is unavailable. Check the app’s picture-in-picture permission in Settings.</string>
++    <string name="diag_title">Diagnostics %1$s</string>
++    <string name="diag_share">Share report</string>
++    <string name="diag_save">Save to Downloads</string>
++    <string name="diag_note">Add a note</string>
++    <string name="diag_checks">Run checks</string>
++    <string name="diag_tools">Debug tools</string>
++    <string name="diag_copy">Copy text</string>
++    <string name="diag_close">Close</string>
++    <string name="diag_cancel">Cancel</string>
++    <string name="diag_run">Run</string>
++    <string name="diag_note_hint">What were you doing, and what went wrong?</string>
++    <string name="diag_note_save">Save note</string>
++    <string name="diag_note_added">Note added to the report</string>
++    <string name="diag_building">Building the report. This takes a few seconds.</string>
++    <string name="diag_working">Working…</string>
++    <string name="diag_saved">Saved to %1$s</string>
++    <string name="diag_share_title">Send the report</string>
++    <string name="diag_open_failed">The share sheet could not open. Use Save to Downloads instead.</string>
++    <string name="diag_failed">That did not work: %1$s</string>
++    <string name="diag_no_events">No events recorded yet.</string>
++    <string name="diag_no_tools">This build has no debug tools.</string>
++    <string name="diag_hint_recent">Newest events first. Share report sends everything: checks, crashes, why earlier runs ended, and the full event log.</string>
++    <string name="diag_copied">Copied</string>
++    <string name="diag_summary">%1$s · %2$d crash file(s) · %3$d note(s) · running %4$s</string>
+     <plurals name="library_saved_count">
+         <item quantity="one">%d item saved</item>
+         <item quantity="other">%d items saved</item>
+diff --git a/app/src/main/res/xml/diag_file_paths.xml b/app/src/main/res/xml/diag_file_paths.xml
+new file mode 100644
+index 0000000..3bf005f
+--- /dev/null
++++ b/app/src/main/res/xml/diag_file_paths.xml
+@@ -0,0 +1,7 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- The only folder the diagnostics FileProvider can hand out: the report that is being shared, in the cache folder. -->
++<paths>
++    <cache-path
++        name="diag_reports"
++        path="diag-share/" />
++</paths>
+diff --git a/app/src/test/java/com/example/cleantube/diag/CrashTest.kt b/app/src/test/java/com/example/cleantube/diag/CrashTest.kt
+new file mode 100644
+index 0000000..5061c64
+--- /dev/null
++++ b/app/src/test/java/com/example/cleantube/diag/CrashTest.kt
+@@ -0,0 +1,152 @@
++package com.example.cleantube.diag
++
++import org.junit.After
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Before
++import org.junit.Test
++import java.io.File
++import java.nio.file.Files
++
++class CrashTest {
++    private lateinit var dir: File
++
++    @Before
++    fun setUp() {
++        dir = Files.createTempDirectory("crash").toFile()
++    }
++
++    @After
++    fun tearDown() {
++        dir.deleteRecursively()
++    }
++
++    private fun deep(depth: Int): Throwable =
++        if (depth == 0) IllegalStateException("root") else RuntimeException("level $depth", deep(depth - 1))
++
++    @Test
++    fun stackTextListsTheCauseChainAndCapsFrames() {
++        val text = CrashFormat.stackText(RuntimeException("outer", IllegalArgumentException("inner")), maxFrames = 2)
++        val lines = text.lines()
++        assertEquals("java.lang.RuntimeException: outer", lines[0])
++        assertTrue(text, text.contains("Caused by: java.lang.IllegalArgumentException: inner"))
++        assertTrue(text, text.contains("    ... "))
++        assertTrue(text, text.contains(" more"))
++    }
++
++    @Test
++    fun stackTextStopsAtTheCauseLimitAndSurvivesACycle() {
++        val limited = CrashFormat.stackText(deep(20), maxFrames = 1, maxCauses = 3)
++        assertEquals(4, limited.lines().count { it.startsWith("java.lang") || it.startsWith("Caused by") })
++
++        val a = RuntimeException("a")
++        val b = RuntimeException("b", a)
++        a.initCause(b)
++        val cyclic = CrashFormat.stackText(a, maxFrames = 1)
++        assertEquals(2, cyclic.lines().count { it.startsWith("java.lang") || it.startsWith("Caused by") })
++    }
++
++    @Test
++    fun stackTextToleratesAMessageThatThrows() {
++        val nasty = object : RuntimeException() {
++            override val message: String get() = throw IllegalStateException("no message for you")
++        }
++        assertTrue(CrashFormat.stackText(nasty, maxFrames = 1).startsWith("com.example.cleantube.diag.CrashTest$"))
++    }
++
++    @Test
++    fun theStoreKeepsTheNewestFiveNewestFirst() {
++        val store = CrashStore(dir, keep = 5)
++        for (i in 1..7) assertNotNull(store.write(1000L + i, "crash $i"))
++        assertEquals(5, store.count())
++        assertEquals(listOf(1007L, 1006L, 1005L, 1004L, 1003L), store.files().map { store.epochOf(it) })
++        val recent = store.readRecent(2, 5)
++        assertEquals(2, recent.size)
++        assertEquals(1007L, recent[0].first)
++        assertEquals("crash\n...(cut)", recent[0].second)
++    }
++
++    @Test
++    fun theStoreOnAnUnwritableDiskReturnsNull() {
++        val blocker = File(dir, "blocked")
++        blocker.writeText("file")
++        assertNull(CrashStore(File(blocker, "sub")).write(1L, "x"))
++    }
++
++    private fun handler(
++        store: CrashStore,
++        previous: Thread.UncaughtExceptionHandler?,
++        header: () -> String = { "App: test 1.0\n" },
++        logged: MutableList<String> = ArrayList()
++    ) = CrashHandler(
++        store = store,
++        previous = previous,
++        header = header,
++        recentLines = { listOf("line one", "line two a@b.co") },
++        redact = Redactor::redact,
++        clock = { 5_000L },
++        formatTime = { "T$it" },
++        flushLog = { },
++        logLine = { message, error -> logged.add("$message | ${error.message}") }
++    )
++
++    @Test
++    fun aCrashIsWrittenBeforeTheOldHandlerRuns() {
++        val store = CrashStore(dir)
++        var previousSaw: String? = null
++        var fileExistedWhenPreviousRan = false
++        val previous = Thread.UncaughtExceptionHandler { t, e ->
++            previousSaw = "${t.name}:${e.message}"
++            fileExistedWhenPreviousRan = store.count() == 1
++        }
++        val logged = ArrayList<String>()
++        val h = handler(store, previous, logged = logged)
++        h.uncaughtException(Thread.currentThread(), IllegalStateException("boom for jane@example.org"))
++
++        assertTrue(fileExistedWhenPreviousRan)
++        assertEquals("${Thread.currentThread().name}:boom for jane@example.org", previousSaw)
++        val text = store.readRecent(1, 10_000).single().second
++        assertTrue(text, text.startsWith("CleanTube crash\nTime: T5000\nThread: ${Thread.currentThread().name}\nApp: test 1.0\n"))
++        assertTrue(text, text.contains("java.lang.IllegalStateException: boom for <email>"))
++        assertTrue(text, text.contains("Last events before the crash:\nline one\nline two <email>\n"))
++        assertFalse(text.contains("jane@example.org"))
++        assertEquals(1, logged.size)
++    }
++
++    @Test
++    fun theOldHandlerStillRunsWhenWritingFailsOrTheHeaderThrows() {
++        val blocker = File(dir, "blocked")
++        blocker.writeText("file")
++        var calls = 0
++        val previous = Thread.UncaughtExceptionHandler { _, _ -> calls++ }
++        handler(CrashStore(File(blocker, "sub")), previous).uncaughtException(Thread.currentThread(), RuntimeException("x"))
++        assertEquals(1, calls)
++
++        val store = CrashStore(dir)
++        handler(store, previous, header = { throw IllegalStateException("header broke") })
++            .uncaughtException(Thread.currentThread(), RuntimeException("y"))
++        assertEquals(2, calls)
++        assertEquals(1, store.count())     // the crash was still recorded, without a header
++    }
++
++    @Test
++    fun aSecondCrashWhileHandlingOnlyReachesTheOldHandler() {
++        val store = CrashStore(dir)
++        var calls = 0
++        val previous = Thread.UncaughtExceptionHandler { _, _ -> calls++ }
++        val h = handler(store, previous)
++        h.uncaughtException(Thread.currentThread(), RuntimeException("first"))
++        h.uncaughtException(Thread.currentThread(), RuntimeException("second"))
++        assertEquals(2, calls)
++        assertEquals(1, store.count())
++    }
++
++    @Test
++    fun noOldHandlerIsFine() {
++        handler(CrashStore(dir), null).uncaughtException(Thread.currentThread(), RuntimeException("x"))
++        assertEquals(1, CrashStore(dir).count())
++    }
++}
+diff --git a/app/src/test/java/com/example/cleantube/diag/EventLogTest.kt b/app/src/test/java/com/example/cleantube/diag/EventLogTest.kt
+new file mode 100644
+index 0000000..9f4bb3e
+--- /dev/null
++++ b/app/src/test/java/com/example/cleantube/diag/EventLogTest.kt
+@@ -0,0 +1,217 @@
++package com.example.cleantube.diag
++
++import org.junit.After
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Before
++import org.junit.Test
++import java.io.File
++import java.nio.file.Files
++import java.time.Instant
++import java.time.ZoneOffset
++import java.util.concurrent.CountDownLatch
++import kotlin.concurrent.thread
++
++class EventLogTest {
++    private lateinit var dir: File
++    private val zone = ZoneOffset.ofHours(3)
++    private val formatter = LineFormatter(zone)
++    private val noon = Instant.parse("2026-12-07T09:45:03.123Z").toEpochMilli()
++
++    @Before
++    fun setUp() {
++        dir = Files.createTempDirectory("eventlog").toFile()
++    }
++
++    @After
++    fun tearDown() {
++        dir.deleteRecursively()
++    }
++
++    // ---- line format -------------------------------------------------------------------------------------------
++
++    @Test
++    fun aLineStartsWithTheTimeAndNamesLevelThreadAndTag() {
++        assertEquals(
++            "2026-12-07T12:45:03.123+03:00 I [main] web: page started",
++            formatter.format(noon, Level.INFO, "main", "web", "page started")
++        )
++        assertEquals(
++            "2026-12-07T12:45:03.000+03:00 N [main] note: x",
++            formatter.format(Instant.parse("2026-12-07T09:45:03Z").toEpochMilli(), Level.NOTE, "main", "note", "x")
++        )
++    }
++
++    @Test
++    fun severalLinesStayOneRecordAndControlCharactersAreCleaned() {
++        assertEquals(
++            "2026-12-07T12:45:03.123+03:00 E [t] x: first\n    second\n    third",
++            formatter.format(noon, Level.ERROR, "t", "x", "first\nsecond\nthird")
++        )
++        assertEquals("a bc\td", LineFormatter.sanitize("a\u0000b\rc\td"))
++    }
++
++    @Test
++    fun aVeryLongMessageIsCutWithACount() {
++        val short = LineFormatter(zone, maxChars = 10)
++        val line = short.format(noon, Level.INFO, "t", "x", "0123456789ABCDEF")
++        assertTrue(line, line.endsWith("0123456789 ...(+6 chars)"))
++    }
++
++    // ---- rotating file -----------------------------------------------------------------------------------------
++
++    @Test
++    fun theLogNeverGrowsPastTwiceItsCap() {
++        val log = RotatingLog(dir, maxBytes = 200)
++        val lines = (1..100).map { "line %03d ".format(it) + "x".repeat(15) }   // 25 bytes with the newline
++        for (chunk in lines.chunked(7)) log.append(chunk)
++        assertTrue("total ${log.totalBytes()}", log.totalBytes() <= 400)
++        assertEquals(2, log.fileCount())
++        val text = log.readAll()
++        assertTrue(text.contains("line 100"))
++        assertFalse(text.contains("line 001"))
++        // order is preserved across the two files
++        val numbers = text.lines().filter { it.isNotBlank() }.map { it.substring(5, 8).toInt() }
++        assertEquals(numbers.sorted(), numbers)
++        assertEquals(100, numbers.last())
++    }
++
++    @Test
++    fun anEmptyLogReadsAsEmptyAndCanBeClearedAndReused() {
++        val log = RotatingLog(dir)
++        assertEquals("", log.readAll())
++        log.append(listOf("a", "b"))
++        assertEquals("a\nb\n", log.readAll())
++        log.clear()
++        assertEquals("", log.readAll())
++        log.append(listOf("c"))
++        assertEquals("c\n", log.readAll())
++    }
++
++    @Test
++    fun textRoundTripsAsUtf8() {
++        val log = RotatingLog(dir)
++        log.append(listOf("héllo ✓ …"))
++        assertEquals("héllo ✓ …\n", log.readAll())
++    }
++
++    @Test
++    fun manyThreadsMayWriteAtOnce() {
++        val log = RotatingLog(dir, maxBytes = 10_000_000)
++        val done = CountDownLatch(4)
++        repeat(4) { t ->
++            thread {
++                repeat(500) { n -> log.append(listOf("t$t line $n")) }
++                done.countDown()
++            }
++        }
++        done.await()
++        assertEquals(2000, log.readAll().lines().count { it.isNotBlank() })
++        assertEquals(0, log.failures)
++    }
++
++    @Test
++    fun aDiskThatRefusesNeverThrows() {
++        val blocker = File(dir, "blocked")
++        blocker.writeText("a plain file where the directory should be")
++        val log = RotatingLog(File(blocker, "sub"))
++        log.append(listOf("x"))            // must not throw
++        assertEquals("", log.readAll())
++        assertTrue(log.failures > 0)
++    }
++
++    // ---- logger ------------------------------------------------------------------------------------------------
++
++    private fun newLogger(
++        mirror: ((Level, String, String) -> Unit)? = null,
++        cap: Long = 256 * 1024
++    ) = DiagLogger(RotatingLog(dir, maxBytes = cap), formatter, mirror = mirror, clock = { noon })
++
++    @Test
++    fun loggedLinesReachTheFileAfterAFlushAndAreRedacted() {
++        val logger = newLogger()
++        logger.log(Level.INFO, "download", "starting url=https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=abc user=a@b.co")
++        assertTrue(logger.flush(2000))
++        val text = logger.readAll()
++        assertTrue(text, text.contains("I [") && text.contains("download: starting url=https://www.youtube.com/watch?v=dQw4w9WgXcQ (+1 params removed) user=<email>"))
++        assertEquals(1, logger.recent(10).size)
++        logger.shutdown()
++    }
++
++    @Test
++    fun anExceptionIsWrittenWithItsClassMessageAndFrames() {
++        val logger = newLogger()
++        logger.log(Level.ERROR, "download", "failed", IllegalStateException("boom for x@y.org"))
++        val text = logger.readAll()
++        assertTrue(text, text.contains("java.lang.IllegalStateException: boom for <email>"))
++        assertTrue(text, text.contains("    at "))
++        logger.shutdown()
++    }
++
++    @Test
++    fun theMemoryRingKeepsTheNewestLinesOnly() {
++        val logger = DiagLogger(null, formatter, clock = { noon }, ringCapacity = 5)
++        repeat(12) { logger.log(Level.INFO, "t", "m$it") }
++        val recent = logger.recent(100)
++        assertEquals(5, recent.size)
++        assertTrue(recent.first().endsWith("t: m7"))
++        assertTrue(recent.last().endsWith("t: m11"))
++        logger.shutdown()
++    }
++
++    @Test
++    fun aFailingMirrorOrRedactorNeverBreaksLogging() {
++        val logger = DiagLogger(
++            RotatingLog(dir), formatter, clock = { noon },
++            mirror = { _, _, _ -> throw IllegalStateException("mirror down") }
++        )
++        logger.log(Level.INFO, "t", "still written")
++        assertTrue(logger.readAll().contains("still written"))
++        assertTrue(logger.stats().internalErrors >= 1)
++        logger.shutdown()
++
++        val broken = DiagLogger(RotatingLog(dir), formatter, redact = { throw IllegalStateException("x") })
++        broken.log(Level.INFO, "t", "never thrown")      // must not throw
++        assertTrue(broken.stats().internalErrors >= 1)
++        broken.shutdown()
++    }
++
++    @Test
++    fun floodingTheLogKeepsItUnderTheCap() {
++        val logger = newLogger(cap = 20_000)
++        repeat(5000) { logger.log(Level.INFO, "flood", "line $it " + "x".repeat(60)) }
++        assertTrue(logger.flush(5000))
++        val stats = logger.stats()
++        assertTrue("bytes ${stats.bytesOnDisk}", stats.bytesOnDisk <= 40_200)
++        assertEquals(2, stats.filesOnDisk)
++        assertTrue(logger.readAll().contains("line 4999"))
++        logger.shutdown()
++    }
++
++    @Test
++    fun theMirrorSeesTheRedactedMessage() {
++        val seen = ArrayList<String>()
++        val logger = newLogger(mirror = { level, tag, message -> seen.add("${level.letter}/$tag/$message") })
++        logger.log(Level.WARN, "net", "ip 203.0.113.9 refused")
++        assertEquals(listOf("W/net/ip <ip> refused"), seen)
++        logger.shutdown()
++    }
++
++    @Test
++    fun theFacadeKeepsEarlyLinesUntilTheLoggerIsInstalled() {
++        // Diag is a process-wide singleton, so this is the only test that installs one.
++        Diag.i("early", "before install")
++        assertFalse(Diag.isInstalled())
++        val logger = newLogger()
++        Diag.install(logger)
++        Diag.w("late", "after install")
++        val text = logger.readAll()
++        assertTrue(text, text.indexOf("before install") in 0 until text.indexOf("after install"))
++        assertTrue(Diag.isInstalled())
++        assertEquals(2, Diag.recent(10).size)
++        Diag.note("typed by me")
++        assertTrue(Diag.readAll().contains("N [") && Diag.readAll().contains("note: typed by me"))
++        logger.shutdown()
++    }
++}
+diff --git a/app/src/test/java/com/example/cleantube/diag/ProbesTest.kt b/app/src/test/java/com/example/cleantube/diag/ProbesTest.kt
+new file mode 100644
+index 0000000..bf37ca3
+--- /dev/null
++++ b/app/src/test/java/com/example/cleantube/diag/ProbesTest.kt
+@@ -0,0 +1,227 @@
++package com.example.cleantube.diag
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class ProbesTest {
++    // ---- names -------------------------------------------------------------------------------------------------
++
++    @Test
++    fun everyExitReasonOfAndroid11To14HasItsName() {
++        val names = (0..16).map { SystemNames.exitReason(it) }
++        assertEquals(
++            listOf(
++                "UNKNOWN", "EXIT_SELF", "SIGNALED", "LOW_MEMORY", "CRASH", "CRASH_NATIVE", "ANR",
++                "INITIALIZATION_FAILURE", "PERMISSION_CHANGE", "EXCESSIVE_RESOURCE_USAGE", "USER_REQUESTED",
++                "USER_STOPPED", "DEPENDENCY_DIED", "OTHER", "FREEZER", "PACKAGE_STATE_CHANGE", "PACKAGE_UPDATED"
++            ),
++            names
++        )
++        assertEquals("REASON_99", SystemNames.exitReason(99))
++        assertEquals(names.size, names.toSet().size)
++        assertTrue((0..16).all { SystemNames.exitExplanation(it).isNotBlank() })
++        assertEquals("no explanation known", SystemNames.exitExplanation(99))
++    }
++
++    @Test
++    fun otherCodesHaveNames() {
++        assertEquals("FOREGROUND_SERVICE", SystemNames.importance(125))
++        assertEquals("CACHED", SystemNames.importance(400))
++        assertEquals("IMPORTANCE_7", SystemNames.importance(7))
++        assertEquals("RESTRICTED", SystemNames.standbyBucket(45))
++        assertEquals("WORKING_SET", SystemNames.standbyBucket(20))
++        assertEquals("BUCKET_1", SystemNames.standbyBucket(1))
++        assertEquals("off", SystemNames.dataSaver(1))
++        assertEquals("on, and this app is restricted", SystemNames.dataSaver(3))
++        assertEquals("UI_HIDDEN", SystemNames.trimLevel(20))
++        assertEquals("COMPLETE", SystemNames.trimLevel(80))
++        assertEquals("LEVEL_7", SystemNames.trimLevel(7))
++        assertEquals("NONE (blocked)", SystemNames.notificationImportance(0))
++        assertEquals("LOW", SystemNames.notificationImportance(2))
++    }
++
++    @Test
++    fun abnormalExitsAreTheOnesTheAppDidNotChoose() {
++        assertTrue(listOf(2, 3, 4, 5, 6, 7, 9, 12).all { ExitReasons.isAbnormal(it) })
++        assertFalse(listOf(0, 1, 8, 10, 11, 13, 14, 15, 16).any { ExitReasons.isAbnormal(it) })
++    }
++
++    @Test
++    fun anExitRecordReadsAsOneBlock() {
++        val record = ExitRecord(
++            timestampMs = 1000, pid = 4321, processName = "com.example.cleantube.debug", reason = 10, status = 0,
++            importance = 125, description = "user request after killing", pssKb = 2048, rssKb = 4096, trace = null
++        )
++        assertEquals(
++            "T1000  USER_REQUESTED(10)  pid 4321  com.example.cleantube.debug\n" +
++                "    swiped away from recents, Force stop, or Stop in Active apps\n" +
++                "    importance FOREGROUND_SERVICE, status 0, memory pss 2.0 MB rss 4.0 MB\n" +
++                "    description: user request after killing",
++            ExitReasons.format(record) { "T$it" }
++        )
++    }
++
++    @Test
++    fun aTraceIsIndentedAndCappedAndMissingFieldsAreSkipped() {
++        val trace = (1..100).joinToString("\n") { "frame $it" }
++        val text = ExitReasons.format(
++            ExitRecord(5, 1, null, 6, 0, 100, "  ", 0, 0, trace)
++        ) { "T$it" }
++        assertTrue(text, text.startsWith("T5  ANR(6)  pid 1\n    Android declared it not responding (a freeze)\n"))
++        assertFalse(text, text.contains("description:"))
++        assertFalse(text, text.contains("memory pss"))
++        assertTrue(text, text.contains("\n    trace:\n      frame 1\n"))
++        assertTrue(text, text.contains("      frame 60"))
++        assertFalse(text, text.contains("frame 61"))
++    }
++
++    // ---- freeze detector ---------------------------------------------------------------------------------------
++
++    @Test
++    fun aMainThreadThatAnswersInTimeIsNeverReported() {
++        val t = StallTracker(thresholdMs = 2000)
++        assertTrue(t.tick(0) is StallTracker.Action.PostPing)
++        assertNull(t.pong(100))
++        assertTrue(t.tick(500) is StallTracker.Action.PostPing)
++        assertNull(t.pong(520))
++    }
++
++    @Test
++    fun aBlockedMainThreadIsSampledAtOneTwoAndFourThresholdsThenReportedWhenItRecovers() {
++        val t = StallTracker(thresholdMs = 2000, maxSamples = 3)
++        assertTrue(t.tick(0) is StallTracker.Action.PostPing)
++        assertTrue(t.tick(1500) is StallTracker.Action.None)
++        val first = t.tick(2000) as StallTracker.Action.Sample
++        assertEquals(2000L, first.blockedMs)
++        assertEquals(1, first.number)
++        assertTrue(t.tick(2500) is StallTracker.Action.None)
++        val second = t.tick(4100) as StallTracker.Action.Sample
++        assertEquals(2, second.number)
++        assertTrue(t.tick(6000) is StallTracker.Action.None)
++        val third = t.tick(8000) as StallTracker.Action.Sample
++        assertEquals(3, third.number)
++        assertTrue(t.tick(20000) is StallTracker.Action.None)       // no more than three samples
++        assertEquals(20500L, t.pong(20500))
++        assertTrue(t.tick(21000) is StallTracker.Action.PostPing)   // and it starts over
++    }
++
++    @Test
++    fun aLateAnswerBelowTheThresholdIsNotAStallAndAPongWithoutPingIsIgnored() {
++        val t = StallTracker(thresholdMs = 2000)
++        assertNull(t.pong(5))
++        t.tick(0)
++        t.tick(1900)
++        assertNull(t.pong(1950))
++        t.tick(3000)
++        t.tick(5100)
++        t.reset()
++        assertNull(t.pong(6000))
++    }
++
++    // ---- StrictMode --------------------------------------------------------------------------------------------
++
++    private val frames = listOf(
++        "dalvik.system.BlockGuard.onReadFromDisk(BlockGuard.java:1)",
++        "java.io.File.exists(File.java:1)",
++        "com.example.cleantube.OfflineRepository.items(OfflineRepository.kt:200)",
++        "com.example.cleantube.MainActivity.onCreate(MainActivity.kt:132)"
++    )
++
++    @Test
++    fun aViolationIsCountedByTypeAndFirstAppFrame() {
++        val agg = ViolationAggregator()
++        val first = agg.record("DiskReadViolation", frames)
++        assertNotNull(first)
++        assertEquals("com.example.cleantube.OfflineRepository.items(OfflineRepository.kt:200)", first!!.where)
++        assertTrue(first.frames.startsWith("    at dalvik.system.BlockGuard.onReadFromDisk"))
++        assertNull(agg.record("DiskReadViolation", frames))
++        assertNull(agg.record("DiskReadViolation", frames))
++        assertNotNull(agg.record("DiskWriteViolation", frames))            // another type, same place
++        assertEquals(2, agg.kindCount())
++        val summary = agg.summary()
++        assertTrue(summary, summary.startsWith("DiskReadViolation x3 at com.example.cleantube.OfflineRepository.items"))
++        assertTrue(summary, summary.contains("DiskWriteViolation x1"))
++    }
++
++    @Test
++    fun violationsWithNoAppFrameAreOnlyCounted() {
++        val agg = ViolationAggregator()
++        assertNull(agg.record("NonSdkApiUsedViolation", listOf("org.chromium.android_webview.AwContents.x(AwContents.java:1)")))
++        assertEquals(1, agg.ignored)
++        assertEquals("(none recorded; 1 without an app frame)", agg.summary())
++    }
++
++    @Test
++    fun theNumberOfKindsIsCapped() {
++        val agg = ViolationAggregator(maxKinds = 2)
++        for (i in 1..5) agg.record("V$i", listOf("com.example.cleantube.A.f$i(A.kt:$i)"))
++        assertEquals(2, agg.kindCount())
++        assertEquals(3, agg.ignored)
++    }
++
++    // ---- system log tail ---------------------------------------------------------------------------------------
++
++    @Test
++    fun theLogTailKeepsTheNewestLinesRedactedAndCapped() {
++        val lines = (1..10).map { "12-07 12:00:0$it  100  100 I tag: line $it a$it@example.org" }
++        val text = LogcatTail.process(lines, maxLines = 3, maxChars = 10_000, redact = Redactor::redact)
++        assertEquals(3, text.lines().size)
++        assertTrue(text, text.contains("line 8 <email>"))
++        assertFalse(text, text.contains("line 7"))
++
++        val capped = LogcatTail.process(lines, maxLines = 10, maxChars = 150, redact = Redactor::redact)
++        assertTrue(capped.length <= 150)
++        assertTrue(capped, capped.lines().first().contains("line "))      // starts on a line boundary
++        assertTrue(capped.endsWith("line 10 <email>"))
++
++        val long = LogcatTail.process(listOf("x".repeat(1000)), 5, 10_000, redact = { it })
++        assertEquals(400, long.length)
++        assertEquals("", LogcatTail.process(emptyList(), 5, 100) { it })
++    }
++
++    @Test
++    fun theProbeLineIsFoundByItsMarker() {
++        val lines = listOf("a", "I CleanTubeProbe: probe-1234", "b")
++        assertTrue(LogcatTail.containsMarker(lines, "probe-1234"))
++        assertFalse(LogcatTail.containsMarker(lines, "probe-9999"))
++    }
++
++    // ---- throttle ----------------------------------------------------------------------------------------------
++
++    @Test
++    fun theFirstFewPassThenEveryFiftiethAndKeysAreIndependent() {
++        val t = Throttle(firstN = 3, thenEvery = 50)
++        val passed = (1..120).filter { t.shouldLog("a") }
++        assertEquals(listOf(1, 2, 3, 50, 100), passed)
++        assertTrue(t.shouldLog("b"))
++        assertEquals(120, t.count("a"))
++        assertEquals(1, t.count("b"))
++    }
++
++    @Test
++    fun theThrottleForgetsEverythingWhenItHasTooManyKeys() {
++        val t = Throttle(firstN = 1, thenEvery = 1000, maxKeys = 3)
++        for (k in listOf("a", "b", "c")) assertTrue(t.shouldLog(k))
++        assertFalse(t.shouldLog("a"))
++        assertTrue(t.shouldLog("d"))          // map was full: cleared, "d" counts as new
++        assertTrue(t.shouldLog("a"))          // and "a" is new again
++    }
++
++    // ---- page hooks --------------------------------------------------------------------------------------------
++
++    @Test
++    fun hostsAndSourcesAreExtractedForTheLog() {
++        assertEquals("m.youtube.com", WebDiag.hostOf("https://m.youtube.com/watch?v=x"))
++        assertEquals("example.com", WebDiag.hostOf("https://user:pw@Example.com:8443/a#b"))
++        assertEquals("", WebDiag.hostOf("not a url"))
++        assertEquals("", WebDiag.hostOf(null))
++        assertEquals("https://x.test/a.js:12", WebDiag.source("https://x.test/a.js", 12))
++        assertEquals("https://x.test/a.js", WebDiag.source("https://x.test/a.js", 0))
++        assertEquals("", WebDiag.source("", 3))
++        assertEquals("", WebDiag.source(null, 3))
++    }
++}
+diff --git a/app/src/test/java/com/example/cleantube/diag/RedactorTest.kt b/app/src/test/java/com/example/cleantube/diag/RedactorTest.kt
+new file mode 100644
+index 0000000..afd6097
+--- /dev/null
++++ b/app/src/test/java/com/example/cleantube/diag/RedactorTest.kt
+@@ -0,0 +1,147 @@
++package com.example.cleantube.diag
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class RedactorTest {
++    private fun r(text: String) = Redactor.redact(text)
++
++    @Test
++    fun youtubeLinkKeepsOnlyTheVideoId() {
++        assertEquals(
++            "https://www.youtube.com/watch?v=dQw4w9WgXcQ (+2 params removed)",
++            r("https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=abcDEF123&pp=xyz")
++        )
++        assertEquals("https://youtu.be/dQw4w9WgXcQ", r("https://youtu.be/dQw4w9WgXcQ"))
++        assertEquals("https://m.youtube.com/shorts/abcdEFGH123", r("https://m.youtube.com/shorts/abcdEFGH123"))
++    }
++
++    @Test
++    fun startTimeSurvivesButPlaylistAndTrackingDoNot() {
++        assertEquals(
++            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=90s (+2 params removed)",
++            r("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLabcdefghijklmnopqrstuvwxyz012345&t=90s&si=zzz")
++        )
++    }
++
++    @Test
++    fun signedMediaUrlLosesEveryParameter() {
++        val signed = "https://rr3---sn-5hne6nsr.googlevideo.com/videoplayback?expire=1765000000&ei=abc&ip=203.0.113.9" +
++            "&id=o-AB&sig=AOq0QJ8w&lsig=AG3C&n=xyz"
++        val clean = r(signed)
++        assertEquals("https://rr3---sn-5hne6nsr.googlevideo.com/videoplayback (+7 params removed)", clean)
++        assertFalse(clean.contains("203.0.113.9"))
++        assertFalse(clean.contains("AOq0QJ8w"))
++    }
++
++    @Test
++    fun userInfoFragmentAndIpHostAreRemoved() {
++        assertEquals("https://example.com/a", r("https://user:secret@example.com/a"))
++        assertEquals("https://example.com/a", r("https://example.com/a#access_token=abc123"))
++        assertEquals("http://<ip>/x", r("http://192.168.1.5:8080/x"))
++        assertEquals("http://<ip>/x", r("http://[2001:db8::1]:8080/x"))
++        assertEquals("https://example.com/", r("HTTPS://EXAMPLE.com/"))
++    }
++
++    @Test
++    fun opaquePathSegmentsAndLongPathsAreShortened() {
++        assertEquals(
++            "https://example.com/x/<id>/y",
++            r("https://example.com/x/AbCdEfGhIjKlMnOpQrStUvWxYz123456/y")
++        )
++        val long = "https://example.com/" + "a/".repeat(80)
++        val clean = r(long)
++        assertTrue(clean.endsWith("…"))
++        assertTrue(clean.length <= "https://example.com".length + 101)
++    }
++
++    @Test
++    fun punctuationAroundAUrlIsKept() {
++        assertEquals("See https://youtu.be/dQw4w9WgXcQ.", r("See https://youtu.be/dQw4w9WgXcQ."))
++        assertEquals("(https://example.com/a (+1 params removed)).", r("(https://example.com/a?b=1)."))
++    }
++
++    @Test
++    fun cookieAndAuthorizationHeadersAreBlanked() {
++        assertEquals("Cookie: <redacted>", r("Cookie: SID=abc123; HSID=def456"))
++        assertEquals("Set-Cookie: <redacted>", r("Set-Cookie: __Secure-1PSID=xyz; Path=/"))
++        assertEquals("Authorization: <redacted>", r("Authorization: Bearer abc.def.ghi"))
++        assertEquals("yt-dlp --add-header \"Cookie: <redacted>\" --foo", r("yt-dlp --add-header \"Cookie: abc\" --foo"))
++    }
++
++    @Test
++    fun secretsWrittenAsNameValueAreBlanked() {
++        assertEquals("access_token=<redacted>", r("access_token=ya29.a0AfH6SMB"))
++        assertEquals("{\"token\":\"<redacted>\"}", r("{\"token\":\"abc123def\"}"))
++        assertEquals("password: <redacted> next", r("password: hunter2 next"))
++        assertEquals("po_token=<redacted>&x", r("po_token=MnQ_abc-123&x"))
++        // names that merely contain a secret word are left alone
++        assertEquals("tokens=5 keyboard=us", r("tokens=5 keyboard=us"))
++    }
++
++    @Test
++    fun jwtEmailAndHardwareAddressesAreRemoved() {
++        assertEquals("<jwt>", r("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc-DEF_123"))
++        assertEquals("write to <email> now", r("write to jane.doe+x@example.co.ke now"))
++        assertEquals("wifi <mac> up", r("wifi aa:bb:cc:dd:ee:ff up"))
++    }
++
++    @Test
++    fun ipAddressesGoButVersionNumbersStay() {
++        assertEquals("connect to <ip> failed", r("connect to 203.0.113.9 failed"))
++        assertEquals("peer <ip> and <ip>", r("peer 10.0.0.1 and 255.255.255.255"))
++        assertEquals("from <ip> port 443", r("from 2001:db8::1 port 443"))
++        assertEquals("loopback <ip>", r("loopback ::1"))
++        assertEquals("<ip>%wlan0", r("fe80::1%wlan0"))
++        assertEquals("Chrome/138.0.0.0 Mobile", r("Chrome/138.0.0.0 Mobile"))
++        assertEquals("WebView 138.0.7204.179", r("WebView 138.0.7204.179"))
++        assertEquals("build 1.9.0-m03-debug", r("build 1.9.0-m03-debug"))
++        assertEquals("not an address 10.0.0.256", r("not an address 10.0.0.256"))
++        assertEquals("at 12:45:03 and 2026-12-07T12:45:03.123+03:00", r("at 12:45:03 and 2026-12-07T12:45:03.123+03:00"))
++    }
++
++    @Test
++    fun longOpaqueRunsBecomeTokensButWordsAndNumbersDoNot() {
++        assertEquals("value <token> end", r("value Ab3Ab3Ab3Ab3Ab3Ab3Ab3Ab3Ab3Ab3Ab3 end"))
++        val letters = "a".repeat(60)
++        val digits = "1".repeat(60)
++        assertEquals(letters, r(letters))
++        assertEquals(digits, r(digits))
++        assertEquals("id=1765093000123-123456789012345", r("id=1765093000123-123456789012345"))
++    }
++
++    @Test
++    fun plainTextAndVideoIdsOutsideLinksAreUntouched() {
++        val plain = "Download requested for 3 items; id=dQw4w9WgXcQ preset=HD_720"
++        assertEquals(plain, r(plain))
++        assertEquals("", r(""))
++    }
++
++    @Test
++    fun runningItTwiceChangesNothingMore() {
++        val samples = listOf(
++            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=abc&list=PLabc",
++            "(https://example.com/a?b=1).",
++            "Cookie: SID=abc; x=y and https://user:pw@h.example/p?q=1#f",
++            "{\"token\":\"abc123def\",\"email\":\"a@b.co\",\"ip\":\"10.1.2.3\"}",
++            "peer 2001:db8::1 mac aa:bb:cc:dd:ee:ff jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc",
++            "https://example.com/" + "a/".repeat(80),
++            "http://192.168.1.5:8080/x?y=2"
++        )
++        for (sample in samples) {
++            val once = r(sample)
++            assertEquals("not idempotent for: $sample", once, r(once))
++        }
++    }
++
++    @Test(timeout = 10_000)
++    fun hugeInputsAreHandledInLinearTime() {
++        val big = "a1".repeat(150_000) + " " + "1.2.3.4 ".repeat(20_000)
++        val clean = r(big)
++        assertTrue(clean.isNotEmpty())
++        val colons = "1:".repeat(100_000)
++        assertTrue(r(colons).isNotEmpty())
++    }
++}
+diff --git a/app/src/test/java/com/example/cleantube/diag/ReportTest.kt b/app/src/test/java/com/example/cleantube/diag/ReportTest.kt
+new file mode 100644
+index 0000000..592a0fd
+--- /dev/null
++++ b/app/src/test/java/com/example/cleantube/diag/ReportTest.kt
+@@ -0,0 +1,186 @@
++package com.example.cleantube.diag
++
++import org.junit.After
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Before
++import org.junit.Test
++import java.io.File
++import java.nio.file.Files
++
++class ReportTest {
++    private lateinit var dir: File
++
++    @Before
++    fun setUp() {
++        dir = Files.createTempDirectory("report").toFile()
++    }
++
++    @After
++    fun tearDown() {
++        dir.deleteRecursively()
++    }
++
++    // ---- report builder ----------------------------------------------------------------------------------------
++
++    @Test
++    fun sectionsComeInOrderUnderTheirTitles() {
++        val text = ReportBuilder.build(
++            "CleanTube report\nGenerated: now",
++            listOf(ReportSection("One") { "first" }, ReportSection("Two") { "second\n\n" })
++        )
++        assertEquals("CleanTube report\nGenerated: now\n\n==== One ====\nfirst\n\n==== Two ====\nsecond\n", text)
++    }
++
++    @Test
++    fun aSectionThatThrowsBecomesOneLineAndTheReportCarriesOn() {
++        val text = ReportBuilder.build(
++            "R",
++            listOf(
++                ReportSection("Bad") { throw IllegalStateException("boom") },
++                ReportSection("Good") { "fine" }
++            )
++        )
++        assertTrue(text, text.contains("==== Bad ====\n(this section failed: IllegalStateException: boom)\n"))
++        assertTrue(text, text.contains("==== Good ====\nfine\n"))
++    }
++
++    @Test
++    fun overLongSectionsAreCutAtALineBoundaryAndSayHowMuchWentFromTheRightEnd() {
++        val lines = (1..50).joinToString("\n") { "line%02d".format(it) }       // 6 chars + newline each
++        val head = ReportBuilder.cap(lines, 40, Keep.HEAD)
++        assertTrue(head, head.startsWith("line01\n"))
++        assertTrue(head, head.contains("more characters cut)"))
++        assertFalse(head, head.contains("line50"))
++
++        val tail = ReportBuilder.cap(lines, 40, Keep.TAIL)
++        assertTrue(tail, tail.startsWith("...("))
++        assertTrue(tail, tail.endsWith("line50"))
++        assertFalse(tail, tail.contains("line01"))
++        // the cut falls on a line boundary: no half line is left
++        assertTrue(tail.lines().drop(1).all { it.matches(Regex("line\\d\\d")) })
++
++        assertEquals("short", ReportBuilder.cap("short", 40, Keep.TAIL))
++    }
++
++    // ---- counters ----------------------------------------------------------------------------------------------
++
++    @Test
++    fun countersCountSetAndListInOrder() {
++        val c = CounterSet()
++        assertEquals("(none yet)", c.format())
++        c.inc("b")
++        c.inc("b", 4)
++        c.set("a", 7)
++        assertEquals(5L, c.get("b"))
++        assertEquals(0L, c.get("missing"))
++        assertEquals("a = 7\nb = 5", c.format())
++        assertEquals(listOf("a", "b"), c.snapshot().keys.toList())
++    }
++
++    // ---- notes -------------------------------------------------------------------------------------------------
++
++    @Test
++    fun notesAreListedOldestFirstWithTheirTime() {
++        val notes = NotesStore(File(dir, "notes.txt"))
++        assertEquals("", notes.readAll { "T$it" })
++        notes.add(10, "first\nsecond line")
++        notes.add(20, "  second note  ")
++        notes.add(30, "   ")
++        assertEquals("T10  first / second line\nT20  second note", notes.readAll { "T$it" })
++        assertEquals(2, notes.count())
++    }
++
++    @Test
++    fun onlyTheNewestNotesAreKeptAndEachIsCapped() {
++        val notes = NotesStore(File(dir, "notes.txt"), maxNotes = 3, maxChars = 5)
++        for (i in 1..6) notes.add(i.toLong(), "note-$i-long")
++        assertEquals("T4  note-\nT5  note-\nT6  note-", notes.readAll { "T$it" })
++    }
++
++    // ---- checks ------------------------------------------------------------------------------------------------
++
++    @Test
++    fun checksReportOkWarnAndFailAndNeverThrow() {
++        val checks = listOf(
++            DiagCheck("a", "Storage") { CheckResult(CheckStatus.OK, "12 GB free") },
++            DiagCheck("b", "Battery") { CheckResult(CheckStatus.WARN, "not exempt") },
++            DiagCheck("c", "Broken") { throw IllegalStateException("kaput") }
++        )
++        val results = CheckRunner.runAll(checks, 2000)
++        assertEquals(
++            "[OK  ] Storage: 12 GB free\n[WARN] Battery: not exempt\n[FAIL] Broken: threw IllegalStateException: kaput",
++            CheckRunner.format(results)
++        )
++    }
++
++    @Test(timeout = 5000)
++    fun aCheckThatHangsIsReportedAsFailedAfterItsTimeLimit() {
++        val results = CheckRunner.runAll(
++            listOf(
++                DiagCheck("slow", "Slow") { Thread.sleep(3000); CheckResult(CheckStatus.OK, "late") },
++                DiagCheck("fast", "Fast") { CheckResult(CheckStatus.OK, "ok") }
++            ),
++            200
++        )
++        assertEquals(CheckStatus.FAIL, results[0].second.status)
++        assertTrue(results[0].second.detail, results[0].second.detail.startsWith("did not finish within 200 ms"))
++        assertEquals(CheckStatus.OK, results[1].second.status)
++    }
++
++    @Test
++    fun noChecksAreSaidSoAndTheRegistryReplacesByIdAndKeepsOrder() {
++        assertEquals("(no checks registered)", CheckRunner.format(emptyList()))
++        DiagRegistry.addCheck(DiagCheck("reg-test-1", "One") { CheckResult(CheckStatus.OK, "v1") })
++        DiagRegistry.addCheck(DiagCheck("reg-test-2", "Two") { CheckResult(CheckStatus.OK, "v1") })
++        DiagRegistry.addCheck(DiagCheck("reg-test-1", "One again") { CheckResult(CheckStatus.OK, "v2") })
++        val mine = DiagRegistry.checks().filter { it.id.startsWith("reg-test-") }
++        assertEquals(listOf("reg-test-2", "reg-test-1"), mine.map { it.id })
++        assertEquals("One again", mine.last().title)
++        DiagRegistry.addTool(DiagTool("reg-tool", "Tool", "hint") { "ran" })
++        assertEquals("ran", DiagRegistry.tools().first { it.id == "reg-tool" }.run())
++    }
++
++    // ---- event log filter --------------------------------------------------------------------------------------
++
++    @Test
++    fun theFilterKeepsWholeRecordsOfOneTagIncludingTheirIndentedLines() {
++        val log = listOf(
++            "2026-12-07T12:00:00.000+03:00 I [main] lifecycle: started",
++            "2026-12-07T12:00:01.000+03:00 W [stall-watchdog] stall: blocked 2000 ms",
++            "    at com.example.cleantube.A.f(A.kt:1)",
++            "    at java.lang.Thread.sleep(Thread.java:1)",
++            "2026-12-07T12:00:02.000+03:00 I [main] lifecycle: resumed",
++            "2026-12-07T12:00:03.000+03:00 W [stall-watchdog] stall: main thread answered again after 2500 ms",
++            "2026-12-07T12:00:04.000+03:00 I [main] stalls: not the same tag"
++        ).joinToString("\n")
++        assertEquals(
++            "2026-12-07T12:00:01.000+03:00 W [stall-watchdog] stall: blocked 2000 ms\n" +
++                "    at com.example.cleantube.A.f(A.kt:1)\n" +
++                "    at java.lang.Thread.sleep(Thread.java:1)\n" +
++                "2026-12-07T12:00:03.000+03:00 W [stall-watchdog] stall: main thread answered again after 2500 ms",
++            EventLogFilter.byTag(log, "stall", 10)
++        )
++        assertEquals(
++            "2026-12-07T12:00:03.000+03:00 W [stall-watchdog] stall: main thread answered again after 2500 ms",
++            EventLogFilter.byTag(log, "stall", 1)
++        )
++        assertEquals("(none recorded)", EventLogFilter.byTag(log, "strictmode", 10))
++        assertEquals("(none recorded)", EventLogFilter.byTag("", "stall", 10))
++    }
++
++    // ---- sizes -------------------------------------------------------------------------------------------------
++
++    @Test
++    fun sizesReadNaturally() {
++        assertEquals("0 B", Sizes.human(0))
++        assertEquals("1023 B", Sizes.human(1023))
++        assertEquals("1.0 KB", Sizes.human(1024))
++        assertEquals("1.5 KB", Sizes.human(1536))
++        assertEquals("5.0 MB", Sizes.human(5L * 1024 * 1024))
++        assertEquals("2.0 GB", Sizes.human(2L * 1024 * 1024 * 1024))
++        assertEquals("unknown", Sizes.human(-1))
++        assertTrue(Sizes.human(Long.MAX_VALUE).endsWith(" TB"))
++    }
++}
+diff --git a/docs/milestones/M01.md b/docs/milestones/M01.md
+index 2740cb8..7249170 100644
+--- a/docs/milestones/M01.md
++++ b/docs/milestones/M01.md
+@@ -13,8 +13,8 @@ No Kotlin code changes in this milestone, so any Kotlin compile error you see is
+ - **Debug builds** install as `com.example.cleantube.debug`, labelled "CleanTube debug", beside your current app.
+   The manifest label is now `${appLabel}`, filled in per build type.
+ - **Version name** is `1.9.0-<milestone>`, so a debug build reads `1.9.0-m01-debug`. The milestone comes from
+-  `cleantube.milestone` in `gradle.properties`. Version code is 8 for the whole series, so `adb install -r` works in
+-  both directions. (BLD-8, local half)
++  `cleantube.milestone` in `gradle.properties`. Version code is 8 for the whole series, so any build installs over any
++  other without an uninstall. (BLD-8, local half)
+ - `packaging { jniLibs { useLegacyPackaging = true } }` moved from `defaultConfig` up into `android`. Same effect,
+   correct place. (BLD-12)
+ - **JitPack** removed from `settings.gradle.kts`, in both places. (BLD-6)
+diff --git a/docs/milestones/M02.md b/docs/milestones/M02.md
+new file mode 100644
+index 0000000..cbdd264
+--- /dev/null
++++ b/docs/milestones/M02.md
+@@ -0,0 +1,100 @@
++# M02 debug-core
++
++Shipped in one zip with M03 (`cleantube-m03-debug-kit.zip`). Together they are the diagnostics kit. Your phone has no
++adb, USB debugging or logcat, so the app now records what happens to it and exports that as one text file you can send me.
++The app behaves exactly as in M01: these two milestones only observe.
++
++## What changed
++
++- **`CleanTubeApp`**, a new Application class registered in the manifest, starts the diagnostics before anything else,
++  in the main process only. Every start-up step sits in its own try block, so a fault in the diagnostics cannot stop the
++  app from opening. The crash handler is installed first.
++- **Event log**: `files/diag/events.log` and `events.1.log`, at most 256 KB each; when the cap is reached the oldest
++  lines are dropped. A background thread writes it, so logging never touches the disk on the main thread. A record reads
++  `2026-12-08T15:41:02.123+03:00 I [main] web: page finished https://m.youtube.com/watch?v=...`. A stack trace stays in
++  one record (continuation lines start with four spaces).
++- **Redaction** runs on every line before it is stored, and again on your notes, the crash files, Android's exit records and
++  the system log when a report is built. It removes cookie and authorization headers, `token=` / `key=` / `sid=` style
++  secrets, long opaque strings, JWTs, signed URL parameters, user-info in URLs, e-mail, IPv4, IPv6 and MAC addresses.
++  Video IDs (`v=`) and start times (`t=`) stay, because they are what I need to reproduce a problem.
++- **Crash file**: an uncaught exception is written to `files/diag/crashes/crash-<time>.txt` (the newest five are kept) with
++  the stack, the chain of causes and the last 60 events. Android's own crash handling then carries on as before.
++- **Diagnostics screen**: the Logs button now opens it (it replaces the old log dialog).
++  - **Share report** builds the report and opens the share sheet.
++  - **Save to Downloads** writes the same file to `Downloads/CleanTube/` (Android 10 and later; older phones get the app's
++    own Download folder).
++  - **Add a note** stores a sentence of yours in the report and in the event log at that moment.
++  - **Run checks** shows each check on screen and logs the result.
++  - **Copy text** copies what the text area shows. The text area lists the newest events first.
++  - **Debug tools** (debug builds only) are listed in M03.
++- **Report file** `cleantube-report-<version>-<time>.txt`: a fixed list of sections, each with its own size cap, so one
++  section that fails shows as one line and the rest still arrive. The share sheet reads it through a FileProvider that can
++  only reach one cache folder (`res/xml/diag_file_paths.xml`).
++- **Registries**: later milestones add their own checks (read-only, also in release builds) and debug tools (debug builds
++  only). They appear on the screen without any change to it.
++- `DiagnosticLog` keeps its three functions so the 14 existing call sites compile; they now write to the event log.
++- **README** no longer mentions adb: install by copying the APK to the phone.
++
++Files: new `CleanTubeApp.kt`, `diag/` (Redactor, LogFormat, RotatingLog, CrashFormat, DiagLogger, Report, DiagRuntime,
++DiagInfo, DiagReport, DiagnosticsDialog, DiagnosticsExport, DiagFileProvider), `res/xml/diag_file_paths.xml`, and the unit
++tests under `app/src/test/.../diag/`. Changed: `AndroidManifest.xml`, `DiagnosticLog.kt`, `MainActivity.kt` (the Logs
++button only; the WebView hooks are M03), `strings.xml`, `README.md`, `gradle.properties`, `app/build.gradle.kts` (a comment),
++`docs/milestones/M01.md` (one sentence about adb).
++
++## What the report contains
++
++1. Build and device, storage and memory, network and power (including Data Saver, battery optimisation, standby bucket).
++2. Notes from you.
++3. Crashes, newest first (up to three, with their last events).
++4. Why earlier processes ended (M03), freezes of the main thread (M03), StrictMode (M03, debug build).
++5. Checks, counters, the system log tail for this app (M03), and the event log, oldest first.
++
++## What I ran here
++
++This workspace has no Android SDK and no phone, so the Android-bound code could be read and cross-checked, not built.
++
++- 80 JUnit tests pass (the four test classes that were already in the project plus five new ones for the diagnostics code),
++  compiled with the real Kotlin 2.0.21 compiler. They cover redaction of every secret shape above (and that video IDs
++  survive, and that 80,000 characters of input take well under a second), log rotation and caps, the crash file and handler
++  (including a handler that is called twice), the report builder (a section that throws, caps, head and tail trimming), and
++  checks with a timeout. Files that import Android classes cannot be included in this run.
++- Static checks over the tree: 26 XML files well-formed, 302 resource references resolve, the new provider and
++  application class resolve, no duplicate resource names.
++- A heuristic missing-import check over all 40 Kotlin files. It flags three names, all false alarms (`RegexOption` is a
++  Kotlin default import; `CustomViewCallback` is a nested class).
++- A compile of the whole tree with the real Kotlin compiler but without the Android SDK: 1,224 errors before this change
++  and 1,758 after, because every Android name is unresolved. I looked at each new message that was not a plain "unresolved
++  reference" (for example `onCreate overrides nothing`, an ambiguous `iterator()`, a `BigInteger` comparison): each one
++  follows from an Android type that could not be resolved, and the untouched M01 files show the same knock-on errors.
++  This cannot prove that the Android-bound files compile; it only shows no error that is independent of the SDK.
++- I read the Android-bound files and the changes to existing files line by line: override signatures and nullability,
++  imports, API-level guards. A second, independent review was started and did not finish, so the only reviewer is me.
++
++## What only your laptop can confirm
++
++- That the Android-bound files compile against the real SDK. If the build fails, send me the first lines of the error and I
++  will ship the fix as `m03a`. Nothing else in the series depends on it.
++- That the share sheet opens and that Save to Downloads works on your phone.
++
++## Test on the phone
++
++This is the standard walkthrough; later builds repeat it and add steps.
++
++1. Install the debug APK. The app is "CleanTube debug". Open it and browse to a video; play it for a minute, press Home,
++   come back.
++2. Tap **Logs**. The title shows `1.9.0-m03-debug`. Tap **Run checks** and read the list.
++3. Tap **Add a note** and write what you just did ("played a video, pressed Home, came back"). Save it.
++4. Tap **Share report** (or **Save to Downloads** if the share sheet is awkward) and send me the file.
++
++## If it fails
++
++- Build error in a file under `diag/` or `CleanTubeApp.kt`: it comes from this build. Send me the first lines of the
++  error. To carry on meanwhile, build the M01 zip.
++- The app opens but Logs shows "event log not running": send a screenshot.
++- The share sheet does not open: use Save to Downloads, then attach the file from the Files app.
++- Save to Downloads reports an error: send me the message it shows.
++
++## Revert
++
++Install the M01 build over it (same version code, so it replaces this one), or uninstall "CleanTube debug". Nothing
++outside this folder was touched.
+diff --git a/docs/milestones/M03.md b/docs/milestones/M03.md
+new file mode 100644
+index 0000000..38ea988
+--- /dev/null
++++ b/docs/milestones/M03.md
+@@ -0,0 +1,75 @@
++# M03 debug-probes
++
++Second half of the diagnostics kit (the zip is shared with M02). It adds the probes that explain what the screen cannot:
++why the app disappeared, why it froze, and what the web page was doing. Like M02 it only observes.
++
++## What changed
++
++- **Lifecycle**: `lifecycle` lines for every activity create, start, resume, pause, stop and destroy, with the
++  picture-in-picture flag and whether a configuration change caused it.
++- **Why earlier processes ended** (Android 11 and later): Android's own exit records are read at every start. One `exit`
++  line is written for each new record, and the report lists the last ten in plain words (you swiped it away, it crashed, low
++  memory, it froze (ANR), the system stopped it...). For an ANR the first 8,000 characters of Android's trace are added.
++  This is the one source that explains a silent disappearance.
++- **Freeze detector**: while the app is on screen, a daemon thread asks the main thread twice a second to answer a ping.
++  No answer for 2 seconds: the main thread's stack is logged with the first line in CleanTube's own code (the line that
++  blocked), again at 4 and 8 seconds, then "answered again after N ms". `stall` lines.
++- **StrictMode** (debug build only): disk reads and writes, network and slow calls on the main thread, and leaked
++  closeables, receivers and activities. Each place in the app's code is reported once with its stack; the report lists
++  the kinds with counts. This is where hidden jank (BUG-class findings) shows up.
++- **WebView**: `web` lines for page started, finished and navigated, load errors, HTTP errors (sub-requests are throttled:
++  the first three per host and status, then every 50th), console errors, console warnings and any console line that
++  mentions CleanTube. The rest are only counted.
++- **Services**: `service` lines when the audio and the download service are created, started, stopped or time out
++  (Android 15's foreground-service timeout), and when the audio wake lock is taken.
++- **Memory**: `onTrimMemory` and `onLowMemory` as `memory` lines, with counters.
++- **System log tail**: the last 400 lines of the phone's log for this app, when the phone lets the app read them (most do
++  for the app's own lines). The check "System log access" says which case you are in.
++- **Checks** (read-only, also in release builds):
++  - Storage: fail under 300 MB free, warn under 1 GB.
++  - Network: connected, validated, Data Saver.
++  - Battery and background limits: restricted, standby bucket, power saver, battery optimisation.
++  - Notifications: on, permission granted, no blocked channel.
++  - WebView version, Diagnostics store (lines written, dropped, write failures), System log access.
++- **Debug tools** (debug build only, Logs > Debug tools):
++  - *Test crash*: the app closes 0.3 s after you confirm. After reopening, Crashes shows it and the exit record says CRASH.
++  - *Freeze the UI for 6 seconds*: do not touch the screen. The report then has a freeze with the blocking line.
++  - *Write 5,000 log lines*: proves the log rotates and stays under 512 KB.
++- `MainActivity` gets only hooks: `onPageStarted`, `onPageFinished`, `doUpdateVisitedHistory`, `onReceivedError`, a new
++  `onReceivedHttpError` and `onConsoleMessage`. Nothing the app does with those callbacks changed.
++
++Files: `diag/Probes.kt`, `diag/SystemProbes.kt`, `diag/DiagBuiltins.kt`, `LifecycleLogger` in `diag/DiagRuntime.kt`,
++`MainActivity.kt`, `AudioKeepAliveService.kt`, `OfflineDownloadService.kt`, and the tests `ProbesTest.kt`.
++
++## What I ran here
++
++Same as M02 (they are one build), including what those runs can and cannot show: 80 unit tests, among them the
++exit-reason names for all 17 Android codes, the freeze tracker (samples at 2, 4 and 8 seconds, reset when the app leaves
++the screen), StrictMode de-duplication, the system-log tail filter, and the console/HTTP throttle; static checks; the
++import check; the before/after compile without the Android SDK; my own read of the Android-bound code.
++
++## What only your laptop can confirm
++
++Same as M02. In addition: that the probes behave on your Android version (the exit records need Android 11 or newer; on
++older phones the report says so in one line).
++
++## Test on the phone
++
++Do the standard walkthrough in `M02.md`, then:
++
++5. Tap **Logs > Debug tools > Write 5,000 log lines > Run**. The result line gives the size on disk.
++6. **Debug tools > Freeze the UI for 6 seconds > Run**. Do not touch the screen until it ends.
++7. **Debug tools > Test crash > Run**. The app closes. Reopen it.
++8. **Logs > Add a note**: "freeze and crash done". Then **Share report** and send me the file.
++
++I will check that the freeze, the crash and the flood all appear, and that nothing private is in the file.
++
++## If it fails
++
++- If the app freezes at start-up or Logs never opens: send what you see and use the M01 zip meanwhile.
++- A very large number of `strictmode` lines: that is real data about M01's behaviour, not a fault of the kit.
++- "System log tail ... not available": normal on some phones; nothing to do.
++
++## Revert
++
++Same as M02.
+diff --git a/gradle.properties b/gradle.properties
+index d03760d..0869f79 100644
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -2,4 +2,4 @@ android.useAndroidX=true
+ kotlin.code.style=official
+ org.gradle.jvmargs=-Xmx2048m
+ # Changes with every milestone zip; part of the version name
+-cleantube.milestone=m01
++cleantube.milestone=m03

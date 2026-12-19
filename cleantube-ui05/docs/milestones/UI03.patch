@@ -1,0 +1,1979 @@
+diff -ruN cleantube-ui02/app/src/androidTest/java/com/example/cleantube/OfflineLibraryProgressTest.kt cleantube-ui03/app/src/androidTest/java/com/example/cleantube/OfflineLibraryProgressTest.kt
+--- cleantube-ui02/app/src/androidTest/java/com/example/cleantube/OfflineLibraryProgressTest.kt	2026-12-13 06:46:41.000000000 +0000
++++ cleantube-ui03/app/src/androidTest/java/com/example/cleantube/OfflineLibraryProgressTest.kt	2026-12-16 06:21:51.259080778 +0000
+@@ -1,26 +1,23 @@
+ package com.example.cleantube
+ 
+-import android.view.View
+-import android.widget.Button
+-import android.widget.ProgressBar
++import android.widget.FrameLayout
+ import android.widget.TextView
+ import androidx.test.platform.app.InstrumentationRegistry
+ import org.junit.Assert.assertEquals
+-import org.junit.Assert.assertFalse
+ import org.junit.Assert.assertTrue
+ import org.junit.Test
+ 
+ class OfflineLibraryProgressTest {
+     @Test
+-    fun activeDownloadShowsLiveProgressAndPauseCancelControls() = onMainThread {
++    fun activeDownloadShowsLiveProgressAndItsStatusIconOpensTheMenu() = onMainThread {
+         val context = InstrumentationRegistry.getInstrumentation().targetContext
+-        val actions = mutableListOf<String>()
++        val menus = mutableListOf<Pair<String, DownloadButtonState>>()
+         val view = OfflineLibraryView(
+             context,
+             OfflineRepository.getInstance(context),
+             onBack = {},
+             onPlay = {},
+-            onDownloadControl = { _, action -> actions += action }
++            onItemMenu = { item, state -> menus.add(item.status to state) }
+         )
+         val item = testItem("DOWNLOADING")
+         view.renderItems(listOf(item))
+@@ -28,35 +25,22 @@
+             mapOf(item.id to DownloadProgress(9, 59L * 1024 * 1024, 614L * 1024 * 1024))
+         )
+ 
+-        val progress = view.findViewById<ProgressBar>(R.id.library_download_progress_bar)
+-        val progressLabel = view.findViewById<TextView>(R.id.library_download_progress_text)
+-        val play = view.findViewById<Button>(R.id.library_play_button)
+-        val cancel = view.findViewById<Button>(R.id.library_delete_button)
+-        assertEquals(View.VISIBLE, progress.visibility)
+-        assertEquals(9, progress.progress)
+-        assertTrue(progressLabel.text.contains("9%"))
+-        assertFalse(play.isEnabled)
+-        assertEquals(context.getString(R.string.download_pause), play.text)
+-        assertEquals(context.getString(R.string.download_cancel), cancel.text)
+-
+-        play.performClick()
+-        cancel.performClick()
+-        assertEquals(
+-            listOf(OfflineDownloadService.ACTION_PAUSE, OfflineDownloadService.ACTION_CANCEL),
+-            actions
+-        )
++        val meta = view.findViewById<TextView>(R.id.downloads_row_meta)
++        assertTrue(meta.text.contains("9%"))
++        view.findViewById<FrameLayout>(R.id.downloads_status_slot).getChildAt(0).performClick()
++        assertEquals(listOf("DOWNLOADING" to DownloadButtonState.DOWNLOADING), menus)
+     }
+ 
+     @Test
+-    fun pausedDownloadCanResumeAndCannotBePlayed() = onMainThread {
++    fun pausedDownloadShowsPausedAndItsMenuOpensWithThePausedState() = onMainThread {
+         val context = InstrumentationRegistry.getInstrumentation().targetContext
+-        val actions = mutableListOf<String>()
++        val menus = mutableListOf<Pair<String, DownloadButtonState>>()
+         val view = OfflineLibraryView(
+             context,
+             OfflineRepository.getInstance(context),
+             onBack = {},
+             onPlay = {},
+-            onDownloadControl = { _, action -> actions += action }
++            onItemMenu = { item, state -> menus.add(item.status to state) }
+         )
+         val item = testItem("PAUSED").apply {
+             progressPercent = 34
+@@ -65,11 +49,11 @@
+         }
+         view.renderItems(listOf(item))
+ 
+-        val play = view.findViewById<Button>(R.id.library_play_button)
+-        assertTrue(play.isEnabled)
+-        play.performClick()
+-        assertEquals(listOf(OfflineDownloadService.ACTION_RESUME), actions)
+-        assertEquals(34, view.findViewById<ProgressBar>(R.id.library_download_progress_bar).progress)
++        val meta = view.findViewById<TextView>(R.id.downloads_row_meta)
++        assertTrue(meta.text.contains(context.getString(R.string.download_paused)))
++        assertTrue(meta.text.contains("34%"))
++        view.findViewById<FrameLayout>(R.id.downloads_status_slot).getChildAt(0).performClick()
++        assertEquals(listOf("PAUSED" to DownloadButtonState.PAUSED), menus)
+     }
+ 
+     private fun testItem(status: String) = OfflineItem(
+@@ -88,4 +72,4 @@
+     private fun onMainThread(block: () -> Unit) {
+         InstrumentationRegistry.getInstrumentation().runOnMainSync(block)
+     }
+-}
+\ No newline at end of file
++}
+diff -ruN cleantube-ui02/app/src/main/java/com/example/cleantube/DownloadButtonController.kt cleantube-ui03/app/src/main/java/com/example/cleantube/DownloadButtonController.kt
+--- cleantube-ui02/app/src/main/java/com/example/cleantube/DownloadButtonController.kt	2026-12-15 17:57:53.277107125 +0000
++++ cleantube-ui03/app/src/main/java/com/example/cleantube/DownloadButtonController.kt	2026-12-16 11:30:36.470107146 +0000
+@@ -3,13 +3,11 @@
+ import android.view.Gravity
+ import android.view.View
+ import android.widget.FrameLayout
+-import android.widget.Toast
+ import androidx.appcompat.app.AppCompatActivity
+ import androidx.lifecycle.Lifecycle
+ import androidx.lifecycle.lifecycleScope
+ import androidx.lifecycle.repeatOnLifecycle
+ import com.example.cleantube.diag.Diag
+-import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.flow.combine
+ import kotlinx.coroutines.launch
+ import java.lang.ref.WeakReference
+@@ -36,6 +34,7 @@
+     )
+ 
+     private val view = DownloadButtonView(activity)
++    private val menus = DownloadMenus(activity, repository, play)
+ 
+     @Volatile
+     private var pageUrl = ""
+@@ -127,75 +126,20 @@
+         DownloadButtonState.FAILED -> R.string.download_button_failed
+     }
+ 
+-    // ---- taps and menus --------------------------------------------------------------------------------------------
++    // ---- taps ------------------------------------------------------------------------------------------------------
+ 
+     private fun onTap() {
+         if (previewing) return
+         val item = currentItem
+         when (shownState) {
+             DownloadButtonState.DOWNLOAD -> startDownload()
+-            DownloadButtonState.DOWNLOADING -> if (item != null) showRunningMenu(item, paused = false)
+-            DownloadButtonState.PAUSED -> if (item != null) showRunningMenu(item, paused = true)
+-            DownloadButtonState.DOWNLOADED -> if (item != null) showFinishedMenu(item)
+-            DownloadButtonState.FAILED -> if (item != null) retry(item)
++            DownloadButtonState.DOWNLOADING -> if (item != null) menus.showRunning(item, paused = false)
++            DownloadButtonState.PAUSED -> if (item != null) menus.showRunning(item, paused = true)
++            DownloadButtonState.DOWNLOADED -> if (item != null) menus.showFinished(item)
++            DownloadButtonState.FAILED -> if (item != null) menus.retry(item)
+         }
+     }
+ 
+-    private fun showRunningMenu(item: OfflineItem, paused: Boolean) {
+-        val first = if (paused) {
+-            DownloadSheets.MenuEntry(activity.getString(R.string.download_menu_resume), R.drawable.ic_dl_play, false) {
+-                control(item, OfflineDownloadService.ACTION_RESUME)
+-            }
+-        } else {
+-            DownloadSheets.MenuEntry(activity.getString(R.string.download_menu_pause), R.drawable.ic_dl_pause, false) {
+-                control(item, OfflineDownloadService.ACTION_PAUSE)
+-            }
+-        }
+-        val cancel = DownloadSheets.MenuEntry(activity.getString(R.string.download_menu_cancel), R.drawable.ic_dl_close, true) {
+-            confirmCancel(item)
+-        }
+-        DownloadSheets.showMenu(activity, item.title, listOf(first, cancel))
+-    }
+-
+-    private fun showFinishedMenu(item: OfflineItem) {
+-        val playEntry = DownloadSheets.MenuEntry(activity.getString(R.string.download_menu_play), R.drawable.ic_dl_play, false) {
+-            play(item)
+-        }
+-        val delete = DownloadSheets.MenuEntry(activity.getString(R.string.download_menu_delete), R.drawable.ic_dl_trash, true) {
+-            confirmDelete(item)
+-        }
+-        DownloadSheets.showMenu(activity, item.title, listOf(playEntry, delete))
+-    }
+-
+-    private fun retry(item: OfflineItem) {
+-        Toast.makeText(activity, R.string.download_retrying, Toast.LENGTH_SHORT).show()
+-        control(item, OfflineDownloadService.ACTION_RESUME)
+-    }
+-
+-    private fun control(item: OfflineItem, action: String) {
+-        OfflineDownloadService.control(activity, action, item.id)
+-    }
+-
+-    private fun confirmCancel(item: OfflineItem) {
+-        DownloadSheets.confirm(
+-            activity,
+-            activity.getString(R.string.download_confirm_cancel_title),
+-            activity.getString(R.string.download_confirm_cancel_message),
+-            activity.getString(R.string.download_menu_cancel),
+-            activity.getString(R.string.download_confirm_keep)
+-        ) { control(item, OfflineDownloadService.ACTION_CANCEL) }
+-    }
+-
+-    private fun confirmDelete(item: OfflineItem) {
+-        DownloadSheets.confirm(
+-            activity,
+-            activity.getString(R.string.download_confirm_delete_title),
+-            activity.getString(R.string.download_confirm_delete_message),
+-            activity.getString(R.string.download_confirm_delete_yes),
+-            activity.getString(R.string.download_confirm_keep)
+-        ) { activity.lifecycleScope.launch(Dispatchers.IO) { repository.delete(item) } }
+-    }
+-
+     // ---- debug -----------------------------------------------------------------------------------------------------
+ 
+     fun snapshot(): Snapshot {
+diff -ruN cleantube-ui02/app/src/main/java/com/example/cleantube/DownloadButtonModel.kt cleantube-ui03/app/src/main/java/com/example/cleantube/DownloadButtonModel.kt
+--- cleantube-ui02/app/src/main/java/com/example/cleantube/DownloadButtonModel.kt	2026-12-15 13:04:25.707490229 +0000
++++ cleantube-ui03/app/src/main/java/com/example/cleantube/DownloadButtonModel.kt	2026-12-16 06:21:08.134071255 +0000
+@@ -3,7 +3,7 @@
+ /** The five looks of the round Download button. */
+ enum class DownloadButtonState { DOWNLOAD, DOWNLOADING, PAUSED, DOWNLOADED, FAILED }
+ 
+-/** What the button needs to know about one library item that belongs to the page's video. */
++/** What the button and the Downloads rows need to know about one library item. */
+ data class DownloadFacts(val id: String, val status: String, val isCompleted: Boolean, val percent: Int?)
+ 
+ /** Decides which item the button shows and what it looks like. Plain Kotlin, so it is unit-tested without Android. */
+@@ -23,6 +23,17 @@
+     fun stateFor(candidates: List<DownloadFacts>): DownloadButtonState =
+         pick(candidates)?.let { stateOf(it) } ?: DownloadButtonState.DOWNLOAD
+ 
++    /** On the Downloads screen every item has a row, so an item with no usable state is shown as failed. */
++    fun rowState(facts: DownloadFacts): DownloadButtonState =
++        stateOf(facts).let { if (it == DownloadButtonState.DOWNLOAD) DownloadButtonState.FAILED else it }
++
++    /** Order of the rows: running and paused first, then failed, then finished. */
++    fun listRank(facts: DownloadFacts): Int = when (rowState(facts)) {
++        DownloadButtonState.DOWNLOADING, DownloadButtonState.PAUSED -> 0
++        DownloadButtonState.FAILED, DownloadButtonState.DOWNLOAD -> 1
++        DownloadButtonState.DOWNLOADED -> 2
++    }
++
+     private fun rank(state: DownloadButtonState): Int = when (state) {
+         DownloadButtonState.DOWNLOADING, DownloadButtonState.PAUSED -> 0
+         DownloadButtonState.DOWNLOADED -> 1
+diff -ruN cleantube-ui02/app/src/main/java/com/example/cleantube/DownloadButtonView.kt cleantube-ui03/app/src/main/java/com/example/cleantube/DownloadButtonView.kt
+--- cleantube-ui02/app/src/main/java/com/example/cleantube/DownloadButtonView.kt	2026-12-15 13:04:25.711208766 +0000
++++ cleantube-ui03/app/src/main/java/com/example/cleantube/DownloadButtonView.kt	2026-12-16 11:30:36.469765671 +0000
+@@ -14,17 +14,18 @@
+  * The round Download button that floats over video pages: a dark disc with a ring and a glyph that follow [DownloadButtonState].
+  * An arrow (Download), a progress ring with a stop square (Downloading), the ring with a play triangle (Paused),
+  * a phone with a check (Downloaded) and an exclamation mark (Failed). Everything is drawn here; there are no image files.
++ * With [bare] it is the status icon on a Downloads row: no disc and no outer ring, glyph colours that follow the theme.
+  */
+-class DownloadButtonView(context: Context) : View(context) {
++class DownloadButtonView(context: Context, private val bare: Boolean = false) : View(context) {
+     private val density = context.resources.displayMetrics.density
+     private var state = DownloadButtonState.DOWNLOAD
+     private var percent: Int? = null
+ 
+-    private val ringColor = ContextCompat.getColor(context, R.color.dl_fab_ring)
+-    private val glyphColor = ContextCompat.getColor(context, R.color.dl_fab_glyph)
+-    private val trackColor = ContextCompat.getColor(context, R.color.dl_fab_track)
+-    private val progressColor = ContextCompat.getColor(context, R.color.dl_fab_progress)
+-    private val errorColor = ContextCompat.getColor(context, R.color.dl_fab_error)
++    private val ringColor = ContextCompat.getColor(context, if (bare) R.color.dl_icon else R.color.dl_fab_ring)
++    private val glyphColor = ContextCompat.getColor(context, if (bare) R.color.dl_icon else R.color.dl_fab_glyph)
++    private val trackColor = ContextCompat.getColor(context, if (bare) R.color.dl_track else R.color.dl_fab_track)
++    private val progressColor = ContextCompat.getColor(context, if (bare) R.color.dl_accent else R.color.dl_fab_progress)
++    private val errorColor = ContextCompat.getColor(context, if (bare) R.color.dl_error else R.color.dl_fab_error)
+ 
+     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+         style = Paint.Style.STROKE
+@@ -36,12 +37,14 @@
+     private val path = Path()
+ 
+     init {
+-        background = GradientDrawable().apply {
+-            shape = GradientDrawable.OVAL
+-            setColor(ContextCompat.getColor(context, R.color.dl_fab_surface))
++        if (!bare) {
++            background = GradientDrawable().apply {
++                shape = GradientDrawable.OVAL
++                setColor(ContextCompat.getColor(context, R.color.dl_fab_surface))
++            }
++            outlineProvider = ViewOutlineProvider.BACKGROUND
++            elevation = 6f * density
+         }
+-        outlineProvider = ViewOutlineProvider.BACKGROUND
+-        elevation = 6f * density
+         isClickable = true
+         isFocusable = true
+     }
+@@ -91,6 +94,7 @@
+     }
+ 
+     private fun drawRing(canvas: Canvas, cx: Float, cy: Float, color: Int) {
++        if (bare) return
+         stroke.strokeWidth = 1.5f * density
+         stroke.color = color
+         canvas.drawCircle(cx, cy, width / 2f - 3f * density, stroke)
+diff -ruN cleantube-ui02/app/src/main/java/com/example/cleantube/DownloadMenus.kt cleantube-ui03/app/src/main/java/com/example/cleantube/DownloadMenus.kt
+--- cleantube-ui02/app/src/main/java/com/example/cleantube/DownloadMenus.kt	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui03/app/src/main/java/com/example/cleantube/DownloadMenus.kt	2026-12-16 06:21:08.132534072 +0000
+@@ -0,0 +1,89 @@
++package com.example.cleantube
++
++import android.widget.Toast
++import androidx.appcompat.app.AppCompatActivity
++import androidx.lifecycle.lifecycleScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.launch
++
++/** The menus and confirmations behind the round Download button and the status icons on the Downloads screen. */
++class DownloadMenus(
++    private val activity: AppCompatActivity,
++    private val repository: OfflineRepository,
++    private val play: (OfflineItem) -> Unit
++) {
++    fun show(item: OfflineItem, state: DownloadButtonState) {
++        when (state) {
++            DownloadButtonState.DOWNLOADING -> showRunning(item, paused = false)
++            DownloadButtonState.PAUSED -> showRunning(item, paused = true)
++            DownloadButtonState.DOWNLOADED -> showFinished(item)
++            DownloadButtonState.FAILED, DownloadButtonState.DOWNLOAD -> showFailed(item)
++        }
++    }
++
++    fun showRunning(item: OfflineItem, paused: Boolean) {
++        val first = if (paused) {
++            DownloadSheets.MenuEntry(activity.getString(R.string.download_menu_resume), R.drawable.ic_dl_play, false) {
++                control(item, OfflineDownloadService.ACTION_RESUME)
++            }
++        } else {
++            DownloadSheets.MenuEntry(activity.getString(R.string.download_menu_pause), R.drawable.ic_dl_pause, false) {
++                control(item, OfflineDownloadService.ACTION_PAUSE)
++            }
++        }
++        val cancel = DownloadSheets.MenuEntry(activity.getString(R.string.download_menu_cancel), R.drawable.ic_dl_close, true) {
++            confirmCancel(item)
++        }
++        DownloadSheets.showMenu(activity, item.title, listOf(first, cancel))
++    }
++
++    fun showFinished(item: OfflineItem) {
++        val playEntry = DownloadSheets.MenuEntry(activity.getString(R.string.download_menu_play), R.drawable.ic_dl_play, false) {
++            play(item)
++        }
++        val delete = DownloadSheets.MenuEntry(activity.getString(R.string.download_menu_delete), R.drawable.ic_dl_trash, true) {
++            confirmDelete(item)
++        }
++        DownloadSheets.showMenu(activity, item.title, listOf(playEntry, delete))
++    }
++
++    fun showFailed(item: OfflineItem) {
++        val again = DownloadSheets.MenuEntry(activity.getString(R.string.download_menu_retry), R.drawable.ic_dl_retry, false) {
++            retry(item)
++        }
++        val delete = DownloadSheets.MenuEntry(activity.getString(R.string.download_menu_delete), R.drawable.ic_dl_trash, true) {
++            confirmDelete(item)
++        }
++        DownloadSheets.showMenu(activity, item.title, listOf(again, delete))
++    }
++
++    /** A failed download starts again through the same Resume action the service already has. */
++    fun retry(item: OfflineItem) {
++        Toast.makeText(activity, R.string.download_retrying, Toast.LENGTH_SHORT).show()
++        control(item, OfflineDownloadService.ACTION_RESUME)
++    }
++
++    private fun control(item: OfflineItem, action: String) {
++        OfflineDownloadService.control(activity, action, item.id)
++    }
++
++    private fun confirmCancel(item: OfflineItem) {
++        DownloadSheets.confirm(
++            activity,
++            activity.getString(R.string.download_confirm_cancel_title),
++            activity.getString(R.string.download_confirm_cancel_message),
++            activity.getString(R.string.download_menu_cancel),
++            activity.getString(R.string.download_confirm_keep)
++        ) { control(item, OfflineDownloadService.ACTION_CANCEL) }
++    }
++
++    private fun confirmDelete(item: OfflineItem) {
++        DownloadSheets.confirm(
++            activity,
++            activity.getString(R.string.download_confirm_delete_title),
++            activity.getString(R.string.download_confirm_delete_message),
++            activity.getString(R.string.download_confirm_delete_yes),
++            activity.getString(R.string.download_confirm_keep)
++        ) { activity.lifecycleScope.launch(Dispatchers.IO) { repository.delete(item) } }
++    }
++}
+diff -ruN cleantube-ui02/app/src/main/java/com/example/cleantube/MainActivity.kt cleantube-ui03/app/src/main/java/com/example/cleantube/MainActivity.kt
+--- cleantube-ui02/app/src/main/java/com/example/cleantube/MainActivity.kt	2026-12-16 01:15:54.979907386 +0000
++++ cleantube-ui03/app/src/main/java/com/example/cleantube/MainActivity.kt	2026-12-16 11:30:36.471761284 +0000
+@@ -87,6 +87,7 @@
+     private lateinit var contentContainer: FrameLayout
+     private lateinit var navigationBar: LinearLayout
+     private lateinit var downloadButton: DownloadButtonController
++    private val downloadMenus by lazy { DownloadMenus(this, offlineRepository) { item -> playOffline(item) } }
+     private lateinit var saveButton: TextView
+     private lateinit var offlineLibraryView: OfflineLibraryView
+     private lateinit var navigationState: AppNavigationState
+@@ -533,9 +534,7 @@
+             offlineRepository,
+             onBack = ::hideOfflineLibrary,
+             onPlay = ::playOffline,
+-            onDownloadControl = { item, action ->
+-                OfflineDownloadService.control(this, action, item.id)
+-            }
++            onItemMenu = { item, state -> downloadMenus.show(item, state) }
+         ).apply {
+             visibility = View.GONE
+         }
+diff -ruN cleantube-ui02/app/src/main/java/com/example/cleantube/OfflineLibraryView.kt cleantube-ui03/app/src/main/java/com/example/cleantube/OfflineLibraryView.kt
+--- cleantube-ui02/app/src/main/java/com/example/cleantube/OfflineLibraryView.kt	2026-12-13 06:46:41.000000000 +0000
++++ cleantube-ui03/app/src/main/java/com/example/cleantube/OfflineLibraryView.kt	2026-12-16 06:21:51.256942784 +0000
+@@ -1,29 +1,63 @@
+ package com.example.cleantube
+ 
++import android.app.Activity
+ import android.content.Context
++import android.content.res.ColorStateList
++import android.os.SystemClock
++import android.view.Gravity
+ import android.view.LayoutInflater
+ import android.view.View
+-import android.widget.Button
++import android.view.Window
++import android.widget.FrameLayout
+ import android.widget.ImageView
+ import android.widget.LinearLayout
+-import android.widget.ProgressBar
+ import android.widget.ScrollView
+ import android.widget.TextView
++import androidx.core.content.ContextCompat
++import androidx.core.view.ViewCompat
++import com.example.cleantube.diag.Diag
++import com.example.cleantube.diag.FrameWatcher
++import java.lang.ref.WeakReference
+ 
++/**
++ * The Downloads screen: one row for each library item, running and paused downloads first, then failed, then finished.
++ * A row has a thumbnail, the title, the size or the live progress, and a status icon whose tap opens the item's menu.
++ * [renderItems], [updateProgress] and [refresh] are called exactly as before.
++ */
+ class OfflineLibraryView(
+     context: Context,
+     private val repository: OfflineRepository,
+     private val onBack: () -> Unit,
+     private val onPlay: (OfflineItem) -> Unit,
+-    private val onDownloadControl: (OfflineItem, String) -> Unit
++    private val onItemMenu: (OfflineItem, DownloadButtonState) -> Unit
+ ) : LinearLayout(context) {
+-    private val progressViews = mutableMapOf<String, Pair<ProgressBar, TextView>>()
+-    private val boundItems = mutableMapOf<String, OfflineItem>()
++    private class Bound(val item: OfflineItem, val meta: TextView, val status: DownloadButtonView)
++
++    /** What the debug check compares: the rows that are on screen against the items in the library. */
++    class DebugState(val rows: Int, val samples: Boolean, val renderedIds: Set<String>, val libraryIds: Set<String>)
++
++    private val bound = mutableMapOf<String, Bound>()
++    private var lastItems: List<OfflineItem> = emptyList()
++    private var prunedFor: Set<String> = emptySet()
++    private val frames = FrameWatcher("downloads")
++
++    @Volatile
++    private var samples = false
++
++    @Volatile
++    private var rowCount = 0
++
++    @Volatile
++    private var renderedIds: Set<String> = emptySet()
++
++    private val rerender = Runnable { renderItems(lastItems) }
++
+     init {
+         orientation = VERTICAL
+-        setBackgroundColor(resources.getColor(R.color.library_background, context.theme))
+-        LayoutInflater.from(context).inflate(R.layout.offline_library_screen, this, true)
+-        findViewById<Button>(R.id.library_back_button).setOnClickListener { onBack() }
++        setBackgroundColor(ContextCompat.getColor(context, R.color.dl_background))
++        LayoutInflater.from(context).inflate(R.layout.downloads_screen, this, true)
++        ViewCompat.setAccessibilityHeading(findViewById<View>(R.id.downloads_title), true)
++        current = WeakReference(this)
+         refresh()
+     }
+ 
+@@ -32,160 +66,218 @@
+     }
+ 
+     fun renderItems(savedItems: List<OfflineItem>) {
+-        val scrollView = findViewById<ScrollView>(R.id.library_scroll)
+-        val scrollPosition = scrollView.scrollY
+-        val list = findViewById<LinearLayout>(R.id.library_items)
+-        progressViews.clear()
+-        boundItems.clear()
++        val started = SystemClock.elapsedRealtime()
++        lastItems = savedItems
++        val scroll = findViewById<ScrollView>(R.id.downloads_scroll)
++        val keep = scroll.scrollY
++        val list = findViewById<LinearLayout>(R.id.downloads_list)
+         list.removeAllViews()
+-        findViewById<TextView>(R.id.library_count).text = resources.getQuantityString(
+-            R.plurals.library_saved_count,
+-            savedItems.size,
+-            savedItems.size
+-        )
+-
+-        if (savedItems.isEmpty()) {
+-            val emptyState = LayoutInflater.from(context)
+-                .inflate(R.layout.offline_library_empty, list, false)
+-            emptyState.findViewById<Button>(R.id.library_browse_button)
+-                .setOnClickListener { onBack() }
+-            list.addView(emptyState)
+-            scrollView.post { scrollView.scrollTo(0, scrollPosition) }
+-            return
++        bound.clear()
++        val shown = (if (samples) savedItems + sampleItems() else savedItems)
++            .sortedBy { DownloadButtonModel.listRank(factsOf(it)) }
++        for (item in shown) list.addView(bindRow(list, item))
++        list.addView(footer(list, shown.isEmpty()))
++        rowCount = shown.size
++        renderedIds = savedItems.map { it.id }.toSet()
++        if (renderedIds != prunedFor) {
++            prunedFor = renderedIds
++            ThumbnailStore.prune(context, renderedIds)
+         }
++        scroll.post { scroll.scrollTo(0, keep) }
++        val active = shown.count { DownloadButtonModel.listRank(factsOf(it)) == 0 }
++        Diag.i("ui", "rows n=${shown.size} active=$active samples=$samples ms=${SystemClock.elapsedRealtime() - started}")
++    }
+ 
+-        savedItems.forEach { item ->
+-            val card = LayoutInflater.from(context)
+-                .inflate(R.layout.offline_library_item, list, false)
+-            card.findViewById<ImageView>(R.id.library_media_icon).apply {
+-                contentDescription = context.getString(
+-                    if (item.isAudioOnly) R.string.library_audio_item else R.string.library_video_item
+-                )
+-                setImageResource(
+-                    if (item.isAudioOnly) R.drawable.ic_library_audio else R.drawable.ic_library_video
+-                )
+-            }
+-            card.findViewById<TextView>(R.id.library_item_title).text = item.title
+-            card.findViewById<TextView>(R.id.library_item_channel).apply {
+-                if (item.channel.isBlank()) {
+-                    visibility = View.GONE
+-                } else {
+-                    text = item.channel
+-                }
+-            }
+-            card.findViewById<TextView>(R.id.library_item_details).text =
+-                "${item.actualResolution ?: item.formatLabel} • " +
+-                    "${item.actualSizeMb ?: context.getString(R.string.library_size_unavailable)}"
+-            card.findViewById<TextView>(R.id.library_item_status).apply {
+-                text = context.getString(
+-                    when (item.status) {
+-                        "COMPLETED" -> R.string.library_status_completed
+-                        "DOWNLOADING" -> R.string.library_status_downloading
+-                        "QUEUED" -> R.string.library_status_queued
+-                        "PAUSED" -> R.string.library_status_paused
+-                        "FAILED", "ERROR" -> R.string.library_status_failed
+-                        else -> R.string.library_status_saved
+-                    }
+-                )
+-                setTextColor(resources.getColor(
+-                    when (item.status) {
+-                        "COMPLETED" -> R.color.library_success
+-                        "FAILED", "ERROR" -> R.color.library_error
+-                        else -> R.color.library_accent
+-                    },
+-                    context.theme
+-                ))
+-                setBackgroundResource(
+-                    when (item.status) {
+-                        "COMPLETED" -> R.drawable.library_status_complete
+-                        "FAILED", "ERROR" -> R.drawable.library_status_failed
+-                        else -> R.drawable.library_status_pending
+-                    }
+-                )
+-            }
+-            card.findViewById<TextView>(R.id.library_item_error).apply {
+-                item.errorReason?.let { errorReason ->
+-                    text = errorReason
+-                    visibility = View.VISIBLE
+-                } ?: run {
+-                    visibility = View.GONE
+-                }
++    fun updateProgress(progress: Map<String, DownloadProgress>) {
++        for (entry in bound.values) updateItemProgress(entry, progress[entry.item.id])
++    }
++
++    private fun bindRow(list: LinearLayout, item: OfflineItem): View {
++        val row = LayoutInflater.from(context).inflate(R.layout.downloads_row, list, false)
++        val state = DownloadButtonModel.rowState(factsOf(item))
++        row.findViewById<TextView>(R.id.downloads_row_title).text = item.title
++        val meta = row.findViewById<TextView>(R.id.downloads_row_meta)
++        val error = row.findViewById<TextView>(R.id.downloads_row_error)
++        when (state) {
++            DownloadButtonState.DOWNLOADED -> {
++                meta.text = "${item.actualResolution ?: item.formatLabel} · " +
++                    (item.actualSizeMb ?: context.getString(R.string.library_size_unavailable))
+             }
+-            progressViews[item.id] =
+-                card.findViewById<ProgressBar>(R.id.library_download_progress_bar) to
+-                    card.findViewById(R.id.library_download_progress_text)
+-            boundItems[item.id] = item
+-            updateItemProgress(item, repository.downloadProgress.value[item.id])
+-            card.findViewById<Button>(R.id.library_play_button).apply {
+-                text = context.getString(
+-                    when (item.status) {
+-                        "DOWNLOADING" -> R.string.download_pause
+-                        "PAUSED" -> R.string.download_resume
+-                        "QUEUED" -> R.string.download_queued
+-                        else -> R.string.library_play_button
+-                    }
+-                )
+-                isEnabled = when (item.status) {
+-                    "DOWNLOADING", "PAUSED" -> true
+-                    else -> item.status == "COMPLETED" && item.isCompleted
+-                }
+-                setOnClickListener {
+-                    when (item.status) {
+-                        "DOWNLOADING" -> onDownloadControl(item, OfflineDownloadService.ACTION_PAUSE)
+-                        "PAUSED" -> onDownloadControl(item, OfflineDownloadService.ACTION_RESUME)
+-                        "COMPLETED" -> if (item.isCompleted) onPlay(item)
+-                    }
++            DownloadButtonState.FAILED -> {
++                meta.text = context.getString(R.string.library_status_failed)
++                item.errorReason?.let { reason ->
++                    error.text = reason
++                    error.visibility = View.VISIBLE
+                 }
+             }
+-            card.findViewById<Button>(R.id.library_delete_button).apply {
+-                text = context.getString(
+-                    if (item.status in setOf("DOWNLOADING", "QUEUED", "PAUSED")) {
+-                        R.string.download_cancel
+-                    } else {
+-                        R.string.library_delete_button
+-                    }
+-                )
+-                setOnClickListener {
+-                    if (item.status in setOf("DOWNLOADING", "QUEUED", "PAUSED")) {
+-                        onDownloadControl(item, OfflineDownloadService.ACTION_CANCEL)
+-                    } else {
+-                        repository.delete(item)
+-                        refresh()
+-                    }
+-                }
++            else -> Unit
++        }
++        bindThumb(row, item, state)
++        val status = DownloadButtonView(context, true).apply {
++            contentDescription = context.getString(statusDescription(state))
++            setOnClickListener { openMenu(item, state) }
++            setState(state, null)
++        }
++        row.findViewById<FrameLayout>(R.id.downloads_status_slot)
++            .addView(status, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
++        row.setOnClickListener {
++            if (state == DownloadButtonState.DOWNLOADED && !isSample(item)) onPlay(item) else openMenu(item, state)
++        }
++        if (state == DownloadButtonState.DOWNLOADED) {
++            row.contentDescription = context.getString(R.string.downloads_row_play, item.title)
++        }
++        val entry = Bound(item, meta, status)
++        bound[item.id] = entry
++        updateItemProgress(entry, repository.downloadProgress.value[item.id])
++        return row
++    }
++
++    private fun bindThumb(row: View, item: OfflineItem, state: DownloadButtonState) {
++        val image = row.findViewById<ImageView>(R.id.downloads_thumb)
++        val tileIcon = row.findViewById<ImageView>(R.id.downloads_tile_icon)
++        val play = row.findViewById<ImageView>(R.id.downloads_play)
++        val finished = state == DownloadButtonState.DOWNLOADED
++        if (item.isAudioOnly) {
++            tileIcon.setImageResource(R.drawable.ic_dl_music)
++            tileIcon.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(context, R.color.dl_icon))
++            tileIcon.visibility = View.VISIBLE
++            return
++        }
++        play.visibility = if (finished) View.VISIBLE else View.GONE
++        if (finished && !isSample(item)) {
++            val bitmap = ThumbnailStore.cached(item.id)
++            if (bitmap != null) {
++                image.setImageBitmap(bitmap)
++            } else {
++                ThumbnailStore.request(context, repository.fileFor(item), item.id)
+             }
+-            list.addView(card)
+         }
+-        scrollView.post { scrollView.scrollTo(0, scrollPosition) }
+     }
+ 
+-    fun updateProgress(progress: Map<String, DownloadProgress>) {
+-        boundItems.forEach { (id, item) -> updateItemProgress(item, progress[id]) }
++    private fun updateItemProgress(entry: Bound, progress: DownloadProgress?) {
++        val item = entry.item
++        val state = DownloadButtonModel.rowState(factsOf(item))
++        if (state != DownloadButtonState.DOWNLOADING && state != DownloadButtonState.PAUSED) return
++        val shown = progress ?: fallbackProgress(item)
++        entry.meta.text = when (item.status) {
++            "PAUSED" -> "${context.getString(R.string.download_paused)} · ${shown.summary()}"
++            "QUEUED" -> context.getString(R.string.download_queued)
++            else -> shown.summary()
++        }
++        entry.status.setState(state, shown.percent)
+     }
+ 
+-    private fun updateItemProgress(item: OfflineItem, progress: DownloadProgress?) {
+-        val (bar, label) = progressViews[item.id] ?: return
+-        val active = item.status in setOf("DOWNLOADING", "QUEUED", "PAUSED")
+-        val container = bar.parent as View
+-        container.visibility = if (active) View.VISIBLE else View.GONE
+-        if (!active) return
+-
+-        val displayedProgress = progress ?: if (item.status == "PAUSED") {
+-            DownloadProgress(
+-                item.progressPercent,
+-                item.downloadedBytes,
+-                item.totalBytes
+-            )
++    private fun fallbackProgress(item: OfflineItem): DownloadProgress =
++        if (item.status == "PAUSED" || isSample(item)) {
++            DownloadProgress(item.progressPercent, item.downloadedBytes, item.totalBytes)
+         } else {
+             DownloadProgress.starting()
+         }
+-        label.text = when (item.status) {
+-            "PAUSED" -> "${context.getString(R.string.download_paused)} · ${displayedProgress.summary()}"
+-            "QUEUED" -> context.getString(R.string.download_queued)
+-            else -> displayedProgress.summary()
++
++    private fun footer(list: LinearLayout, empty: Boolean): View {
++        val view = LayoutInflater.from(context).inflate(R.layout.downloads_footer, list, false)
++        val visibility = if (empty) View.VISIBLE else View.GONE
++        view.findViewById<View>(R.id.downloads_empty_title).visibility = visibility
++        view.findViewById<View>(R.id.downloads_empty_message).visibility = visibility
++        view.findViewById<View>(R.id.downloads_find_more).setOnClickListener { onBack() }
++        return view
++    }
++
++    private fun openMenu(item: OfflineItem, state: DownloadButtonState) {
++        if (isSample(item)) {
++            Diag.i("ui", "sample row tapped (${item.id}); nothing to open")
++            return
+         }
+-        bar.isIndeterminate = displayedProgress.isIndeterminate
+-        if (!bar.isIndeterminate) bar.progress = displayedProgress.percent ?: 0
+-        bar.visibility = if (item.status == "QUEUED") View.GONE else View.VISIBLE
++        onItemMenu(item, state)
++    }
++
++    private fun statusDescription(state: DownloadButtonState): Int = when (state) {
++        DownloadButtonState.DOWNLOADING -> R.string.download_button_downloading
++        DownloadButtonState.PAUSED -> R.string.download_button_paused
++        DownloadButtonState.DOWNLOADED -> R.string.download_button_done
++        else -> R.string.downloads_status_failed
++    }
++
++    private fun factsOf(item: OfflineItem) = DownloadFacts(item.id, item.status, item.isCompleted, item.progressPercent)
++
++    private fun isSample(item: OfflineItem) = item.id.startsWith(SAMPLE_PREFIX)
++
++    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
++
++    // ---- debug -----------------------------------------------------------------------------------------------------
++
++    /** Debug tool: shows or hides five made-up rows (never written to the library) to check long titles and every look. */
++    fun setSamples(on: Boolean) {
++        post {
++            samples = on
++            renderItems(lastItems)
++        }
++    }
++
++    fun samplesOn(): Boolean = samples
++
++    fun rerenderSoon() {
++        removeCallbacks(rerender)
++        postDelayed(rerender, 150L)
++    }
++
++    fun debugState(): DebugState =
++        DebugState(rowCount, samples, renderedIds, repository.itemsFlow.value.map { it.id }.toSet())
++
++    private fun sampleItems(): List<OfflineItem> = listOf(
++        sample("1", "A very long video title that keeps going past three lines so the end of it has to be cut off with an ellipsis here", false, true, "COMPLETED"),
++        sample("2", "Audio only sample", true, true, "COMPLETED"),
++        sample("3", "Downloading sample", false, false, "DOWNLOADING", 42),
++        sample("4", "Paused sample", false, false, "PAUSED", 70),
++        sample("5", "Failed sample", false, false, "FAILED").apply { errorReason = "Sample failure: the connection was closed." }
++    )
++
++    private fun sample(n: String, title: String, audio: Boolean, done: Boolean, status: String, percent: Int? = null) = OfflineItem(
++        id = SAMPLE_PREFIX + n,
++        title = title,
++        channel = "",
++        sourceUrl = "",
++        formatLabel = if (audio) "Audio (M4A)" else "720p HD (MP4)",
++        presetName = if (audio) QualityPreset.AUDIO.name else QualityPreset.HD_720.name,
++        fileName = "sample-$n",
++        isAudioOnly = audio,
++        isCompleted = done,
++        status = status,
++        actualResolution = if (audio) null else "1280 x 720",
++        actualSizeMb = if (done) "43.0 MB" else null,
++        progressPercent = percent,
++        downloadedBytes = percent?.let { it * 1024L * 1024L },
++        totalBytes = percent?.let { 100L * 1024L * 1024L }
++    )
++
++    // ---- window and lifecycle --------------------------------------------------------------------------------------
++
++    private fun hostWindow(): Window? = (context as? Activity)?.window
++
++    override fun onAttachedToWindow() {
++        super.onAttachedToWindow()
++        ThumbnailStore.listener = { rerenderSoon() }
++        if (visibility == VISIBLE) frames.start(hostWindow())
++    }
++
++    override fun onDetachedFromWindow() {
++        frames.stop()
++        ThumbnailStore.listener = null
++        removeCallbacks(rerender)
++        super.onDetachedFromWindow()
++    }
++
++    override fun onVisibilityChanged(changedView: View, visibility: Int) {
++        super.onVisibilityChanged(changedView, visibility)
++        if (changedView !== this) return
++        if (visibility == VISIBLE) frames.start(hostWindow()) else frames.stop()
++    }
++
++    companion object {
++        const val SAMPLE_PREFIX = "sample-"
++
++        /** The Downloads screen, for the debug checks and tools. */
++        @Volatile
++        var current: WeakReference<OfflineLibraryView>? = null
+     }
+ }
+diff -ruN cleantube-ui02/app/src/main/java/com/example/cleantube/ThumbnailStore.kt cleantube-ui03/app/src/main/java/com/example/cleantube/ThumbnailStore.kt
+--- cleantube-ui02/app/src/main/java/com/example/cleantube/ThumbnailStore.kt	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui03/app/src/main/java/com/example/cleantube/ThumbnailStore.kt	2026-12-16 11:32:04.644994200 +0000
+@@ -0,0 +1,156 @@
++package com.example.cleantube
++
++import android.content.Context
++import android.graphics.Bitmap
++import android.graphics.BitmapFactory
++import android.media.MediaMetadataRetriever
++import android.os.Handler
++import android.os.Looper
++import android.os.SystemClock
++import android.util.LruCache
++import com.example.cleantube.diag.Diag
++import java.io.File
++import java.io.FileOutputStream
++import java.util.concurrent.ExecutorService
++import java.util.concurrent.Executors
++import java.util.concurrent.atomic.AtomicInteger
++
++/**
++ * Thumbnails for finished videos: one frame of the video file, made on a background thread and kept in the app's cache folder
++ * (and, for a short while, in memory). The library file is never touched. A thumbnail that cannot be made is remembered for the
++ * rest of the process, so a bad file is tried once, not on every redraw.
++ */
++object ThumbnailStore {
++    class Stats(val files: Int, val bytes: Long, val generated: Int, val failures: Int, val recentFailures: List<String>)
++
++    private const val FOLDER = "thumbs"
++    private const val WIDTH = 320
++
++    private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
++        Thread(runnable, "thumbs").apply { isDaemon = true }
++    }
++    private val main = Handler(Looper.getMainLooper())
++    private val memory = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
++        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
++    }
++    private val pending = HashSet<String>()
++    private val failedIds = HashSet<String>()
++    private val recent = ArrayList<String>()
++    private val generatedCount = AtomicInteger()
++    private val failureCount = AtomicInteger()
++
++    /** Debug tool: the next thumbnail that has to be made fails on purpose. */
++    @Volatile
++    var failNext = false
++
++    /** Called on the main thread after a thumbnail has been made, so the screen can redraw. */
++    @Volatile
++    var listener: (() -> Unit)? = null
++
++    fun cached(id: String): Bitmap? = memory.get(id)
++
++    fun request(context: Context, file: File, id: String) {
++        synchronized(pending) {
++            if (id in pending || id in failedIds) return
++            pending.add(id)
++        }
++        val appContext = context.applicationContext
++        executor.execute {
++            val started = SystemClock.elapsedRealtime()
++            try {
++                val stored = fromDisk(appContext, id)
++                val bitmap = stored ?: generate(appContext, file, id)
++                memory.put(id, bitmap)
++                if (stored == null) {
++                    generatedCount.incrementAndGet()
++                    Diag.i("ui", "thumb id=${id.take(8)} ok ms=${SystemClock.elapsedRealtime() - started}")
++                }
++                main.post { listener?.invoke() }
++            } catch (t: Throwable) {
++                failureCount.incrementAndGet()
++                synchronized(pending) { failedIds.add(id) }
++                val reason = "${id.take(8)}: ${t.javaClass.simpleName} ${t.message.orEmpty()}".trim()
++                synchronized(recent) {
++                    recent.add(reason)
++                    while (recent.size > 5) recent.removeAt(0)
++                }
++                Diag.w("ui", "thumb id=${id.take(8)} failed: ${t.javaClass.simpleName} ${t.message.orEmpty()}")
++            } finally {
++                synchronized(pending) { pending.remove(id) }
++            }
++        }
++    }
++
++    private fun folder(context: Context): File = File(context.cacheDir, FOLDER).apply { mkdirs() }
++
++    private fun fromDisk(context: Context, id: String): Bitmap? {
++        val file = File(folder(context), "$id.jpg")
++        if (!file.isFile) return null
++        val bitmap = BitmapFactory.decodeFile(file.absolutePath)
++        if (bitmap == null) file.delete()
++        return bitmap
++    }
++
++    private fun generate(context: Context, video: File, id: String): Bitmap {
++        if (failNext) {
++            failNext = false
++            throw IllegalStateException("failure requested from Logs")
++        }
++        if (!video.isFile) throw IllegalStateException("the video file is missing")
++        val retriever = MediaMetadataRetriever()
++        try {
++            retriever.setDataSource(video.absolutePath)
++            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
++            val atUs = minOf(durationMs / 10, 10_000L) * 1000L
++            val frame = retriever.getFrameAtTime(atUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
++                ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
++                ?: throw IllegalStateException("no frame could be read")
++            val height = maxOf(1, frame.height * WIDTH / maxOf(1, frame.width))
++            val scaled = Bitmap.createScaledBitmap(frame, WIDTH, height, true)
++            if (scaled !== frame) frame.recycle()
++            val target = File(folder(context), "$id.jpg")
++            val temp = File(folder(context), "$id.tmp")
++            FileOutputStream(temp).use { scaled.compress(Bitmap.CompressFormat.JPEG, 82, it) }
++            if (!temp.renameTo(target)) temp.delete()
++            return scaled
++        } finally {
++            retriever.release()
++        }
++    }
++
++    /** Removes thumbnails of items that are no longer in the library. Runs on the background thread. */
++    fun prune(context: Context, liveIds: Set<String>) {
++        val appContext = context.applicationContext
++        executor.execute {
++            try {
++                val files = folder(appContext).listFiles() ?: return@execute
++                for (file in files) {
++                    val id = file.name.substringBeforeLast('.')
++                    if (id !in liveIds) {
++                        file.delete()
++                        memory.remove(id)
++                    }
++                }
++            } catch (t: Throwable) {
++                Diag.w("ui", "thumb prune failed: ${t.javaClass.simpleName}")
++            }
++        }
++    }
++
++    fun exists(context: Context, id: String): Boolean = File(folder(context), "$id.jpg").isFile
++
++    fun stats(context: Context): Stats {
++        val files = folder(context).listFiles()?.filter { it.isFile } ?: emptyList()
++        val recentCopy = synchronized(recent) { ArrayList(recent) }
++        return Stats(files.size, files.sumOf { it.length() }, generatedCount.get(), failureCount.get(), recentCopy)
++    }
++
++    fun clear(context: Context): String {
++        val files = folder(context).listFiles()?.filter { it.isFile } ?: emptyList()
++        val bytes = files.sumOf { it.length() }
++        files.forEach { it.delete() }
++        memory.evictAll()
++        synchronized(pending) { failedIds.clear() }
++        return "Deleted ${files.size} thumbnails (${bytes / 1024} KB)."
++    }
++}
+diff -ruN cleantube-ui02/app/src/main/java/com/example/cleantube/diag/DownloadsDebug.kt cleantube-ui03/app/src/main/java/com/example/cleantube/diag/DownloadsDebug.kt
+--- cleantube-ui02/app/src/main/java/com/example/cleantube/diag/DownloadsDebug.kt	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui03/app/src/main/java/com/example/cleantube/diag/DownloadsDebug.kt	2026-12-16 06:21:51.257998258 +0000
+@@ -0,0 +1,92 @@
++package com.example.cleantube.diag
++
++import com.example.cleantube.OfflineLibraryView
++import com.example.cleantube.OfflineRepository
++import com.example.cleantube.ThumbnailStore
++
++/**
++ * Debug aids for the Downloads screen (ui03).
++ * Log lines: "ui rows" (items drawn and how long it took), "ui thumb" (each thumbnail made or failed, with the time) and
++ * "ui frames downloads" (slow frames while the screen is open, every 5 seconds when there were any).
++ * Checks, in every build: the thumbnail cache, and the rows on screen against the library.
++ * Debug tools, debug build only: sample rows, clear the thumbnails, make the next thumbnail fail.
++ */
++object DownloadsDebug {
++    fun register(debuggable: Boolean) {
++        DiagRegistry.addCheck(DiagCheck("uithumbs", "Thumbnail cache") { thumbnailCheck() })
++        DiagRegistry.addCheck(DiagCheck("uidownloads", "Downloads list against the library") { listCheck() })
++        if (!debuggable) return
++        DiagRegistry.addTool(
++            DiagTool(
++                "uisamples",
++                "Show or hide sample rows",
++                "Adds five made-up rows to the Downloads screen only, never to the library: a very long title, audio only, " +
++                    "downloading, paused and failed. Open Downloads first. Run this again to remove them."
++            ) { toggleSamples() }
++        )
++        DiagRegistry.addTool(
++            DiagTool(
++                "uithumbsclear",
++                "Clear thumbnails",
++                "Deletes every saved thumbnail. They are made again, one at a time, the next time Downloads is drawn."
++            ) { clearThumbnails() }
++        )
++        DiagRegistry.addTool(
++            DiagTool(
++                "uithumbfail",
++                "Make the next thumbnail fail",
++                "The next thumbnail that has to be made fails on purpose, to check the placeholder and the log line. " +
++                    "Run Clear thumbnails first, then open Downloads."
++            ) { failNext() }
++        )
++    }
++
++    private fun thumbnailCheck(): CheckResult {
++        val context = DiagRuntime.appContext()
++        val stats = ThumbnailStore.stats(context)
++        val videos = OfflineRepository.getInstance(context).itemsFlow.value.filter { it.isCompleted && !it.isAudioOnly }
++        val missing = videos.count { !ThumbnailStore.exists(context, it.id) }
++        val facts = "${stats.files} thumbnails on disk (${stats.bytes / 1024} KB); ${videos.size} finished videos, " +
++            "$missing without one; made this session ${stats.generated}, failed ${stats.failures}"
++        return if (stats.failures > 0) {
++            CheckResult(CheckStatus.WARN, "$facts; last failures: ${stats.recentFailures.joinToString(" | ")}")
++        } else {
++            CheckResult(CheckStatus.OK, facts)
++        }
++    }
++
++    private fun listCheck(): CheckResult {
++        val view = OfflineLibraryView.current?.get()
++            ?: return CheckResult(CheckStatus.SKIPPED, "the Downloads screen has not been opened yet")
++        val state = view.debugState()
++        if (state.samples) return CheckResult(CheckStatus.SKIPPED, "the sample rows are on; hide them and run the check again")
++        val facts = "${state.rows} rows on screen, ${state.libraryIds.size} items in the library"
++        return if (state.renderedIds == state.libraryIds) {
++            CheckResult(CheckStatus.OK, facts)
++        } else {
++            val extra = (state.renderedIds - state.libraryIds).size
++            val missing = (state.libraryIds - state.renderedIds).size
++            CheckResult(CheckStatus.WARN, "the rows and the library differ ($extra extra, $missing missing): $facts")
++        }
++    }
++
++    private fun toggleSamples(): String {
++        val view = OfflineLibraryView.current?.get() ?: return "Open the Downloads screen once first, then run this again."
++        val turnOn = !view.samplesOn()
++        view.setSamples(turnOn)
++        Diag.i("ui", "sample rows ${if (turnOn) "on" else "off"}")
++        return if (turnOn) "Five sample rows are on. Close Logs and open Downloads. Run this again to remove them." else "The sample rows are off."
++    }
++
++    private fun clearThumbnails(): String {
++        val message = ThumbnailStore.clear(DiagRuntime.appContext())
++        OfflineLibraryView.current?.get()?.let { view -> view.post { view.rerenderSoon() } }
++        Diag.i("ui", "thumbnails cleared from Logs: $message")
++        return message
++    }
++
++    private fun failNext(): String {
++        ThumbnailStore.failNext = true
++        return "The next thumbnail that has to be made will fail. Run Clear thumbnails, then open Downloads."
++    }
++}
+diff -ruN cleantube-ui02/app/src/main/java/com/example/cleantube/diag/FrameWatcher.kt cleantube-ui03/app/src/main/java/com/example/cleantube/diag/FrameWatcher.kt
+--- cleantube-ui02/app/src/main/java/com/example/cleantube/diag/FrameWatcher.kt	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui03/app/src/main/java/com/example/cleantube/diag/FrameWatcher.kt	2026-12-16 06:21:08.131612754 +0000
+@@ -0,0 +1,65 @@
++package com.example.cleantube.diag
++
++import android.os.Handler
++import android.os.Looper
++import android.view.FrameMetrics
++import android.view.Window
++
++/**
++ * Counts slow frames while a screen is visible and writes one "ui frames" line every 5 seconds when there were any.
++ * Uses the platform's frame metrics (Android 7 and later), so it adds no library.
++ */
++class FrameWatcher(private val name: String) {
++    private val handler = Handler(Looper.getMainLooper())
++    private var window: Window? = null
++    private var total = 0
++    private var slow = 0
++    private var worstMs = 0.0
++
++    private val listener = Window.OnFrameMetricsAvailableListener { _, metrics, _ ->
++        val ms = metrics.getMetric(FrameMetrics.TOTAL_DURATION) / 1_000_000.0
++        total++
++        if (ms > SLOW_MS) slow++
++        if (ms > worstMs) worstMs = ms
++    }
++
++    private val flush = object : Runnable {
++        override fun run() {
++            report()
++            handler.postDelayed(this, 5000L)
++        }
++    }
++
++    fun start(target: Window?) {
++        if (target == null || window != null) return
++        try {
++            target.addOnFrameMetricsAvailableListener(listener, handler)
++            window = target
++            handler.postDelayed(flush, 5000L)
++        } catch (t: Throwable) {
++            Diag.w("ui", "frame watcher could not start: ${t.javaClass.simpleName}")
++        }
++    }
++
++    fun stop() {
++        val target = window ?: return
++        window = null
++        handler.removeCallbacks(flush)
++        try {
++            target.removeOnFrameMetricsAvailableListener(listener)
++        } catch (_: Throwable) {
++        }
++        report()
++    }
++
++    private fun report() {
++        if (slow > 0) Diag.i("ui", "frames $name n=$total slow=$slow worst=${Math.round(worstMs)}ms")
++        total = 0
++        slow = 0
++        worstMs = 0.0
++    }
++
++    private companion object {
++        const val SLOW_MS = 16.7
++    }
++}
+diff -ruN cleantube-ui02/app/src/main/java/com/example/cleantube/diag/UiDebug.kt cleantube-ui03/app/src/main/java/com/example/cleantube/diag/UiDebug.kt
+--- cleantube-ui02/app/src/main/java/com/example/cleantube/diag/UiDebug.kt	2026-12-16 01:15:54.980886204 +0000
++++ cleantube-ui03/app/src/main/java/com/example/cleantube/diag/UiDebug.kt	2026-12-16 11:30:36.472508524 +0000
+@@ -80,6 +80,7 @@
+         DiagRegistry.addCheck(DiagCheck("uibar", "Navigation bar and layout") { barCheck() })
+         DiagRegistry.addCheck(DiagCheck("uicontrast", "Colour contrast of the palette") { contrastCheck() })
+         DownloadUiDebug.register(debuggable)
++        DownloadsDebug.register(debuggable)
+         if (!debuggable) return
+         DiagRegistry.addTool(
+             DiagTool(
+diff -ruN cleantube-ui02/app/src/main/res/drawable/dl_button_background.xml cleantube-ui03/app/src/main/res/drawable/dl_button_background.xml
+--- cleantube-ui02/app/src/main/res/drawable/dl_button_background.xml	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui03/app/src/main/res/drawable/dl_button_background.xml	2026-12-16 06:20:31.824519461 +0000
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
++    <corners android:radius="10dp" />
++    <solid android:color="@color/dl_button" />
++</shape>
+diff -ruN cleantube-ui02/app/src/main/res/drawable/dl_thumb_tile.xml cleantube-ui03/app/src/main/res/drawable/dl_thumb_tile.xml
+--- cleantube-ui02/app/src/main/res/drawable/dl_thumb_tile.xml	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui03/app/src/main/res/drawable/dl_thumb_tile.xml	2026-12-16 06:20:31.823702903 +0000
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
++    <corners android:radius="8dp" />
++    <solid android:color="@color/dl_tile" />
++</shape>
+diff -ruN cleantube-ui02/app/src/main/res/drawable/ic_dl_music.xml cleantube-ui03/app/src/main/res/drawable/ic_dl_music.xml
+--- cleantube-ui02/app/src/main/res/drawable/ic_dl_music.xml	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui03/app/src/main/res/drawable/ic_dl_music.xml	2026-12-16 06:20:31.825464399 +0000
+@@ -0,0 +1,28 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="#00000000"
++        android:pathData="M9,18L9,5L21,3L21,16"
++        android:strokeColor="#FF000000"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:strokeWidth="2" />
++    <path
++        android:fillColor="#00000000"
++        android:pathData="M9,18a3,3 0 1,1 -6,0a3,3 0 1,1 6,0"
++        android:strokeColor="#FF000000"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:strokeWidth="2" />
++    <path
++        android:fillColor="#00000000"
++        android:pathData="M21,16a3,3 0 1,1 -6,0a3,3 0 1,1 6,0"
++        android:strokeColor="#FF000000"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:strokeWidth="2" />
++</vector>
+diff -ruN cleantube-ui02/app/src/main/res/drawable/ic_dl_play_circle.xml cleantube-ui03/app/src/main/res/drawable/ic_dl_play_circle.xml
+--- cleantube-ui02/app/src/main/res/drawable/ic_dl_play_circle.xml	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui03/app/src/main/res/drawable/ic_dl_play_circle.xml	2026-12-16 06:20:31.825302558 +0000
+@@ -0,0 +1,15 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="36dp"
++    android:height="36dp"
++    android:viewportWidth="36"
++    android:viewportHeight="36">
++    <path
++        android:fillColor="#73000000"
++        android:pathData="M18,2a16,16 0 1,0 0,32a16,16 0 1,0 0,-32"
++        android:strokeColor="#FFF5F5F7"
++        android:strokeWidth="2" />
++    <path
++        android:fillColor="#FFF5F5F7"
++        android:pathData="M14.5,11.5L25,18L14.5,24.5Z" />
++</vector>
+diff -ruN cleantube-ui02/app/src/main/res/drawable/ic_dl_retry.xml cleantube-ui03/app/src/main/res/drawable/ic_dl_retry.xml
+--- cleantube-ui02/app/src/main/res/drawable/ic_dl_retry.xml	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui03/app/src/main/res/drawable/ic_dl_retry.xml	2026-12-16 06:20:31.825464399 +0000
+@@ -0,0 +1,14 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="#00000000"
++        android:pathData="M20,12a8,8 0 1,1 -2.6,-5.9M20,4L20,9L15,9"
++        android:strokeColor="#FF000000"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:strokeWidth="2" />
++</vector>
+diff -ruN cleantube-ui02/app/src/main/res/layout/downloads_footer.xml cleantube-ui03/app/src/main/res/layout/downloads_footer.xml
+--- cleantube-ui02/app/src/main/res/layout/downloads_footer.xml	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui03/app/src/main/res/layout/downloads_footer.xml	2026-12-16 06:20:31.828238090 +0000
+@@ -0,0 +1,50 @@
++<?xml version="1.0" encoding="utf-8"?>
++<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
++    android:layout_width="match_parent"
++    android:layout_height="wrap_content"
++    android:gravity="center_horizontal"
++    android:orientation="vertical"
++    android:paddingStart="24dp"
++    android:paddingTop="20dp"
++    android:paddingEnd="24dp"
++    android:paddingBottom="24dp">
++
++    <TextView
++        android:id="@+id/downloads_empty_title"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:gravity="center"
++        android:text="@string/library_empty_title"
++        android:textColor="@color/dl_text"
++        android:textSize="18sp"
++        android:textStyle="bold"
++        android:visibility="gone" />
++
++    <TextView
++        android:id="@+id/downloads_empty_message"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:layout_marginTop="8dp"
++        android:layout_marginBottom="16dp"
++        android:gravity="center"
++        android:text="@string/library_empty_message"
++        android:textColor="@color/dl_muted"
++        android:textSize="14sp"
++        android:visibility="gone" />
++
++    <TextView
++        android:id="@+id/downloads_find_more"
++        android:layout_width="wrap_content"
++        android:layout_height="52dp"
++        android:background="@drawable/dl_button_background"
++        android:clickable="true"
++        android:focusable="true"
++        android:gravity="center"
++        android:minWidth="220dp"
++        android:paddingStart="28dp"
++        android:paddingEnd="28dp"
++        android:text="@string/downloads_find_more"
++        android:textColor="@color/dl_button_text"
++        android:textSize="16sp"
++        android:textStyle="bold" />
++</LinearLayout>
+diff -ruN cleantube-ui02/app/src/main/res/layout/downloads_row.xml cleantube-ui03/app/src/main/res/layout/downloads_row.xml
+--- cleantube-ui02/app/src/main/res/layout/downloads_row.xml	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui03/app/src/main/res/layout/downloads_row.xml	2026-12-16 06:20:31.827240573 +0000
+@@ -0,0 +1,88 @@
++<?xml version="1.0" encoding="utf-8"?>
++<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
++    android:layout_width="match_parent"
++    android:layout_height="wrap_content"
++    android:background="?attr/selectableItemBackground"
++    android:clickable="true"
++    android:focusable="true"
++    android:gravity="center_vertical"
++    android:orientation="horizontal"
++    android:paddingStart="16dp"
++    android:paddingTop="8dp"
++    android:paddingEnd="4dp"
++    android:paddingBottom="8dp">
++
++    <FrameLayout
++        android:layout_width="128dp"
++        android:layout_height="72dp"
++        android:background="@drawable/dl_thumb_tile"
++        android:clipToOutline="true"
++        android:outlineProvider="background">
++
++        <ImageView
++            android:id="@+id/downloads_thumb"
++            android:layout_width="match_parent"
++            android:layout_height="match_parent"
++            android:importantForAccessibility="no"
++            android:scaleType="centerCrop" />
++
++        <ImageView
++            android:id="@+id/downloads_tile_icon"
++            android:layout_width="28dp"
++            android:layout_height="28dp"
++            android:layout_gravity="center"
++            android:importantForAccessibility="no"
++            android:visibility="gone" />
++
++        <ImageView
++            android:id="@+id/downloads_play"
++            android:layout_width="36dp"
++            android:layout_height="36dp"
++            android:layout_gravity="center"
++            android:importantForAccessibility="no"
++            android:src="@drawable/ic_dl_play_circle"
++            android:visibility="gone" />
++    </FrameLayout>
++
++    <LinearLayout
++        android:layout_width="0dp"
++        android:layout_height="wrap_content"
++        android:layout_marginStart="12dp"
++        android:layout_weight="1"
++        android:orientation="vertical">
++
++        <TextView
++            android:id="@+id/downloads_row_title"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:ellipsize="end"
++            android:maxLines="3"
++            android:textColor="@color/dl_text"
++            android:textSize="14sp"
++            android:textStyle="bold" />
++
++        <TextView
++            android:id="@+id/downloads_row_meta"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="2dp"
++            android:textColor="@color/dl_muted"
++            android:textSize="13sp" />
++
++        <TextView
++            android:id="@+id/downloads_row_error"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="2dp"
++            android:ellipsize="end"
++            android:maxLines="2"
++            android:textColor="@color/dl_error"
++            android:textSize="12sp"
++            android:visibility="gone" />
++    </LinearLayout>
++
++    <FrameLayout
++        android:id="@+id/downloads_status_slot"
++        android:layout_width="48dp"
++        android:layout_height="48dp" />
++</LinearLayout>
+diff -ruN cleantube-ui02/app/src/main/res/layout/downloads_screen.xml cleantube-ui03/app/src/main/res/layout/downloads_screen.xml
+--- cleantube-ui02/app/src/main/res/layout/downloads_screen.xml	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui03/app/src/main/res/layout/downloads_screen.xml	2026-12-16 06:20:31.826363147 +0000
+@@ -0,0 +1,31 @@
++<?xml version="1.0" encoding="utf-8"?>
++<merge xmlns:android="http://schemas.android.com/apk/res/android">
++
++    <TextView
++        android:id="@+id/downloads_title"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:paddingStart="16dp"
++        android:paddingTop="16dp"
++        android:paddingEnd="16dp"
++        android:paddingBottom="8dp"
++        android:text="@string/downloads_title"
++        android:textColor="@color/dl_text"
++        android:textSize="28sp"
++        android:textStyle="bold" />
++
++    <ScrollView
++        android:id="@+id/downloads_scroll"
++        android:layout_width="match_parent"
++        android:layout_height="0dp"
++        android:layout_weight="1"
++        android:clipToPadding="false"
++        android:paddingBottom="16dp">
++
++        <LinearLayout
++            android:id="@+id/downloads_list"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:orientation="vertical" />
++    </ScrollView>
++</merge>
+diff -ruN cleantube-ui02/app/src/main/res/layout/offline_library_empty.xml cleantube-ui03/app/src/main/res/layout/offline_library_empty.xml
+--- cleantube-ui02/app/src/main/res/layout/offline_library_empty.xml	2026-12-13 06:46:41.000000000 +0000
++++ cleantube-ui03/app/src/main/res/layout/offline_library_empty.xml	1970-01-01 00:00:00.000000000 +0000
+@@ -1,58 +0,0 @@
+-<?xml version="1.0" encoding="utf-8"?>
+-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+-    xmlns:app="http://schemas.android.com/apk/res-auto"
+-    android:layout_width="match_parent"
+-    android:layout_height="wrap_content"
+-    android:background="@drawable/library_card"
+-    android:gravity="center"
+-    android:orientation="vertical"
+-    android:paddingStart="@dimen/library_empty_horizontal_padding"
+-    android:paddingTop="@dimen/library_empty_vertical_padding"
+-    android:paddingEnd="@dimen/library_empty_horizontal_padding"
+-    android:paddingBottom="@dimen/library_empty_vertical_padding">
+-
+-    <FrameLayout
+-        android:layout_width="@dimen/library_empty_icon_container_size"
+-        android:layout_height="@dimen/library_empty_icon_container_size"
+-        android:background="@drawable/library_media_icon_surface">
+-
+-        <ImageView
+-            android:layout_width="@dimen/library_empty_icon_size"
+-            android:layout_height="@dimen/library_empty_icon_size"
+-            android:layout_gravity="center"
+-            android:contentDescription="@null"
+-            android:src="@drawable/ic_library_download"
+-            app:tint="@color/library_accent" />
+-    </FrameLayout>
+-
+-    <TextView
+-        style="@style/OfflineLibraryEmptyHeading"
+-        android:layout_width="match_parent"
+-        android:layout_height="wrap_content"
+-        android:layout_marginTop="@dimen/library_empty_title_spacing"
+-        android:gravity="center"
+-        android:text="@string/library_empty_title" />
+-
+-    <TextView
+-        style="@style/OfflineLibraryEmptyBody"
+-        android:layout_width="match_parent"
+-        android:layout_height="wrap_content"
+-        android:layout_marginTop="@dimen/library_empty_body_spacing"
+-        android:gravity="center"
+-        android:text="@string/library_empty_message" />
+-
+-    <Button
+-        android:id="@+id/library_browse_button"
+-        android:layout_width="wrap_content"
+-        android:layout_height="wrap_content"
+-        android:layout_marginTop="@dimen/library_empty_action_spacing"
+-        android:background="@drawable/library_primary_button"
+-        android:minWidth="48dp"
+-        android:minHeight="48dp"
+-        android:paddingStart="@dimen/library_button_horizontal_padding"
+-        android:paddingEnd="@dimen/library_button_horizontal_padding"
+-        android:text="@string/library_browse_button"
+-        android:textColor="@color/library_primary_button_text"
+-        android:textSize="14sp"
+-        android:textAllCaps="false" />
+-</LinearLayout>
+\ No newline at end of file
+diff -ruN cleantube-ui02/app/src/main/res/layout/offline_library_item.xml cleantube-ui03/app/src/main/res/layout/offline_library_item.xml
+--- cleantube-ui02/app/src/main/res/layout/offline_library_item.xml	2026-12-13 06:46:41.000000000 +0000
++++ cleantube-ui03/app/src/main/res/layout/offline_library_item.xml	1970-01-01 00:00:00.000000000 +0000
+@@ -1,165 +0,0 @@
+-<?xml version="1.0" encoding="utf-8"?>
+-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+-    xmlns:app="http://schemas.android.com/apk/res-auto"
+-    android:layout_width="match_parent"
+-    android:layout_height="wrap_content"
+-    android:layout_marginBottom="@dimen/library_card_spacing"
+-    android:background="@drawable/library_card"
+-    android:orientation="vertical"
+-    android:paddingStart="@dimen/library_card_padding"
+-    android:paddingTop="@dimen/library_card_padding"
+-    android:paddingEnd="@dimen/library_card_padding"
+-    android:paddingBottom="@dimen/library_card_padding">
+-
+-    <LinearLayout
+-        android:layout_width="match_parent"
+-        android:layout_height="wrap_content"
+-        android:gravity="center_vertical"
+-        android:orientation="horizontal">
+-
+-        <FrameLayout
+-            android:layout_width="@dimen/library_media_icon_container_size"
+-            android:layout_height="@dimen/library_media_icon_container_size"
+-            android:background="@drawable/library_media_icon_surface">
+-
+-            <ImageView
+-                android:id="@+id/library_media_icon"
+-                android:layout_width="@dimen/library_media_icon_size"
+-                android:layout_height="@dimen/library_media_icon_size"
+-                android:layout_gravity="center"
+-                android:src="@drawable/ic_library_video"
+-                app:tint="@color/library_accent" />
+-        </FrameLayout>
+-
+-        <LinearLayout
+-            android:layout_width="0dp"
+-            android:layout_height="wrap_content"
+-            android:layout_marginStart="@dimen/library_content_spacing"
+-            android:layout_weight="1"
+-            android:orientation="vertical">
+-
+-            <TextView
+-                android:id="@+id/library_item_title"
+-                style="@style/OfflineLibraryItemTitle"
+-                android:layout_width="match_parent"
+-                android:layout_height="wrap_content"
+-                android:breakStrategy="high_quality"
+-                android:hyphenationFrequency="normal"
+-                android:text="@string/library_title_placeholder" />
+-
+-            <TextView
+-                android:id="@+id/library_item_channel"
+-                style="@style/OfflineLibraryItemChannel"
+-                android:layout_width="match_parent"
+-                android:layout_height="wrap_content"
+-                android:layout_marginTop="@dimen/library_tiny_spacing"
+-                android:ellipsize="end"
+-                android:maxLines="2"
+-                android:visibility="gone" />
+-        </LinearLayout>
+-    </LinearLayout>
+-
+-    <LinearLayout
+-        android:layout_width="match_parent"
+-        android:layout_height="wrap_content"
+-        android:layout_marginTop="@dimen/library_details_top_spacing"
+-        android:gravity="center_vertical"
+-        android:orientation="horizontal">
+-
+-        <TextView
+-            android:id="@+id/library_item_details"
+-            style="@style/OfflineLibraryMetadata"
+-            android:layout_width="0dp"
+-            android:layout_height="wrap_content"
+-            android:layout_weight="1"
+-            android:breakStrategy="high_quality"
+-            android:text="@string/library_metadata_placeholder" />
+-
+-        <TextView
+-            android:id="@+id/library_item_status"
+-            style="@style/OfflineLibraryStatus"
+-            android:layout_width="wrap_content"
+-            android:layout_height="wrap_content"
+-            android:layout_marginStart="@dimen/library_content_spacing"
+-            android:background="@drawable/library_status_pending"
+-            android:paddingStart="@dimen/library_badge_horizontal_padding"
+-            android:paddingTop="@dimen/library_badge_vertical_padding"
+-            android:paddingEnd="@dimen/library_badge_horizontal_padding"
+-            android:paddingBottom="@dimen/library_badge_vertical_padding"
+-            android:text="@string/library_status_placeholder" />
+-    </LinearLayout>
+-
+-    <LinearLayout
+-        android:id="@+id/library_download_progress_container"
+-        android:layout_width="match_parent"
+-        android:layout_height="wrap_content"
+-        android:layout_marginTop="@dimen/library_details_top_spacing"
+-        android:orientation="vertical"
+-        android:visibility="gone">
+-
+-        <TextView
+-            android:id="@+id/library_download_progress_text"
+-            style="@style/OfflineLibraryMetadata"
+-            android:layout_width="match_parent"
+-            android:layout_height="wrap_content"
+-            android:accessibilityLiveRegion="polite" />
+-
+-        <ProgressBar
+-            android:id="@+id/library_download_progress_bar"
+-            style="?android:attr/progressBarStyleHorizontal"
+-            android:layout_width="match_parent"
+-            android:layout_height="8dp"
+-            android:layout_marginTop="@dimen/library_tiny_spacing"
+-            android:max="100"
+-            android:progressTint="@color/library_accent"
+-            android:visibility="gone" />
+-    </LinearLayout>
+-
+-    <TextView
+-        android:id="@+id/library_item_error"
+-        style="@style/OfflineLibraryError"
+-        android:layout_width="match_parent"
+-        android:layout_height="wrap_content"
+-        android:layout_marginTop="@dimen/library_details_top_spacing"
+-        android:background="@drawable/library_error_surface"
+-        android:visibility="gone" />
+-
+-    <LinearLayout
+-        android:layout_width="match_parent"
+-        android:layout_height="wrap_content"
+-        android:layout_marginTop="@dimen/library_actions_top_spacing"
+-        android:orientation="horizontal">
+-
+-        <Button
+-            android:id="@+id/library_play_button"
+-            android:layout_width="0dp"
+-            android:layout_height="wrap_content"
+-            android:layout_marginEnd="@dimen/library_action_spacing"
+-            android:layout_weight="1"
+-            android:background="@drawable/library_primary_button"
+-            android:minWidth="0dp"
+-            android:minHeight="48dp"
+-            android:paddingStart="@dimen/library_button_horizontal_padding"
+-            android:paddingEnd="@dimen/library_button_horizontal_padding"
+-            android:text="@string/library_play_button"
+-            android:textColor="@color/library_primary_button_text"
+-            android:textSize="14sp"
+-            android:textAllCaps="false" />
+-
+-        <Button
+-            android:id="@+id/library_delete_button"
+-            android:layout_width="0dp"
+-            android:layout_height="wrap_content"
+-            android:layout_marginStart="@dimen/library_action_spacing"
+-            android:layout_weight="1"
+-            android:background="@drawable/library_secondary_button"
+-            android:minWidth="0dp"
+-            android:minHeight="48dp"
+-            android:paddingStart="@dimen/library_button_horizontal_padding"
+-            android:paddingEnd="@dimen/library_button_horizontal_padding"
+-            android:text="@string/library_delete_button"
+-            android:textColor="@color/library_muted"
+-            android:textSize="14sp"
+-            android:textAllCaps="false" />
+-    </LinearLayout>
+-</LinearLayout>
+\ No newline at end of file
+diff -ruN cleantube-ui02/app/src/main/res/layout/offline_library_screen.xml cleantube-ui03/app/src/main/res/layout/offline_library_screen.xml
+--- cleantube-ui02/app/src/main/res/layout/offline_library_screen.xml	2026-12-13 06:46:41.000000000 +0000
++++ cleantube-ui03/app/src/main/res/layout/offline_library_screen.xml	1970-01-01 00:00:00.000000000 +0000
+@@ -1,105 +0,0 @@
+-<?xml version="1.0" encoding="utf-8"?>
+-<merge xmlns:android="http://schemas.android.com/apk/res/android">
+-
+-    <LinearLayout
+-        android:layout_width="match_parent"
+-        android:layout_height="wrap_content"
+-        android:gravity="center_vertical"
+-        android:orientation="horizontal"
+-        android:paddingStart="@dimen/library_page_horizontal_padding"
+-        android:paddingTop="@dimen/library_header_top_padding"
+-        android:paddingEnd="@dimen/library_page_horizontal_padding"
+-        android:paddingBottom="@dimen/library_header_bottom_padding">
+-
+-        <LinearLayout
+-            android:layout_width="0dp"
+-            android:layout_height="wrap_content"
+-            android:layout_weight="1"
+-            android:orientation="vertical">
+-
+-            <TextView
+-                style="@style/OfflineLibraryOverline"
+-                android:layout_width="wrap_content"
+-                android:layout_height="wrap_content"
+-                android:text="@string/library_overline" />
+-
+-            <TextView
+-                style="@style/OfflineLibraryHeading"
+-                android:layout_width="wrap_content"
+-                android:layout_height="wrap_content"
+-                android:layout_marginTop="@dimen/library_tiny_spacing"
+-                android:text="@string/library_title" />
+-        </LinearLayout>
+-
+-        <Button
+-            android:id="@+id/library_back_button"
+-            android:layout_width="wrap_content"
+-            android:layout_height="wrap_content"
+-            android:background="@drawable/library_secondary_button"
+-            android:contentDescription="@string/library_back_content_description"
+-            android:minWidth="48dp"
+-            android:minHeight="48dp"
+-            android:paddingStart="@dimen/library_button_horizontal_padding"
+-            android:paddingEnd="@dimen/library_button_horizontal_padding"
+-            android:text="@string/library_back_button"
+-            android:textColor="@color/library_muted"
+-            android:textSize="14sp"
+-            android:textAllCaps="false" />
+-    </LinearLayout>
+-
+-    <View
+-        android:layout_width="match_parent"
+-        android:layout_height="1dp"
+-        android:background="@color/library_divider" />
+-
+-    <LinearLayout
+-        android:layout_width="match_parent"
+-        android:layout_height="wrap_content"
+-        android:gravity="center_vertical"
+-        android:orientation="horizontal"
+-        android:paddingStart="@dimen/library_page_horizontal_padding"
+-        android:paddingTop="@dimen/library_summary_top_padding"
+-        android:paddingEnd="@dimen/library_page_horizontal_padding"
+-        android:paddingBottom="@dimen/library_summary_bottom_padding">
+-
+-        <TextView
+-            style="@style/OfflineLibrarySubtitle"
+-            android:layout_width="0dp"
+-            android:layout_height="wrap_content"
+-            android:layout_weight="1"
+-            android:text="@string/library_subtitle" />
+-
+-        <TextView
+-            android:id="@+id/library_count"
+-            android:layout_width="wrap_content"
+-            android:layout_height="wrap_content"
+-            android:background="@drawable/library_count_badge"
+-            android:paddingStart="@dimen/library_badge_horizontal_padding"
+-            android:paddingTop="@dimen/library_badge_vertical_padding"
+-            android:paddingEnd="@dimen/library_badge_horizontal_padding"
+-            android:paddingBottom="@dimen/library_badge_vertical_padding"
+-            android:textColor="@color/library_accent"
+-            android:textSize="12sp"
+-            android:textStyle="bold" />
+-    </LinearLayout>
+-
+-    <ScrollView
+-        android:id="@+id/library_scroll"
+-        android:layout_width="match_parent"
+-        android:layout_height="0dp"
+-        android:layout_weight="1"
+-        android:clipToPadding="false"
+-        android:fillViewport="true"
+-        android:scrollbars="vertical">
+-
+-        <LinearLayout
+-            android:id="@+id/library_items"
+-            android:layout_width="match_parent"
+-            android:layout_height="wrap_content"
+-            android:orientation="vertical"
+-            android:paddingStart="@dimen/library_page_horizontal_padding"
+-            android:paddingTop="@dimen/library_list_top_padding"
+-            android:paddingEnd="@dimen/library_page_horizontal_padding"
+-            android:paddingBottom="@dimen/library_list_bottom_padding" />
+-    </ScrollView>
+-</merge>
+\ No newline at end of file
+diff -ruN cleantube-ui02/app/src/main/res/values/dl_colors.xml cleantube-ui03/app/src/main/res/values/dl_colors.xml
+--- cleantube-ui02/app/src/main/res/values/dl_colors.xml	2026-12-15 13:04:25.567930160 +0000
++++ cleantube-ui03/app/src/main/res/values/dl_colors.xml	2026-12-16 06:20:31.817864101 +0000
+@@ -7,4 +7,16 @@
+     <color name="dl_fab_track">#FF4A4A50</color>
+     <color name="dl_fab_progress">#FFE5384A</color>
+     <color name="dl_fab_error">#FFFF6B78</color>
++
++    <!-- The Downloads screen. It follows the phone's light or dark setting; the dark values are in values-night. -->
++    <color name="dl_background">#FFF5F6F8</color>
++    <color name="dl_text">#FF14171F</color>
++    <color name="dl_muted">#FF5B6270</color>
++    <color name="dl_tile">#FFDDE1E7</color>
++    <color name="dl_icon">#FF14171F</color>
++    <color name="dl_track">#FFC9CED8</color>
++    <color name="dl_accent">#FFD93645</color>
++    <color name="dl_error">#FFC8283B</color>
++    <color name="dl_button">#FF14171F</color>
++    <color name="dl_button_text">#FFF5F6F8</color>
+ </resources>
+diff -ruN cleantube-ui02/app/src/main/res/values/strings.xml cleantube-ui03/app/src/main/res/values/strings.xml
+--- cleantube-ui02/app/src/main/res/values/strings.xml	2026-12-15 13:04:25.698508335 +0000
++++ cleantube-ui03/app/src/main/res/values/strings.xml	2026-12-16 06:20:31.847102526 +0000
+@@ -99,4 +99,9 @@
+     <string name="quality_sheet_download">Download</string>
+     <string name="quality_option_selected">Selected</string>
+     <string name="quality_option_not_selected">Not selected</string>
++    <string name="downloads_title">Downloads</string>
++    <string name="downloads_find_more">Find more to download</string>
++    <string name="downloads_row_play">Play, %1$s</string>
++    <string name="downloads_status_failed">Download failed, open menu</string>
++    <string name="download_menu_retry">Try again</string>
+ </resources>
+\ No newline at end of file
+diff -ruN cleantube-ui02/app/src/main/res/values-night/dl_colors.xml cleantube-ui03/app/src/main/res/values-night/dl_colors.xml
+--- cleantube-ui02/app/src/main/res/values-night/dl_colors.xml	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui03/app/src/main/res/values-night/dl_colors.xml	2026-12-16 06:20:31.822793920 +0000
+@@ -0,0 +1,13 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <color name="dl_background">#FF0F0F10</color>
++    <color name="dl_text">#FFF5F5F7</color>
++    <color name="dl_muted">#FFA1A1AA</color>
++    <color name="dl_tile">#FF26262A</color>
++    <color name="dl_icon">#FFF5F5F7</color>
++    <color name="dl_track">#FF3A3A3F</color>
++    <color name="dl_accent">#FFE5384A</color>
++    <color name="dl_error">#FFFF6B78</color>
++    <color name="dl_button">#FFF5F5F7</color>
++    <color name="dl_button_text">#FF0F0F10</color>
++</resources>
+diff -ruN cleantube-ui02/app/src/test/java/com/example/cleantube/DownloadButtonModelTest.kt cleantube-ui03/app/src/test/java/com/example/cleantube/DownloadButtonModelTest.kt
+--- cleantube-ui02/app/src/test/java/com/example/cleantube/DownloadButtonModelTest.kt	2026-12-15 13:04:25.709437563 +0000
++++ cleantube-ui03/app/src/test/java/com/example/cleantube/DownloadButtonModelTest.kt	2026-12-16 06:21:08.155644845 +0000
+@@ -53,4 +53,24 @@
+     fun anUnknownStatusIsIgnored() {
+         assertEquals(DownloadButtonState.DOWNLOAD, DownloadButtonModel.stateFor(listOf(item("SOMETHING_NEW"))))
+     }
++
++    @Test
++    fun everyItemGetsARowStateAndUnusableOnesShowAsFailed() {
++        assertEquals(DownloadButtonState.FAILED, DownloadButtonModel.rowState(item("SOMETHING_NEW")))
++        assertEquals(DownloadButtonState.FAILED, DownloadButtonModel.rowState(item("COMPLETED", completed = false)))
++        assertEquals(DownloadButtonState.DOWNLOADED, DownloadButtonModel.rowState(item("COMPLETED", completed = true)))
++        assertEquals(DownloadButtonState.PAUSED, DownloadButtonModel.rowState(item("PAUSED")))
++    }
++
++    @Test
++    fun rowsListRunningThenFailedThenFinished() {
++        val list = listOf(
++            item("COMPLETED", completed = true, id = "done"),
++            item("FAILED", id = "failed"),
++            item("QUEUED", id = "queued"),
++            item("PAUSED", id = "paused")
++        )
++        val ordered = list.sortedBy { DownloadButtonModel.listRank(it) }.map { it.id }
++        assertEquals(listOf("queued", "paused", "failed", "done"), ordered)
++    }
+ }
+diff -ruN cleantube-ui02/docs/milestones/UI03.md cleantube-ui03/docs/milestones/UI03.md
+--- cleantube-ui02/docs/milestones/UI03.md	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui03/docs/milestones/UI03.md	2026-12-16 11:32:04.653693648 +0000
+@@ -0,0 +1,96 @@
++# UI03 downloads-rows
++
++The third UI zip, built on **ui02** (and so on ui01 and m21). It installs as **CleanTube UI**, over ui02, and keeps its sign-in and downloads. You told me to go without ui02's report, so this zip contains ui02 as it is: if ui02 fails to build or misbehaves, tell me that first.
++
++## What you asked for
++
++The Downloads screen follows Netflix's: thumbnail rows with a play circle, the size and a status icon, running downloads first, and a Find more to download button. It follows the phone's dark or light setting. The picture is the canvas card *Downloads*.
++
++## What changed
++
++1. **The Downloads screen** (`OfflineLibraryView.kt`, rewritten inside, same calls from `MainActivity.kt`):
++   - The title says Downloads. The old overline, the YouTube button, the subtitle and the count badge are gone. Find more to download takes you back to Watch.
++   - A row is a 128 by 72 dp thumbnail with a play circle, the title (three lines at most), and below it the resolution and size, or the live progress while it downloads.
++   - On the right is a status icon: a progress ring with a stop square (downloading), the ring with a play triangle (paused), a phone with a check (finished) or a red exclamation mark (failed). Tapping it opens the item's menu. This is the same menu as the round button's, from one shared class (`DownloadMenus.kt`).
++   - Running and paused downloads come first, then failed ones, then finished ones. Tap a finished row to play it. Tap any other row to open its menu.
++   - A failed row's menu has Try again and Delete download. Cancel and Delete ask first, and Delete runs off the main thread.
++   - With no downloads the screen says so and offers the same button.
++2. **Thumbnails** (`ThumbnailStore.kt`): one frame of the video, taken a tenth of the way in (at most 10 seconds), 320 px wide, saved in the app's cache folder and made one at a time in the background. Audio items get a music tile. The library file is not touched, and a thumbnail that cannot be made is tried once, then left as a plain tile until the app restarts or you run Clear thumbnails. Thumbnails of deleted items are removed.
++3. **Colours.** New names, `dl_*`, in `values` and `values-night`. Dark is a near-black like Netflix's, light is the current light look. The existing `library_*` colours are not touched.
++4. **Changes to ui02's pieces.** The round button's menus moved into `DownloadMenus.kt`, with the same behaviour. `DownloadButtonView` has a bare mode (no disc, no outer ring) for the rows.
++5. **Removed.** The three old library layouts, and the `onDownloadControl` callback (the view now takes `onItemMenu`). The device test is rewritten for the new rows; I cannot run it.
++
++## Debug aids this adds
++
++**Log lines**
++
++- `ui rows n=… active=… samples=… ms=…` each time the list is drawn.
++- `ui thumb id=… ok ms=…` for each thumbnail made, and `ui thumb id=… failed: …` for each failure.
++- `ui frames downloads n=… slow=… worst=…ms` every 5 seconds while the screen is open, but only when there were slow frames.
++- `ui sample rows on` or `off`, and `ui thumbnails cleared from Logs`.
++
++**Checks** (Run checks, every build)
++
++- *Thumbnail cache*: thumbnails on disk and their size, finished videos without one, how many were made and how many failed this session, and the last failures. WARN if any failed.
++- *Downloads list against the library*: rows on screen against items in the library. SKIPPED until the Downloads screen has been opened.
++
++**Debug tools** (debug build only)
++
++- *Show or hide sample rows*: five made-up rows on the Downloads screen only, never in the library: a very long title, audio only, downloading, paused and failed. They show every look and check the long title. Tapping one does nothing.
++- *Clear thumbnails*: deletes them all so they are made again.
++- *Make the next thumbnail fail*: to check the plain tile and the log line. Run Clear thumbnails first.
++
++## What I ran here
++
++- 43 XML files parse and all 80 resource references resolve. Every `R.` name in the Kotlin exists, including the device test's. Nothing refers to the removed layouts, their ids or the old callback.
++- Brackets, imports and names in all new and edited Kotlin files, by a script and by reading each line twice. The calls the new code makes were checked against the source (`fileFor`, `items`, `DownloadProgress`, the item's fields).
++- The contrast of the new colours, worked out for both themes. Title 16.6 and 17.6, grey text 5.7 and 7.5, failed text 5.1 and 7.0, button label 16.6 and 17.6, icons 16.6 and 17.6, and the progress ring 4.3 and 4.6 (needs 3). All pass.
++- 10 JUnit tests for the choice of look and the order of rows (`DownloadButtonModelTest.kt`, two new). **I could not run them or any other test:** this workspace has no Kotlin compiler, Android SDK or network.
++- The patch replays onto ui02 cleanly. Nothing was compiled and nothing was run on a phone.
++
++## What only your laptop and phone can confirm
++
++- That it compiles. New calls: `MediaMetadataRetriever.getFrameAtTime`, `LruCache`, `Window.addOnFrameMetricsAvailableListener`, `ViewCompat.setAccessibilityHeading`, a view overriding `onVisibilityChanged`, and `clipToOutline` on the thumbnail box.
++- How the screen looks in both themes, and whether the thumbnails are sharp enough.
++- Whether scrolling is smooth with several rows, and how long the first thumbnails take.
++
++## Test on the phone
++
++1. In the unzipped `cleantube-ui03` folder run `./gradlew testDebugUnitTest assembleDebug`. Copy `app/build/outputs/apk/debug/app-debug.apk` to the phone, rename it `cleantube-ui03.apk` and open it. It installs over ui02.
++2. Open Downloads. The title says Downloads, finished videos show a thumbnail (a plain tile for a moment the first time), and Find more to download sits under the last row.
++3. Tap a finished row: it plays. Tap its status icon: Play and Delete download. Delete asks first.
++4. Start a download and open Downloads: its row is at the top with a ring and live progress. Tap the ring: Pause or Cancel.
++5. In Activity, Debug tools: run *Show or hide sample rows*, close Logs and open Downloads. Scroll. Run it again to remove them.
++6. Run *Dark theme for this app*, look at Downloads, then *Follow the phone's theme*.
++7. Run *Clear thumbnails*, open Downloads, and wait for them to come back. Then run *Clear thumbnails* and *Make the next thumbnail fail*, open Downloads, and check that one row stays a plain tile.
++8. Run Checks, then Share report and send it here with a note on anything that looks wrong.
++
++## What the report should show
++
++- `ui rows` each time the list is drawn, and `ui thumb … ok` for each new thumbnail. A `ui thumb … failed` only after the failing tool.
++- *Thumbnail cache*: OK with the number of thumbnails, or WARN after the failing tool, naming the failure.
++- *Downloads list against the library*: OK with equal counts.
++- `ui frames downloads` lines only if some frames were slow while you scrolled. A few are normal while thumbnails load.
++- *Colour contrast of the palette*: the same expected WARN as before. This zip adds colours of its own and does not change the old ones.
++
++## If it fails
++
++- A build failure: send me "ui03 build" and the first error line (`./gradlew assembleDebug 2>&1 | head -40`).
++- A failure on the phone: send the report from Activity. I fix it in `ui03a`.
++
++## Revert
++
++Install the ui02 APK you kept: same app ID, so it installs over this one and keeps the data.
++
++## Where this meets the milestone plan (for the re-base)
++
++Existing files changed: `MainActivity.kt` (the library view's callbacks, and one field for the shared menus), `DownloadButtonController.kt` and `DownloadButtonView.kt` (the menus move out, the bare mode), `OfflineLibraryView.kt` (rewritten), `strings.xml` (5 strings), `UiDebug.kt` (1 line), `gradle.properties` (1 line). Deleted: the three `offline_library_*.xml` layouts. New: `ThumbnailStore.kt`, `DownloadMenus.kt`, `diag/FrameWatcher.kt`, `diag/DownloadsDebug.kt`, three `downloads_*.xml` layouts, `values-night/dl_colors.xml`, two drawables and three icons.
++
++- M10: reads come from memory, and the rows read only the repository's flows and `items()`.
++- M15: the status enum replaces the strings that `DownloadButtonModel` matches on, in one place.
++- M19: Retry arrives as a button; the failed row's Try again and the round button's tap become it.
++- M20: the confirmations here are replaced by its own.
++- M22: spoken labels and progress announcements for the rows, and the contrast of the `dl_*` colours (all pass today).
++- M32: five new strings move with the rest.
++- M34: the rows are built so they can move onto the RecyclerView; each is one inflated layout plus one status view.
++- M35: Save a copy becomes a third entry on the finished menu.
+diff -ruN cleantube-ui02/gradle.properties cleantube-ui03/gradle.properties
+--- cleantube-ui02/gradle.properties	2026-12-16 01:15:54.981281794 +0000
++++ cleantube-ui03/gradle.properties	2026-12-16 11:30:36.472909271 +0000
+@@ -2,7 +2,7 @@
+ kotlin.code.style=official
+ org.gradle.jvmargs=-Xmx2048m
+ # Changes with every milestone zip; part of the version name
+-cleantube.milestone=m21-ui02
++cleantube.milestone=m21-ui03
+ # UI preview zips (cleantube-uiNN) install as their own app, "CleanTube UI", so they never replace a milestone test build.
+ # Remove this line when the UI work is merged into the milestone line.
+ cleantube.uiPreview=true

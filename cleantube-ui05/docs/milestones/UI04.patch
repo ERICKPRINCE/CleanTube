@@ -1,0 +1,828 @@
+diff -ruN cleantube-ui03/app/src/main/java/com/example/cleantube/DownloadMenus.kt cleantube-ui04/app/src/main/java/com/example/cleantube/DownloadMenus.kt
+--- cleantube-ui03/app/src/main/java/com/example/cleantube/DownloadMenus.kt	2026-12-16 06:21:08.132534072 +0000
++++ cleantube-ui04/app/src/main/java/com/example/cleantube/DownloadMenus.kt	2026-12-16 18:27:56.647572962 +0000
+@@ -3,6 +3,7 @@
+ import android.widget.Toast
+ import androidx.appcompat.app.AppCompatActivity
+ import androidx.lifecycle.lifecycleScope
++import com.example.cleantube.diag.Diag
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.launch
+ 
+@@ -86,4 +87,34 @@
+             activity.getString(R.string.download_confirm_keep)
+         ) { activity.lifecycleScope.launch(Dispatchers.IO) { repository.delete(item) } }
+     }
++
++    /** Edit mode: one question for all the ticked rows. [onConfirmed] runs first, then the files go, off the main thread. */
++    fun confirmDeleteMany(items: List<OfflineItem>, onConfirmed: () -> Unit) {
++        val title = activity.resources.getQuantityString(R.plurals.downloads_delete_confirm_title, items.size, items.size)
++        DownloadSheets.confirm(
++            activity,
++            title,
++            activity.getString(R.string.downloads_delete_confirm_message),
++            activity.getString(R.string.download_confirm_delete_yes),
++            activity.getString(R.string.download_confirm_keep),
++            onKeep = { Diag.i("ui", "edit delete n=${items.size} dismissed") }
++        ) {
++            Diag.i("ui", "edit delete n=${items.size} confirmed")
++            onConfirmed()
++            deleteMany(items)
++        }
++    }
++
++    /** A download that is running or queued is cancelled through the service; everything else is deleted from the library. */
++    private fun deleteMany(items: List<OfflineItem>) {
++        activity.lifecycleScope.launch(Dispatchers.IO) {
++            for (item in items) {
++                if (item.status == "DOWNLOADING" || item.status == "QUEUED") {
++                    control(item, OfflineDownloadService.ACTION_CANCEL)
++                } else {
++                    repository.delete(item)
++                }
++            }
++        }
++    }
+ }
+diff -ruN cleantube-ui03/app/src/main/java/com/example/cleantube/DownloadSheets.kt cleantube-ui04/app/src/main/java/com/example/cleantube/DownloadSheets.kt
+--- cleantube-ui03/app/src/main/java/com/example/cleantube/DownloadSheets.kt	2026-12-15 17:57:53.276331444 +0000
++++ cleantube-ui04/app/src/main/java/com/example/cleantube/DownloadSheets.kt	2026-12-16 18:27:56.647212635 +0000
+@@ -118,12 +118,13 @@
+         created.show()
+     }
+ 
+-    fun confirm(activity: Activity, title: String, message: String, yes: String, keep: String, onYes: () -> Unit) {
++    fun confirm(activity: Activity, title: String, message: String, yes: String, keep: String, onKeep: () -> Unit = {}, onYes: () -> Unit) {
+         AlertDialog.Builder(activity)
+             .setTitle(title)
+             .setMessage(message)
+             .setPositiveButton(yes) { _, _ -> onYes() }
+-            .setNegativeButton(keep, null)
++            .setNegativeButton(keep) { _, _ -> onKeep() }
++            .setOnCancelListener { onKeep() }
+             .show()
+     }
+ 
+diff -ruN cleantube-ui03/app/src/main/java/com/example/cleantube/EditSelection.kt cleantube-ui04/app/src/main/java/com/example/cleantube/EditSelection.kt
+--- cleantube-ui03/app/src/main/java/com/example/cleantube/EditSelection.kt	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui04/app/src/main/java/com/example/cleantube/EditSelection.kt	2026-12-16 11:36:06.046266782 +0000
+@@ -0,0 +1,30 @@
++package com.example.cleantube
++
++/** Which rows are ticked in edit mode. Plain Kotlin, so it is unit-tested without Android. */
++class EditSelection {
++    private val ids = LinkedHashSet<String>()
++
++    val size: Int get() = ids.size
++
++    fun contains(id: String): Boolean = id in ids
++
++    /** Ticks the id if it was not ticked and unticks it if it was. Returns whether it is ticked now. */
++    fun toggle(id: String): Boolean = if (ids.remove(id)) false else ids.add(id)
++
++    fun clear() {
++        ids.clear()
++    }
++
++    fun selectAll(all: Collection<String>) {
++        ids.addAll(all)
++    }
++
++    fun allSelected(all: Collection<String>): Boolean = all.isNotEmpty() && all.all { it in ids }
++
++    /** Forgets ids that are no longer in the list, for example after a download finished or was removed. */
++    fun retainOnly(valid: Collection<String>) {
++        ids.retainAll(valid.toSet())
++    }
++
++    fun snapshot(): List<String> = ids.toList()
++}
+diff -ruN cleantube-ui03/app/src/main/java/com/example/cleantube/MainActivity.kt cleantube-ui04/app/src/main/java/com/example/cleantube/MainActivity.kt
+--- cleantube-ui03/app/src/main/java/com/example/cleantube/MainActivity.kt	2026-12-16 11:30:36.471761284 +0000
++++ cleantube-ui04/app/src/main/java/com/example/cleantube/MainActivity.kt	2026-12-16 18:27:56.647912723 +0000
+@@ -534,7 +534,8 @@
+             offlineRepository,
+             onBack = ::hideOfflineLibrary,
+             onPlay = ::playOffline,
+-            onItemMenu = { item, state -> downloadMenus.show(item, state) }
++            onItemMenu = { item, state -> downloadMenus.show(item, state) },
++            onDeleteSelected = { items, done -> downloadMenus.confirmDeleteMany(items, done) }
+         ).apply {
+             visibility = View.GONE
+         }
+diff -ruN cleantube-ui03/app/src/main/java/com/example/cleantube/OfflineLibraryView.kt cleantube-ui04/app/src/main/java/com/example/cleantube/OfflineLibraryView.kt
+--- cleantube-ui03/app/src/main/java/com/example/cleantube/OfflineLibraryView.kt	2026-12-16 06:21:51.256942784 +0000
++++ cleantube-ui04/app/src/main/java/com/example/cleantube/OfflineLibraryView.kt	2026-12-16 18:27:56.604273065 +0000
+@@ -22,6 +22,7 @@
+ /**
+  * The Downloads screen: one row for each library item, running and paused downloads first, then failed, then finished.
+  * A row has a thumbnail, the title, the size or the live progress, and a status icon whose tap opens the item's menu.
++ * The pencil turns on edit mode: each row gets a tick mark, Select all appears, and a Delete bar replaces Find more to download.
+  * [renderItems], [updateProgress] and [refresh] are called exactly as before.
+  */
+ class OfflineLibraryView(
+@@ -29,27 +30,53 @@
+     private val repository: OfflineRepository,
+     private val onBack: () -> Unit,
+     private val onPlay: (OfflineItem) -> Unit,
+-    private val onItemMenu: (OfflineItem, DownloadButtonState) -> Unit
++    private val onItemMenu: (OfflineItem, DownloadButtonState) -> Unit,
++    private val onDeleteSelected: (List<OfflineItem>, () -> Unit) -> Unit = { _, done -> done() }
+ ) : LinearLayout(context) {
+-    private class Bound(val item: OfflineItem, val meta: TextView, val status: DownloadButtonView)
+-
+-    /** What the debug check compares: the rows that are on screen against the items in the library. */
+-    class DebugState(val rows: Int, val samples: Boolean, val renderedIds: Set<String>, val libraryIds: Set<String>)
++    private class Bound(
++        val item: OfflineItem,
++        val row: View,
++        val meta: TextView,
++        val status: DownloadButtonView,
++        val mark: SelectMarkView?
++    )
++
++    /** What the debug checks compare: the rows on screen against the library, and the ticked rows against the Delete button. */
++    class DebugState(
++        val rows: Int,
++        val samples: Boolean,
++        val renderedIds: Set<String>,
++        val libraryIds: Set<String>,
++        val editing: Boolean,
++        val selected: Int,
++        val barCount: Int
++    )
+ 
+     private val bound = mutableMapOf<String, Bound>()
+     private var lastItems: List<OfflineItem> = emptyList()
++    private var shownIds: List<String> = emptyList()
+     private var prunedFor: Set<String> = emptySet()
+     private val frames = FrameWatcher("downloads")
++    private val selection = EditSelection()
+ 
+     @Volatile
+     private var samples = false
+ 
+     @Volatile
++    private var editing = false
++
++    @Volatile
+     private var rowCount = 0
+ 
+     @Volatile
+     private var renderedIds: Set<String> = emptySet()
+ 
++    @Volatile
++    private var selectedCount = 0
++
++    @Volatile
++    private var barCount = 0
++
+     private val rerender = Runnable { renderItems(lastItems) }
+ 
+     init {
+@@ -57,6 +84,10 @@
+         setBackgroundColor(ContextCompat.getColor(context, R.color.dl_background))
+         LayoutInflater.from(context).inflate(R.layout.downloads_screen, this, true)
+         ViewCompat.setAccessibilityHeading(findViewById<View>(R.id.downloads_title), true)
++        findViewById<View>(R.id.downloads_edit).setOnClickListener { setEditMode(true) }
++        findViewById<View>(R.id.downloads_done).setOnClickListener { setEditMode(false) }
++        findViewById<View>(R.id.downloads_select_all).setOnClickListener { toggleSelectAll() }
++        findViewById<View>(R.id.downloads_delete).setOnClickListener { deleteSelected() }
+         current = WeakReference(this)
+         refresh()
+     }
+@@ -75,8 +106,15 @@
+         bound.clear()
+         val shown = (if (samples) savedItems + sampleItems() else savedItems)
+             .sortedBy { DownloadButtonModel.listRank(factsOf(it)) }
++        if (editing && shown.isEmpty()) {
++            editing = false
++            Diag.i("ui", "edit leave (nothing left to edit)")
++        }
++        shownIds = shown.map { it.id }
++        selection.retainOnly(shownIds)
+         for (item in shown) list.addView(bindRow(list, item))
+-        list.addView(footer(list, shown.isEmpty()))
++        if (!editing) list.addView(footer(list, shown.isEmpty()))
++        updateEditUi(shown.isNotEmpty())
+         rowCount = shown.size
+         renderedIds = savedItems.map { it.id }.toSet()
+         if (renderedIds != prunedFor) {
+@@ -85,7 +123,7 @@
+         }
+         scroll.post { scroll.scrollTo(0, keep) }
+         val active = shown.count { DownloadButtonModel.listRank(factsOf(it)) == 0 }
+-        Diag.i("ui", "rows n=${shown.size} active=$active samples=$samples ms=${SystemClock.elapsedRealtime() - started}")
++        Diag.i("ui", "rows n=${shown.size} active=$active samples=$samples edit=$editing ms=${SystemClock.elapsedRealtime() - started}")
+     }
+ 
+     fun updateProgress(progress: Map<String, DownloadProgress>) {
+@@ -118,15 +156,27 @@
+             setOnClickListener { openMenu(item, state) }
+             setState(state, null)
+         }
+-        row.findViewById<FrameLayout>(R.id.downloads_status_slot)
+-            .addView(status, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
+-        row.setOnClickListener {
+-            if (state == DownloadButtonState.DOWNLOADED && !isSample(item)) onPlay(item) else openMenu(item, state)
+-        }
+-        if (state == DownloadButtonState.DOWNLOADED) {
++        val statusSlot = row.findViewById<FrameLayout>(R.id.downloads_status_slot)
++        statusSlot.addView(status, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
++        val mark: SelectMarkView? = if (editing) SelectMarkView(context).apply { checked = selection.contains(item.id) } else null
++        if (mark != null) {
++            val selectSlot = row.findViewById<FrameLayout>(R.id.downloads_select_slot)
++            selectSlot.addView(mark, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
++            selectSlot.visibility = View.VISIBLE
++            statusSlot.visibility = View.GONE
++            row.contentDescription = item.title
++            describeSelection(row, selection.contains(item.id))
++        } else if (state == DownloadButtonState.DOWNLOADED) {
+             row.contentDescription = context.getString(R.string.downloads_row_play, item.title)
+         }
+-        val entry = Bound(item, meta, status)
++        row.setOnClickListener {
++            when {
++                editing -> toggle(item)
++                state == DownloadButtonState.DOWNLOADED && !isSample(item) -> onPlay(item)
++                else -> openMenu(item, state)
++            }
++        }
++        val entry = Bound(item, row, meta, status, mark)
+         bound[item.id] = entry
+         updateItemProgress(entry, repository.downloadProgress.value[item.id])
+         return row
+@@ -191,6 +241,71 @@
+         onItemMenu(item, state)
+     }
+ 
++    // ---- edit mode -------------------------------------------------------------------------------------------------
++
++    /** Turns edit mode on or off. Leaving it forgets the ticks. */
++    fun setEditMode(on: Boolean) {
++        if (editing == on) return
++        editing = on
++        selection.clear()
++        Diag.i("ui", "edit ${if (on) "enter" else "leave"}")
++        renderItems(lastItems)
++    }
++
++    private fun toggle(item: OfflineItem) {
++        val ticked = selection.toggle(item.id)
++        bound[item.id]?.let { entry ->
++            entry.mark?.checked = ticked
++            describeSelection(entry.row, ticked)
++        }
++        updateEditUi(shownIds.isNotEmpty())
++        Diag.i("ui", "edit selected=${selection.size} of ${shownIds.size}")
++    }
++
++    private fun toggleSelectAll() {
++        if (selection.allSelected(shownIds)) selection.clear() else selection.selectAll(shownIds)
++        for (entry in bound.values) {
++            val on = selection.contains(entry.item.id)
++            entry.mark?.checked = on
++            describeSelection(entry.row, on)
++        }
++        updateEditUi(shownIds.isNotEmpty())
++        Diag.i("ui", "edit selected=${selection.size} of ${shownIds.size}")
++    }
++
++    /** Hands the ticked library items (never the sample rows) to the screen's owner, which asks before deleting. */
++    private fun deleteSelected() {
++        val chosen = lastItems.filter { selection.contains(it.id) }
++        if (chosen.isEmpty()) {
++            Diag.i("ui", "edit delete: only sample rows are ticked, nothing to delete")
++            return
++        }
++        onDeleteSelected(chosen) { setEditMode(false) }
++    }
++
++    private fun updateEditUi(hasRows: Boolean) {
++        findViewById<View>(R.id.downloads_edit).visibility = if (!editing && hasRows) View.VISIBLE else View.GONE
++        findViewById<View>(R.id.downloads_done).visibility = if (editing) View.VISIBLE else View.GONE
++        val selectAll = findViewById<TextView>(R.id.downloads_select_all)
++        selectAll.visibility = if (editing) View.VISIBLE else View.GONE
++        selectAll.text = context.getString(if (selection.allSelected(shownIds)) R.string.downloads_select_none else R.string.downloads_select_all)
++        findViewById<TextView>(R.id.downloads_title).text =
++            context.getString(if (editing) R.string.downloads_edit_title else R.string.downloads_title)
++        findViewById<View>(R.id.downloads_edit_bar).visibility = if (editing) View.VISIBLE else View.GONE
++        val delete = findViewById<TextView>(R.id.downloads_delete)
++        val count = selection.size
++        delete.text = context.getString(R.string.downloads_delete_count, count)
++        delete.isEnabled = count > 0
++        delete.alpha = if (count > 0) 1f else 0.4f
++        selectedCount = count
++        barCount = Regex("\\d+").find(delete.text)?.value?.toIntOrNull() ?: -1
++    }
++
++    private fun describeSelection(row: View, on: Boolean) {
++        val spoken = if (on) R.string.quality_option_selected else R.string.quality_option_not_selected
++        ViewCompat.setStateDescription(row, context.getString(spoken))
++    }
++
+     private fun statusDescription(state: DownloadButtonState): Int = when (state) {
+         DownloadButtonState.DOWNLOADING -> R.string.download_button_downloading
+         DownloadButtonState.PAUSED -> R.string.download_button_paused
+@@ -214,6 +329,19 @@
+         }
+     }
+ 
++    /** Debug tool: sample rows on and edit mode on, to check the tick marks, Select all and the Delete bar. */
++    fun enterEditWithSamples() {
++        post {
++            samples = true
++            if (!editing) {
++                editing = true
++                selection.clear()
++                Diag.i("ui", "edit enter (with sample rows)")
++            }
++            renderItems(lastItems)
++        }
++    }
++
+     fun samplesOn(): Boolean = samples
+ 
+     fun rerenderSoon() {
+@@ -221,8 +349,15 @@
+         postDelayed(rerender, 150L)
+     }
+ 
+-    fun debugState(): DebugState =
+-        DebugState(rowCount, samples, renderedIds, repository.itemsFlow.value.map { it.id }.toSet())
++    fun debugState(): DebugState = DebugState(
++        rowCount,
++        samples,
++        renderedIds,
++        repository.itemsFlow.value.map { it.id }.toSet(),
++        editing,
++        selectedCount,
++        barCount
++    )
+ 
+     private fun sampleItems(): List<OfflineItem> = listOf(
+         sample("1", "A very long video title that keeps going past three lines so the end of it has to be cut off with an ellipsis here", false, true, "COMPLETED"),
+diff -ruN cleantube-ui03/app/src/main/java/com/example/cleantube/SelectMarkView.kt cleantube-ui04/app/src/main/java/com/example/cleantube/SelectMarkView.kt
+--- cleantube-ui03/app/src/main/java/com/example/cleantube/SelectMarkView.kt	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui04/app/src/main/java/com/example/cleantube/SelectMarkView.kt	2026-12-16 18:27:56.602606287 +0000
+@@ -0,0 +1,53 @@
++package com.example.cleantube
++
++import android.content.Context
++import android.graphics.Canvas
++import android.graphics.Color
++import android.graphics.Paint
++import android.graphics.Path
++import android.view.View
++import androidx.core.content.ContextCompat
++
++/** The round tick mark on a Downloads row in edit mode: a ring when it is off, a filled disc with a check when it is on. */
++class SelectMarkView(context: Context) : View(context) {
++    private val density = context.resources.displayMetrics.density
++    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
++    private val path = Path()
++    private val accent = ContextCompat.getColor(context, R.color.dl_accent)
++    private val ring = ContextCompat.getColor(context, R.color.dl_muted)
++
++    var checked: Boolean = false
++        set(value) {
++            field = value
++            invalidate()
++        }
++
++    init {
++        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
++    }
++
++    override fun onDraw(canvas: Canvas) {
++        val cx = width / 2f
++        val cy = height / 2f
++        if (checked) {
++            paint.style = Paint.Style.FILL
++            paint.color = accent
++            canvas.drawCircle(cx, cy, width / 2f - 1f * density, paint)
++            paint.style = Paint.Style.STROKE
++            paint.strokeWidth = 2f * density
++            paint.strokeCap = Paint.Cap.ROUND
++            paint.strokeJoin = Paint.Join.ROUND
++            paint.color = Color.WHITE
++            path.reset()
++            path.moveTo(cx - width * 0.24f, cy + height * 0.02f)
++            path.lineTo(cx - width * 0.06f, cy + height * 0.20f)
++            path.lineTo(cx + width * 0.26f, cy - height * 0.16f)
++            canvas.drawPath(path, paint)
++        } else {
++            paint.style = Paint.Style.STROKE
++            paint.strokeWidth = 2f * density
++            paint.color = ring
++            canvas.drawCircle(cx, cy, width / 2f - 2f * density, paint)
++        }
++    }
++}
+diff -ruN cleantube-ui03/app/src/main/java/com/example/cleantube/diag/DownloadsDebug.kt cleantube-ui04/app/src/main/java/com/example/cleantube/diag/DownloadsDebug.kt
+--- cleantube-ui03/app/src/main/java/com/example/cleantube/diag/DownloadsDebug.kt	2026-12-16 06:21:51.257998258 +0000
++++ cleantube-ui04/app/src/main/java/com/example/cleantube/diag/DownloadsDebug.kt	2026-12-16 18:27:56.648502790 +0000
+@@ -15,6 +15,7 @@
+     fun register(debuggable: Boolean) {
+         DiagRegistry.addCheck(DiagCheck("uithumbs", "Thumbnail cache") { thumbnailCheck() })
+         DiagRegistry.addCheck(DiagCheck("uidownloads", "Downloads list against the library") { listCheck() })
++        DiagRegistry.addCheck(DiagCheck("uiedit", "Edit mode selection") { editCheck() })
+         if (!debuggable) return
+         DiagRegistry.addTool(
+             DiagTool(
+@@ -39,6 +40,14 @@
+                     "Run Clear thumbnails first, then open Downloads."
+             ) { failNext() }
+         )
++        DiagRegistry.addTool(
++            DiagTool(
++                "uieditsamples",
++                "Edit mode with sample rows",
++                "Turns the sample rows on and enters edit mode, to check the tick marks, Select all and the Delete bar. " +
++                    "Delete never touches sample rows. Open Downloads first, run this, then close Logs."
++            ) { editSamples() }
++        )
+     }
+ 
+     private fun thumbnailCheck(): CheckResult {
+@@ -89,4 +98,25 @@
+         ThumbnailStore.failNext = true
+         return "The next thumbnail that has to be made will fail. Run Clear thumbnails, then open Downloads."
+     }
++
++    private fun editCheck(): CheckResult {
++        val view = OfflineLibraryView.current?.get()
++            ?: return CheckResult(CheckStatus.SKIPPED, "the Downloads screen has not been opened yet")
++        val state = view.debugState()
++        if (!state.editing) {
++            return CheckResult(CheckStatus.SKIPPED, "not in edit mode; open Downloads, tap the pencil, tick a row and run the check again")
++        }
++        val facts = "${state.selected} rows ticked, the Delete button says ${state.barCount}"
++        return if (state.selected == state.barCount) {
++            CheckResult(CheckStatus.OK, facts)
++        } else {
++            CheckResult(CheckStatus.WARN, "the count on the Delete button and the ticked rows differ: $facts")
++        }
++    }
++
++    private fun editSamples(): String {
++        val view = OfflineLibraryView.current?.get() ?: return "Open the Downloads screen once first, then run this again."
++        view.enterEditWithSamples()
++        return "Sample rows and edit mode are on. Close Logs and open Downloads. Tap Done to leave edit mode."
++    }
+ }
+diff -ruN cleantube-ui03/app/src/main/res/drawable/dl_delete_background.xml cleantube-ui04/app/src/main/res/drawable/dl_delete_background.xml
+--- cleantube-ui03/app/src/main/res/drawable/dl_delete_background.xml	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui04/app/src/main/res/drawable/dl_delete_background.xml	2026-12-16 11:36:06.012207272 +0000
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
++    <corners android:radius="10dp" />
++    <solid android:color="@color/dl_danger" />
++</shape>
+diff -ruN cleantube-ui03/app/src/main/res/drawable/ic_dl_edit.xml cleantube-ui04/app/src/main/res/drawable/ic_dl_edit.xml
+--- cleantube-ui03/app/src/main/res/drawable/ic_dl_edit.xml	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui04/app/src/main/res/drawable/ic_dl_edit.xml	2026-12-16 11:36:06.016049523 +0000
+@@ -0,0 +1,21 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="#00000000"
++        android:pathData="M4,20L8,20L19,9L15,5L4,16Z"
++        android:strokeColor="#FF000000"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:strokeWidth="2" />
++    <path
++        android:fillColor="#00000000"
++        android:pathData="M13.5,6.5L17.5,10.5"
++        android:strokeColor="#FF000000"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:strokeWidth="2" />
++</vector>
+diff -ruN cleantube-ui03/app/src/main/res/layout/downloads_row.xml cleantube-ui04/app/src/main/res/layout/downloads_row.xml
+--- cleantube-ui03/app/src/main/res/layout/downloads_row.xml	2026-12-16 06:20:31.827240573 +0000
++++ cleantube-ui04/app/src/main/res/layout/downloads_row.xml	2026-12-16 11:36:06.041573111 +0000
+@@ -13,6 +13,12 @@
+     android:paddingBottom="8dp">
+ 
+     <FrameLayout
++        android:id="@+id/downloads_select_slot"
++        android:layout_width="40dp"
++        android:layout_height="40dp"
++        android:visibility="gone" />
++
++    <FrameLayout
+         android:layout_width="128dp"
+         android:layout_height="72dp"
+         android:background="@drawable/dl_thumb_tile"
+diff -ruN cleantube-ui03/app/src/main/res/layout/downloads_screen.xml cleantube-ui04/app/src/main/res/layout/downloads_screen.xml
+--- cleantube-ui03/app/src/main/res/layout/downloads_screen.xml	2026-12-16 06:20:31.826363147 +0000
++++ cleantube-ui04/app/src/main/res/layout/downloads_screen.xml	2026-12-16 11:36:06.017133709 +0000
+@@ -1,18 +1,73 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <merge xmlns:android="http://schemas.android.com/apk/res/android">
+ 
+-    <TextView
+-        android:id="@+id/downloads_title"
++    <LinearLayout
+         android:layout_width="match_parent"
+         android:layout_height="wrap_content"
++        android:gravity="center_vertical"
++        android:orientation="horizontal"
+         android:paddingStart="16dp"
+         android:paddingTop="16dp"
+-        android:paddingEnd="16dp"
+-        android:paddingBottom="8dp"
+-        android:text="@string/downloads_title"
+-        android:textColor="@color/dl_text"
+-        android:textSize="28sp"
+-        android:textStyle="bold" />
++        android:paddingEnd="4dp"
++        android:paddingBottom="8dp">
++
++        <TextView
++            android:id="@+id/downloads_title"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_weight="1"
++            android:text="@string/downloads_title"
++            android:textColor="@color/dl_text"
++            android:textSize="28sp"
++            android:textStyle="bold" />
++
++        <TextView
++            android:id="@+id/downloads_select_all"
++            android:layout_width="wrap_content"
++            android:layout_height="48dp"
++            android:background="?attr/selectableItemBackground"
++            android:clickable="true"
++            android:focusable="true"
++            android:gravity="center"
++            android:minWidth="48dp"
++            android:paddingStart="10dp"
++            android:paddingEnd="10dp"
++            android:text="@string/downloads_select_all"
++            android:textColor="@color/dl_text"
++            android:textSize="15sp"
++            android:textStyle="bold"
++            android:visibility="gone" />
++
++        <TextView
++            android:id="@+id/downloads_done"
++            android:layout_width="wrap_content"
++            android:layout_height="48dp"
++            android:background="?attr/selectableItemBackground"
++            android:clickable="true"
++            android:focusable="true"
++            android:gravity="center"
++            android:minWidth="48dp"
++            android:paddingStart="10dp"
++            android:paddingEnd="12dp"
++            android:text="@string/downloads_done"
++            android:textColor="@color/dl_text"
++            android:textSize="15sp"
++            android:textStyle="bold"
++            android:visibility="gone" />
++
++        <ImageView
++            android:id="@+id/downloads_edit"
++            android:layout_width="48dp"
++            android:layout_height="48dp"
++            android:background="?attr/selectableItemBackground"
++            android:clickable="true"
++            android:contentDescription="@string/downloads_edit"
++            android:focusable="true"
++            android:scaleType="center"
++            android:src="@drawable/ic_dl_edit"
++            android:tint="@color/dl_icon"
++            android:visibility="gone" />
++    </LinearLayout>
+ 
+     <ScrollView
+         android:id="@+id/downloads_scroll"
+@@ -28,4 +83,26 @@
+             android:layout_height="wrap_content"
+             android:orientation="vertical" />
+     </ScrollView>
++
++    <LinearLayout
++        android:id="@+id/downloads_edit_bar"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:background="@color/dl_background"
++        android:orientation="vertical"
++        android:padding="12dp"
++        android:visibility="gone">
++
++        <TextView
++            android:id="@+id/downloads_delete"
++            android:layout_width="match_parent"
++            android:layout_height="52dp"
++            android:background="@drawable/dl_delete_background"
++            android:clickable="true"
++            android:focusable="true"
++            android:gravity="center"
++            android:textColor="@color/dl_danger_text"
++            android:textSize="16sp"
++            android:textStyle="bold" />
++    </LinearLayout>
+ </merge>
+diff -ruN cleantube-ui03/app/src/main/res/values/dl_colors.xml cleantube-ui04/app/src/main/res/values/dl_colors.xml
+--- cleantube-ui03/app/src/main/res/values/dl_colors.xml	2026-12-16 06:20:31.817864101 +0000
++++ cleantube-ui04/app/src/main/res/values/dl_colors.xml	2026-12-16 11:36:06.009131783 +0000
+@@ -19,4 +19,6 @@
+     <color name="dl_error">#FFC8283B</color>
+     <color name="dl_button">#FF14171F</color>
+     <color name="dl_button_text">#FFF5F6F8</color>
++    <color name="dl_danger">#FFC8283B</color>
++    <color name="dl_danger_text">#FFFFFFFF</color>
+ </resources>
+diff -ruN cleantube-ui03/app/src/main/res/values/strings.xml cleantube-ui04/app/src/main/res/values/strings.xml
+--- cleantube-ui03/app/src/main/res/values/strings.xml	2026-12-16 06:20:31.847102526 +0000
++++ cleantube-ui04/app/src/main/res/values/strings.xml	2026-12-16 11:36:06.009420991 +0000
+@@ -104,4 +104,15 @@
+     <string name="downloads_row_play">Play, %1$s</string>
+     <string name="downloads_status_failed">Download failed, open menu</string>
+     <string name="download_menu_retry">Try again</string>
++    <string name="downloads_edit">Edit downloads</string>
++    <string name="downloads_done">Done</string>
++    <string name="downloads_select_all">Select all</string>
++    <string name="downloads_select_none">Select none</string>
++    <string name="downloads_edit_title">Select downloads</string>
++    <string name="downloads_delete_count">Delete (%1$d)</string>
++    <string name="downloads_delete_confirm_message">They will be removed from this phone.</string>
++    <plurals name="downloads_delete_confirm_title">
++        <item quantity="one">Delete this download?</item>
++        <item quantity="other">Delete %1$d downloads?</item>
++    </plurals>
+ </resources>
+\ No newline at end of file
+diff -ruN cleantube-ui03/app/src/main/res/values-night/dl_colors.xml cleantube-ui04/app/src/main/res/values-night/dl_colors.xml
+--- cleantube-ui03/app/src/main/res/values-night/dl_colors.xml	2026-12-16 06:20:31.822793920 +0000
++++ cleantube-ui04/app/src/main/res/values-night/dl_colors.xml	2026-12-16 11:36:06.009290390 +0000
+@@ -10,4 +10,6 @@
+     <color name="dl_error">#FFFF6B78</color>
+     <color name="dl_button">#FFF5F5F7</color>
+     <color name="dl_button_text">#FF0F0F10</color>
++    <color name="dl_danger">#FFFF6B78</color>
++    <color name="dl_danger_text">#FF0F0F10</color>
+ </resources>
+diff -ruN cleantube-ui03/app/src/test/java/com/example/cleantube/EditSelectionTest.kt cleantube-ui04/app/src/test/java/com/example/cleantube/EditSelectionTest.kt
+--- cleantube-ui03/app/src/test/java/com/example/cleantube/EditSelectionTest.kt	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui04/app/src/test/java/com/example/cleantube/EditSelectionTest.kt	2026-12-16 11:36:06.047291240 +0000
+@@ -0,0 +1,51 @@
++package com.example.cleantube
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class EditSelectionTest {
++    @Test
++    fun toggleTicksThenUnticks() {
++        val selection = EditSelection()
++        assertTrue(selection.toggle("a"))
++        assertTrue(selection.contains("a"))
++        assertEquals(1, selection.size)
++        assertFalse(selection.toggle("a"))
++        assertFalse(selection.contains("a"))
++        assertEquals(0, selection.size)
++    }
++
++    @Test
++    fun selectAllTicksEveryRowAndNothingMore() {
++        val selection = EditSelection()
++        selection.toggle("a")
++        selection.selectAll(listOf("a", "b", "c"))
++        assertEquals(3, selection.size)
++        assertTrue(selection.allSelected(listOf("a", "b", "c")))
++        assertFalse(selection.allSelected(listOf("a", "b", "c", "d")))
++    }
++
++    @Test
++    fun anEmptyListIsNeverAllSelected() {
++        assertFalse(EditSelection().allSelected(emptyList()))
++    }
++
++    @Test
++    fun retainOnlyDropsIdsThatLeftTheList() {
++        val selection = EditSelection()
++        selection.selectAll(listOf("a", "b", "c"))
++        selection.retainOnly(listOf("b", "c", "d"))
++        assertEquals(listOf("b", "c"), selection.snapshot())
++    }
++
++    @Test
++    fun clearEmptiesTheSelection() {
++        val selection = EditSelection()
++        selection.selectAll(listOf("a", "b"))
++        selection.clear()
++        assertEquals(0, selection.size)
++        assertTrue(selection.snapshot().isEmpty())
++    }
++}
+diff -ruN cleantube-ui03/docs/milestones/UI04.md cleantube-ui04/docs/milestones/UI04.md
+--- cleantube-ui03/docs/milestones/UI04.md	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui04/docs/milestones/UI04.md	2026-12-17 03:43:00.632745562 +0000
+@@ -0,0 +1,82 @@
++# UI04 downloads-edit
++
++The fourth UI zip, built on **ui03** (and so on ui02, ui01 and m21). It installs as **CleanTube UI**, over ui03, and keeps its sign-in and downloads. You asked me to start it while you prepare the ui02 and ui03 reports, so this zip contains both as they are: if either fails to build or misbehaves, tell me that first.
++
++## What you asked for
++
++The Downloads screen gets Netflix's edit mode: a pencil, ticks on the rows, and a Delete bar. The picture is the canvas card *Downloads*, whose header has the pencil.
++
++## What changed
++
++1. **The pencil** in the Downloads header, shown when there is at least one row. Tapping it turns on edit mode:
++   - The title says Select downloads. Each row has a tick circle in front of its thumbnail, and its status icon is hidden.
++   - Tapping a row ticks or unticks it. Select all in the header ticks every row, and turns into Select none when everything is ticked. Done leaves edit mode.
++   - A Delete (n) bar above the navigation bar replaces Find more to download. It is dimmed and does nothing while no row is ticked.
++2. **Delete (n) asks first**: "Delete 2 downloads?", "They will be removed from this phone." Keep, or Back: nothing changes and the ticks stay. Delete: edit mode ends and the rows go. Downloads that are running or queued are cancelled through the service. All others are deleted from the library with their files, off the main thread.
++3. **Housekeeping.** Edit mode ends by itself when the last row is gone. A tick on a row that disappears meanwhile (a download that finished or was cancelled elsewhere) is forgotten. Each row announces whether it is selected.
++4. **Small change to ui02's confirmation dialog:** it can now tell when you kept the download, so the log can say so. Its other uses behave as before.
++5. **Not changed:** the round button, the row menus, the old colours. There are two new colours, `dl_danger` and `dl_danger_text`, for the Delete bar, in light and dark.
++
++## Debug aids this adds
++
++**Log lines**
++
++- `ui edit enter` and `ui edit leave`.
++- `ui edit selected=n of m` each time a tick changes.
++- `ui edit delete n=k confirmed` or `dismissed`.
++- The `ui rows` line now ends with `edit=true` or `false`.
++
++**Check** (Run checks, every build): *Edit mode selection*. It compares the ticked rows with the number on the Delete button. SKIPPED when you are not in edit mode.
++
++**Debug tool** (debug build only): *Edit mode with sample rows*. It turns the sample rows on and enters edit mode, to check the tick marks, Select all and the Delete bar. Delete never touches sample rows.
++
++## What I ran here
++
++- 45 XML files parse and all 91 resource references resolve. Every `R.` name in the Kotlin exists, including the new plural.
++- Brackets, imports and names in the new and edited Kotlin, by a script and by reading each line twice. The script's complaint about a file I did not touch (`Redactor.kt`, which has regex literals) is a limit of the script; the file is identical to m21's.
++- The Delete bar's label: 5.49 in light and 6.96 in dark, and the tick on its accent disc 4.60 and 4.20 (needs 3 for a graphic). All pass.
++- 5 JUnit tests for the ticking logic (`EditSelectionTest.kt`) on top of ui03's 10. **I could not run them or any other test:** this workspace has no Kotlin compiler, Android SDK or network.
++- The patch replays onto ui03 cleanly. Nothing was compiled and nothing was run on a phone.
++
++## What only your laptop and phone can confirm
++
++- That it compiles. New calls are few: `Regex.find`, `getQuantityString`, `ViewCompat.setStateDescription` on rows, and `android:tint` on the pencil.
++- How the header, the tick marks and the Delete bar look in both themes.
++- That Delete really removes the files, and that deleting a download that is still running stops it.
++
++## Test on the phone
++
++1. In the unzipped `cleantube-ui04` folder run `./gradlew testDebugUnitTest assembleDebug`. Copy `app/build/outputs/apk/debug/app-debug.apk` to the phone, rename it `cleantube-ui04.apk` and open it. It installs over ui03.
++2. Open Downloads. There is a pencil at the top right. With no downloads there is no pencil.
++3. Tap the pencil, tick two rows, and look at the Delete (2) bar. Tap Select all, then Select none.
++4. Tick two rows and tap Delete (2). A dialog asks. Tap Keep: nothing changes and the ticks stay.
++5. Tap Delete (2) again and confirm. Edit mode ends and the two rows go. Check in the Files app that their videos are gone too, if you can see the folder.
++6. Start a download, open Downloads, tick it and delete it. It should stop and disappear.
++7. In Activity, Debug tools, run *Edit mode with sample rows*, close Logs, and look at Downloads. Run Checks while ticked rows are on screen. Tap Done.
++8. Share report and send it here with a note on anything that looks wrong.
++
++## What the report should show
++
++- `ui edit enter`, then `ui edit selected=1 of N` and so on as you tick, `ui edit delete n=2 dismissed`, then `confirmed`, then `ui edit leave`.
++- *Edit mode selection*: OK while rows are ticked (for example "2 rows ticked, the Delete button says 2"), and SKIPPED outside edit mode.
++- The other checks as in ui03.
++
++## If it fails
++
++- A build failure: send me "ui04 build" and the first error line (`./gradlew assembleDebug 2>&1 | head -40`).
++- A failure on the phone: send the report from Activity. I fix it in `ui04a`.
++
++## Revert
++
++Install the ui03 APK you kept: same app ID, so it installs over this one and keeps the data.
++
++## Where this meets the milestone plan (for the re-base)
++
++Existing files changed: `OfflineLibraryView.kt` (edit mode added), `DownloadMenus.kt` (delete many), `DownloadSheets.kt` (the confirmation's `onKeep`), `MainActivity.kt` (one new callback line), `DownloadsDebug.kt`, `strings.xml` (7 strings and a plural), the two colour files, `gradle.properties`, and `downloads_screen.xml` and `downloads_row.xml`. New: `EditSelection.kt`, `SelectMarkView.kt`, `EditSelectionTest.kt`, two drawables.
++
++- M20: Delete and Cancel ask first, and file work runs off the main thread. Its dialog and delete path replace this zip's.
++- M15: the status strings that decide running against finished become the enum, in `deleteMany`.
++- M10: reads come from memory; this zip only calls `delete` on the repository.
++- M22: the row's selected state and the Delete bar's label are the spoken labels to review.
++- M32: the strings move with the rest.
++- M34: the ticks live in `EditSelection`, not in the rows, so they carry over to a RecyclerView adapter.
+diff -ruN cleantube-ui03/gradle.properties cleantube-ui04/gradle.properties
+--- cleantube-ui03/gradle.properties	2026-12-16 11:30:36.472909271 +0000
++++ cleantube-ui04/gradle.properties	2026-12-16 18:27:56.648716110 +0000
+@@ -2,7 +2,7 @@
+ kotlin.code.style=official
+ org.gradle.jvmargs=-Xmx2048m
+ # Changes with every milestone zip; part of the version name
+-cleantube.milestone=m21-ui03
++cleantube.milestone=m21-ui04
+ # UI preview zips (cleantube-uiNN) install as their own app, "CleanTube UI", so they never replace a milestone test build.
+ # Remove this line when the UI work is merged into the milestone line.
+ cleantube.uiPreview=true

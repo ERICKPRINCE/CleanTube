@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_selected="true">
+        <inset
+            android:insetBottom="6dp"
+            android:insetLeft="4dp"
+            android:insetRight="4dp"
+            android:insetTop="6dp">
+            <shape android:shape="rectangle">
+                <corners android:radius="16dp" />
+                <solid android:color="@color/library_icon_surface" />
+            </shape>
+        </inset>
+    </item>
+    <item>
+        <inset
+            android:insetBottom="6dp"
+            android:insetLeft="4dp"
+            android:insetRight="4dp"
+            android:insetTop="6dp">
+            <shape android:shape="rectangle">
+                <corners android:radius="16dp" />
+                <solid android:color="@android:color/transparent" />
+            </shape>
+        </inset>
+    </item>
+</selector>

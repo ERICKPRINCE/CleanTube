@@ -1,0 +1,824 @@
+diff -ruN cleantube-m21/README.md cleantube-ui01/README.md
+--- cleantube-m21/README.md	2026-12-13 06:46:41.000000000 +0000
++++ cleantube-ui01/README.md	2026-12-14 11:20:20.075268180 +0000
+@@ -35,7 +35,7 @@
+ 
+ ## Diagnostics (no adb, no developer options)
+ 
+-Every build records what happens inside the app and can export it as one text file. Tap **Logs** in the bottom bar.
++Every build records what happens inside the app and can export it as one text file. Tap **Activity** in the bottom bar (the tab was called Logs before the UI zips).
+ 
+ - **Share report** builds the report and opens the share sheet, so the file can go to a chat or a cloud drive.
+ - **Save to Downloads** puts the same file in `Downloads/CleanTube/` (Android 10 and later). Attach it from the Files app.
+diff -ruN cleantube-m21/app/build.gradle.kts cleantube-ui01/app/build.gradle.kts
+--- cleantube-m21/app/build.gradle.kts	2026-12-13 06:46:41.000000000 +0000
++++ cleantube-ui01/app/build.gradle.kts	2026-12-14 03:35:44.121765366 +0000
+@@ -9,6 +9,10 @@
+ // of the version name, so the installed build can be told apart in Settings > Apps.
+ val milestone = providers.gradleProperty("cleantube.milestone").getOrElse("dev")
+ 
++// UI preview zips (cleantube-uiNN) set cleantube.uiPreview=true. Their debug build then installs as its own app, so it never
++// replaces a milestone test build and never touches its downloads.
++val uiPreview = providers.gradleProperty("cleantube.uiPreview").getOrElse("false").toBoolean()
++
+ // Release signing comes from keystore.properties (not committed, see README.md) or, in CI, from environment variables.
+ val keystoreProps = Properties().apply {
+     val file = rootProject.file("keystore.properties")
+@@ -58,9 +62,9 @@
+         debug {
+             // A different application ID lets a debug build sit beside the installed release build, with its own
+             // sign-in, library and downloads.
+-            applicationIdSuffix = ".debug"
++            applicationIdSuffix = if (uiPreview) ".debug.ui" else ".debug"
+             versionNameSuffix = "-debug"
+-            manifestPlaceholders["appLabel"] = "CleanTube debug"
++            manifestPlaceholders["appLabel"] = if (uiPreview) "CleanTube UI" else "CleanTube debug"
+         }
+         release {
+             manifestPlaceholders["appLabel"] = "CleanTube"
+diff -ruN cleantube-m21/app/src/main/java/com/example/cleantube/diag/Contrast.kt cleantube-ui01/app/src/main/java/com/example/cleantube/diag/Contrast.kt
+--- cleantube-m21/app/src/main/java/com/example/cleantube/diag/Contrast.kt	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui01/app/src/main/java/com/example/cleantube/diag/Contrast.kt	2026-12-14 03:36:52.771715170 +0000
+@@ -0,0 +1,28 @@
++package com.example.cleantube.diag
++
++import kotlin.math.pow
++
++/** WCAG 2 contrast maths on ARGB colours. Plain Kotlin, so it is unit-tested without Android. */
++object Contrast {
++    /** Relative luminance of a colour, 0.0 (black) to 1.0 (white). The alpha channel is ignored. */
++    fun luminance(argb: Int): Double {
++        val red = channel((argb shr 16) and 0xFF)
++        val green = channel((argb shr 8) and 0xFF)
++        val blue = channel(argb and 0xFF)
++        return 0.2126 * red + 0.7152 * green + 0.0722 * blue
++    }
++
++    /** Contrast ratio of two colours, 1.0 (none) to 21.0 (black on white). The order of the two does not matter. */
++    fun ratio(first: Int, second: Int): Double {
++        val a = luminance(first)
++        val b = luminance(second)
++        val lighter = maxOf(a, b)
++        val darker = minOf(a, b)
++        return (lighter + 0.05) / (darker + 0.05)
++    }
++
++    private fun channel(value: Int): Double {
++        val c = value / 255.0
++        return if (c <= 0.03928) c / 12.92 else ((c + 0.055) / 1.055).pow(2.4)
++    }
++}
+diff -ruN cleantube-m21/app/src/main/java/com/example/cleantube/diag/DiagRuntime.kt cleantube-ui01/app/src/main/java/com/example/cleantube/diag/DiagRuntime.kt
+--- cleantube-m21/app/src/main/java/com/example/cleantube/diag/DiagRuntime.kt	2026-12-13 06:46:41.000000000 +0000
++++ cleantube-ui01/app/src/main/java/com/example/cleantube/diag/DiagRuntime.kt	2026-12-14 03:35:44.124334481 +0000
+@@ -66,6 +66,7 @@
+         }
+         step("lifecycle logger") { app.registerActivityLifecycleCallbacks(LifecycleLogger()) }
+         step("checks and tools") { DiagBuiltins.register() }
++        step("ui aids") { UiDebug.register(app, debuggable) }
+         if (debuggable) step("StrictMode") { StrictModeSetup.install() }
+         step("stall watchdog") { StallWatchdog.start() }
+         step("memory samples") { MemorySampler.start(app) }
+diff -ruN cleantube-m21/app/src/main/java/com/example/cleantube/diag/UiDebug.kt cleantube-ui01/app/src/main/java/com/example/cleantube/diag/UiDebug.kt
+--- cleantube-m21/app/src/main/java/com/example/cleantube/diag/UiDebug.kt	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui01/app/src/main/java/com/example/cleantube/diag/UiDebug.kt	2026-12-14 11:19:52.284257431 +0000
+@@ -0,0 +1,373 @@
++package com.example.cleantube.diag
++
++import android.app.Activity
++import android.app.Application
++import android.content.Context
++import android.content.res.Configuration
++import android.graphics.Canvas
++import android.graphics.Color
++import android.graphics.Paint
++import android.os.Bundle
++import android.os.Handler
++import android.os.Looper
++import android.util.TypedValue
++import android.view.View
++import android.view.ViewGroup
++import android.view.ViewTreeObserver
++import android.webkit.WebView
++import android.widget.TextView
++import androidx.appcompat.app.AppCompatDelegate
++import androidx.core.content.ContextCompat
++import androidx.core.view.ViewCompat
++import androidx.core.view.WindowInsetsCompat
++import com.example.cleantube.R
++import java.lang.ref.WeakReference
++import java.util.Locale
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.TimeUnit
++import kotlin.math.min
++
++/**
++ * Debug aids for how the screen looks. They arrive with the UI zips (ui01 on) and live in this one file.
++ *
++ * Log lines, always on, each written only when it changes: "ui layout" (theme, font scale, density, width, bar height) and
++ * "ui nav" (the selected tab, whether Save is shown).
++ * Checks, read-only and in every build: the navigation bar and layout, and the contrast of the colour palette in the active theme.
++ * Debug tools, debug builds only: touch-target boxes, and a switch between the dark theme, the light theme and the phone's setting.
++ *
++ * Every entry point catches its own failures, so a problem in here is logged and never reaches the app.
++ */
++object UiDebug {
++    private const val MIN_TARGET_DP = 48
++    private const val BAR_HEIGHT_DP = 64
++    private const val FAIL_BELOW = 3.0
++
++    private class ColourPair(val name: String, val foreground: Int, val background: Int, val minimum: Double)
++
++    private val pairs = listOf(
++        ColourPair("text on page", R.color.library_text, R.color.library_background, 4.5),
++        ColourPair("text on cards and bar", R.color.library_text, R.color.library_surface, 4.5),
++        ColourPair("grey text on page", R.color.library_muted, R.color.library_background, 4.5),
++        ColourPair("grey tab label on bar", R.color.library_muted, R.color.library_surface, 4.5),
++        ColourPair("accent on cards and bar", R.color.library_accent, R.color.library_surface, 4.5),
++        ColourPair("accent on selected tab", R.color.library_accent, R.color.library_icon_surface, 4.5),
++        ColourPair("button label on accent", R.color.library_on_accent, R.color.library_accent, 4.5),
++        ColourPair("Ready chip", R.color.library_success, R.color.library_success_surface, 4.5),
++        ColourPair("Failed chip", R.color.library_error, R.color.library_error_surface, 4.5)
++    )
++
++    private val tabIds = listOf(R.id.navigation_home, R.id.navigation_offline, R.id.navigation_save, R.id.navigation_logs)
++
++    @Volatile
++    private var topActivity: WeakReference<Activity>? = null
++    private var layoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
++    private var barRef: WeakReference<ViewGroup>? = null
++    private var lastLayoutLine = ""
++    private var lastNavLine = ""
++    private var overlay: TargetOverlay? = null
++
++    fun register(app: Application, debuggable: Boolean) {
++        app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
++            override fun onActivityResumed(activity: Activity) = guarded("resume") { attach(activity) }
++            override fun onActivityPaused(activity: Activity) = guarded("pause") { detach(activity) }
++            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
++            override fun onActivityStarted(activity: Activity) = Unit
++            override fun onActivityStopped(activity: Activity) = Unit
++            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
++            override fun onActivityDestroyed(activity: Activity) = Unit
++        })
++        DiagRegistry.addCheck(DiagCheck("uibar", "Navigation bar and layout") { barCheck() })
++        DiagRegistry.addCheck(DiagCheck("uicontrast", "Colour contrast of the palette") { contrastCheck() })
++        if (!debuggable) return
++        DiagRegistry.addTool(
++            DiagTool(
++                "uitargets",
++                "Show or hide touch-target boxes",
++                "Draws a box around every tappable part of the screen: green if it is 48 dp or larger, red if smaller, with its size. " +
++                    "Close Logs to see them. They stay until you run this tool again."
++            ) { toggleTargets() }
++        )
++        DiagRegistry.addTool(
++            DiagTool(
++                "uidark",
++                "Dark theme for this app",
++                "Switches this app to its dark colours whatever the phone is set to. It resets when the app restarts."
++            ) { nightMode(AppCompatDelegate.MODE_NIGHT_YES, "uses the dark theme") }
++        )
++        DiagRegistry.addTool(
++            DiagTool(
++                "uilight",
++                "Light theme for this app",
++                "Switches this app to its light colours whatever the phone is set to. It resets when the app restarts."
++            ) { nightMode(AppCompatDelegate.MODE_NIGHT_NO, "uses the light theme") }
++        )
++        DiagRegistry.addTool(
++            DiagTool(
++                "uifollow",
++                "Follow the phone's theme",
++                "Undoes the two tools above: the app goes back to the phone's dark or light setting."
++            ) { nightMode(AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM, "follows the phone's setting") }
++        )
++    }
++
++    // ---- log lines -------------------------------------------------------------------------------------------------
++
++    private fun attach(activity: Activity) {
++        topActivity = WeakReference(activity)
++        val decor = activity.window?.decorView ?: return
++        val observer = decor.viewTreeObserver
++        if (!observer.isAlive) return
++        val listener = ViewTreeObserver.OnGlobalLayoutListener { guarded("layout") { logChanges(activity) } }
++        layoutListener = listener
++        observer.addOnGlobalLayoutListener(listener)
++        decor.post { guarded("first layout") { logChanges(activity) } }
++    }
++
++    private fun detach(activity: Activity) {
++        val listener = layoutListener ?: return
++        layoutListener = null
++        val observer = activity.window?.decorView?.viewTreeObserver ?: return
++        if (observer.isAlive) observer.removeOnGlobalLayoutListener(listener)
++    }
++
++    private fun logChanges(activity: Activity) {
++        val bar = barOf(activity) ?: return
++        val resources = activity.resources
++        val metrics = resources.displayMetrics
++        val config = resources.configuration
++        val dark = (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
++        val barText = if (bar.isShown) "${dp(bar.height, metrics.density)}dp" else "hidden"
++        val layout = "theme=${if (dark) "dark" else "light"} fontScale=${config.fontScale} density=${metrics.density} " +
++            "widthDp=${config.screenWidthDp} heightDp=${config.screenHeightDp} bar=$barText"
++        if (layout != lastLayoutLine) {
++            lastLayoutLine = layout
++            Diag.i("ui", "layout $layout")
++        }
++        val saveShown = bar.findViewById<View>(R.id.navigation_save)?.visibility == View.VISIBLE
++        val nav = "selected=${selectedTab(bar)} save=${if (saveShown) "shown" else "hidden"}"
++        if (nav != lastNavLine) {
++            lastNavLine = nav
++            Diag.i("ui", "nav $nav")
++        }
++    }
++
++    private fun selectedTab(bar: ViewGroup): String = when {
++        bar.findViewById<View>(R.id.navigation_home)?.isSelected == true -> "watch"
++        bar.findViewById<View>(R.id.navigation_offline)?.isSelected == true -> "downloads"
++        else -> "none"
++    }
++
++    /** The bar is found once and remembered, so a layout pass costs four small look-ups instead of a search of the whole screen. */
++    private fun barOf(activity: Activity): ViewGroup? {
++        val known = barRef?.get()
++        if (known != null && known.isAttachedToWindow) return known
++        val found = activity.findViewById<View>(R.id.navigation_home)?.parent as? ViewGroup
++        barRef = if (found != null) WeakReference(found) else null
++        return found
++    }
++
++    // ---- checks ----------------------------------------------------------------------------------------------------
++
++    private fun barCheck(): CheckResult {
++        val activity = topActivity?.get() ?: return CheckResult(CheckStatus.SKIPPED, "the main screen is not open")
++        return onMain(3000) { describeBar(activity) }
++            ?: CheckResult(CheckStatus.SKIPPED, "the screen did not answer within 3 seconds")
++    }
++
++    /** Runs on the main thread: reads the bar's items, their sizes and where the bar sits relative to the system bars. */
++    private fun describeBar(activity: Activity): CheckResult {
++        val first = activity.findViewById<View>(R.id.navigation_home)
++            ?: return CheckResult(CheckStatus.FAIL, "the navigation bar is not on this screen")
++        val bar = first.parent as? ViewGroup ?: return CheckResult(CheckStatus.FAIL, "the navigation bar has no parent view")
++        if (!bar.isShown) {
++            return CheckResult(CheckStatus.SKIPPED, "the bar is hidden (fullscreen or picture-in-picture); run the check on the normal screen")
++        }
++        val density = activity.resources.displayMetrics.density
++        val problems = ArrayList<String>()
++        val shown = ArrayList<String>()
++        var smallest = Int.MAX_VALUE
++        for (id in tabIds) {
++            val view = activity.findViewById<View>(id) ?: continue
++            if (!view.isShown) continue
++            val label = (view as? TextView)?.text?.toString().orEmpty()
++            shown.add(label)
++            smallest = min(smallest, min(dp(view.width, density), dp(view.height, density)))
++            val spoken = view.contentDescription?.toString().orEmpty()
++            if (!spoken.startsWith(label, ignoreCase = true)) problems.add("\"$label\" is spoken as \"$spoken\"")
++        }
++        val barDp = dp(bar.height, density)
++        val insets = ViewCompat.getRootWindowInsets(bar)
++        val insetPx = insets?.getInsets(WindowInsetsCompat.Type.systemBars())?.bottom ?: 0
++        val decor = activity.window.decorView
++        val decorAt = IntArray(2)
++        val barAt = IntArray(2)
++        decor.getLocationOnScreen(decorAt)
++        bar.getLocationOnScreen(barAt)
++        val gapPx = (decorAt[1] + decor.height) - (barAt[1] + bar.height)
++        if (smallest < MIN_TARGET_DP) problems.add("smallest touch target is $smallest dp, below $MIN_TARGET_DP dp")
++        if (barDp != BAR_HEIGHT_DP) problems.add("the bar is $barDp dp high but the page leaves room for $BAR_HEIGHT_DP dp")
++        if (insetPx > gapPx) problems.add("the bottom ${dp(insetPx - gapPx, density)} dp of the bar sit under the system navigation bar")
++        val facts = "${shown.size} items (${shown.joinToString(", ")}); smallest touch target $smallest dp; bar $barDp dp high, " +
++            "${dp(gapPx, density)} dp above the window's bottom edge; system bar inset ${dp(insetPx, density)} dp"
++        return if (problems.isEmpty()) CheckResult(CheckStatus.OK, facts) else CheckResult(CheckStatus.WARN, problems.joinToString("; ") + ". " + facts)
++    }
++
++    private fun contrastCheck(): CheckResult {
++        val context: Context = topActivity?.get() ?: DiagRuntime.appContext()
++        val dark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
++        val theme = if (dark) "dark theme" else "light theme"
++        val below = ArrayList<String>()
++        var failed = false
++        var lowest = Double.MAX_VALUE
++        var lowestName = ""
++        for (pair in pairs) {
++            val ratio = Contrast.ratio(ContextCompat.getColor(context, pair.foreground), ContextCompat.getColor(context, pair.background))
++            if (ratio < lowest) {
++                lowest = ratio
++                lowestName = pair.name
++            }
++            if (ratio < pair.minimum) {
++                below.add("${pair.name} ${twoDecimals(ratio)} (needs ${twoDecimals(pair.minimum)})")
++                if (ratio < FAIL_BELOW) failed = true
++            }
++        }
++        return when {
++            failed -> CheckResult(CheckStatus.FAIL, "$theme: ${below.joinToString("; ")}")
++            below.isNotEmpty() -> CheckResult(CheckStatus.WARN, "$theme: ${below.joinToString("; ")}")
++            else -> CheckResult(CheckStatus.OK, "$theme: all ${pairs.size} pairs pass; the lowest is $lowestName at ${twoDecimals(lowest)}")
++        }
++    }
++
++    // ---- debug tools -----------------------------------------------------------------------------------------------
++
++    private fun toggleTargets(): String {
++        val activity = topActivity?.get() ?: return "The main screen is not open."
++        val state = onMain(2000) {
++            val decor = activity.window.decorView as ViewGroup
++            val current = overlay
++            if (current != null && current.parent === decor) {
++                decor.removeView(current)
++                overlay = null
++                "off"
++            } else {
++                val view = TargetOverlay(activity)
++                decor.addView(view, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
++                overlay = view
++                "on"
++            }
++        } ?: return "The screen did not answer in time."
++        Diag.i("ui", "touch-target boxes $state")
++        return if (state == "on") {
++            "Touch-target boxes are on: green is 48 dp or larger, red is smaller. Close Logs to see them, and run this tool again to hide them."
++        } else {
++            "Touch-target boxes are off."
++        }
++    }
++
++    private fun nightMode(mode: Int, what: String): String {
++        Diag.i("ui", "night mode: the app $what (set from Logs)")
++        Handler(Looper.getMainLooper()).post { AppCompatDelegate.setDefaultNightMode(mode) }
++        return "The app now $what. The screen redraws in a moment; this resets when the app restarts."
++    }
++
++    // ---- helpers ---------------------------------------------------------------------------------------------------
++
++    private fun dp(px: Int, density: Float): Int = Math.round(px / density)
++
++    private fun twoDecimals(value: Double): String = String.format(Locale.US, "%.2f", value)
++
++    private fun guarded(what: String, block: () -> Unit) {
++        try {
++            block()
++        } catch (t: Throwable) {
++            try {
++                Diag.e("ui", "ui probe failed: $what", t)
++            } catch (_: Throwable) {
++            }
++        }
++    }
++
++    /** Runs [block] on the main thread and waits for it; null when the main thread does not get to it in time. */
++    private fun <T> onMain(timeoutMs: Long, block: () -> T): T? {
++        if (Looper.myLooper() == Looper.getMainLooper()) return block()
++        val latch = CountDownLatch(1)
++        var result: T? = null
++        Handler(Looper.getMainLooper()).post {
++            try {
++                result = block()
++            } catch (t: Throwable) {
++                Diag.e("ui", "ui probe failed on the main thread", t)
++            } finally {
++                latch.countDown()
++            }
++        }
++        return if (latch.await(timeoutMs, TimeUnit.MILLISECONDS)) result else null
++    }
++
++    /** Draws an outline and a size label over every tappable view on the screen. It does not take touches. */
++    private class TargetOverlay(context: Context) : View(context) {
++        private val metrics = context.resources.displayMetrics
++        private val minPx = MIN_TARGET_DP * metrics.density
++        private val good = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            style = Paint.Style.STROKE
++            strokeWidth = 3f
++            color = Color.argb(230, 0, 200, 83)
++        }
++        private val bad = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            style = Paint.Style.STROKE
++            strokeWidth = 3f
++            color = Color.argb(240, 255, 23, 68)
++        }
++        private val label = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            color = Color.WHITE
++            textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 10f, metrics)
++            setShadowLayer(3f, 0f, 0f, Color.BLACK)
++        }
++        private val origin = IntArray(2)
++        private val at = IntArray(2)
++        private val refresh = object : Runnable {
++            override fun run() {
++                invalidate()
++                postDelayed(this, 700)
++            }
++        }
++
++        init {
++            isClickable = false
++            isFocusable = false
++            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
++        }
++
++        override fun onAttachedToWindow() {
++            super.onAttachedToWindow()
++            post(refresh)
++        }
++
++        override fun onDetachedFromWindow() {
++            removeCallbacks(refresh)
++            super.onDetachedFromWindow()
++        }
++
++        override fun onDraw(canvas: Canvas) {
++            val root = rootView as? ViewGroup ?: return
++            getLocationOnScreen(origin)
++            outline(root, canvas)
++        }
++
++        private fun outline(view: View, canvas: Canvas) {
++            if (view === this || !view.isShown || view is WebView) return
++            if (view.isClickable) {
++                view.getLocationOnScreen(at)
++                val left = (at[0] - origin[0]).toFloat()
++                val top = (at[1] - origin[1]).toFloat()
++                val small = view.width < minPx || view.height < minPx
++                canvas.drawRect(left, top, left + view.width, top + view.height, if (small) bad else good)
++                val size = "${Math.round(view.width / metrics.density)}x${Math.round(view.height / metrics.density)}"
++                canvas.drawText(size, left + 6f, top + label.textSize + 4f, label)
++            }
++            if (view is ViewGroup) {
++                for (i in 0 until view.childCount) outline(view.getChildAt(i), canvas)
++            }
++        }
++    }
++}
+diff -ruN cleantube-m21/app/src/main/res/color/app_navigation_icon.xml cleantube-ui01/app/src/main/res/color/app_navigation_icon.xml
+--- cleantube-m21/app/src/main/res/color/app_navigation_icon.xml	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui01/app/src/main/res/color/app_navigation_icon.xml	2026-12-14 03:35:44.131515823 +0000
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<selector xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:color="@color/library_accent" android:state_selected="true" />
++    <item android:color="@color/library_muted" />
++</selector>
+diff -ruN cleantube-m21/app/src/main/res/drawable/app_navigation_pill.xml cleantube-ui01/app/src/main/res/drawable/app_navigation_pill.xml
+--- cleantube-m21/app/src/main/res/drawable/app_navigation_pill.xml	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui01/app/src/main/res/drawable/app_navigation_pill.xml	2026-12-14 11:20:20.051820572 +0000
+@@ -0,0 +1,27 @@
++<?xml version="1.0" encoding="utf-8"?>
++<selector xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:state_selected="true">
++        <inset
++            android:insetBottom="6dp"
++            android:insetLeft="4dp"
++            android:insetRight="4dp"
++            android:insetTop="6dp">
++            <shape android:shape="rectangle">
++                <corners android:radius="16dp" />
++                <solid android:color="@color/library_icon_surface" />
++            </shape>
++        </inset>
++    </item>
++    <item>
++        <inset
++            android:insetBottom="6dp"
++            android:insetLeft="4dp"
++            android:insetRight="4dp"
++            android:insetTop="6dp">
++            <shape android:shape="rectangle">
++                <corners android:radius="16dp" />
++                <solid android:color="@android:color/transparent" />
++            </shape>
++        </inset>
++    </item>
++</selector>
+diff -ruN cleantube-m21/app/src/main/res/drawable/ic_nav_activity.xml cleantube-ui01/app/src/main/res/drawable/ic_nav_activity.xml
+--- cleantube-m21/app/src/main/res/drawable/ic_nav_activity.xml	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui01/app/src/main/res/drawable/ic_nav_activity.xml	2026-12-14 03:35:44.133085878 +0000
+@@ -0,0 +1,14 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="#00000000"
++        android:pathData="M3,12L7,12L10,4L14,20L17,12L21,12"
++        android:strokeColor="#FF000000"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:strokeWidth="2" />
++</vector>
+diff -ruN cleantube-m21/app/src/main/res/drawable/ic_nav_downloads.xml cleantube-ui01/app/src/main/res/drawable/ic_nav_downloads.xml
+--- cleantube-m21/app/src/main/res/drawable/ic_nav_downloads.xml	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui01/app/src/main/res/drawable/ic_nav_downloads.xml	2026-12-14 03:35:44.133085878 +0000
+@@ -0,0 +1,14 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="#00000000"
++        android:pathData="M12,4L12,15M8,11L12,15L16,11M5,20L19,20"
++        android:strokeColor="#FF000000"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:strokeWidth="2" />
++</vector>
+diff -ruN cleantube-m21/app/src/main/res/drawable/ic_nav_save.xml cleantube-ui01/app/src/main/res/drawable/ic_nav_save.xml
+--- cleantube-m21/app/src/main/res/drawable/ic_nav_save.xml	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui01/app/src/main/res/drawable/ic_nav_save.xml	2026-12-14 03:35:44.133085878 +0000
+@@ -0,0 +1,21 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="#00000000"
++        android:pathData="M12,3a9,9 0 1,0 0,18a9,9 0 1,0 0,-18"
++        android:strokeColor="#FF000000"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:strokeWidth="2" />
++    <path
++        android:fillColor="#00000000"
++        android:pathData="M12,8L12,15M9,12L12,15L15,12"
++        android:strokeColor="#FF000000"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:strokeWidth="2" />
++</vector>
+diff -ruN cleantube-m21/app/src/main/res/drawable/ic_nav_watch.xml cleantube-ui01/app/src/main/res/drawable/ic_nav_watch.xml
+--- cleantube-m21/app/src/main/res/drawable/ic_nav_watch.xml	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui01/app/src/main/res/drawable/ic_nav_watch.xml	2026-12-14 03:35:44.133085878 +0000
+@@ -0,0 +1,21 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="#00000000"
++        android:pathData="M12,3a9,9 0 1,0 0,18a9,9 0 1,0 0,-18"
++        android:strokeColor="#FF000000"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:strokeWidth="2" />
++    <path
++        android:fillColor="#00000000"
++        android:pathData="M10,8.5L15.5,12L10,15.5Z"
++        android:strokeColor="#FF000000"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:strokeWidth="2" />
++</vector>
+diff -ruN cleantube-m21/app/src/main/res/layout/app_navigation_bar.xml cleantube-ui01/app/src/main/res/layout/app_navigation_bar.xml
+--- cleantube-m21/app/src/main/res/layout/app_navigation_bar.xml	2026-12-13 06:46:41.000000000 +0000
++++ cleantube-ui01/app/src/main/res/layout/app_navigation_bar.xml	2026-12-14 03:35:44.123666113 +0000
+@@ -13,23 +13,27 @@
+         android:id="@+id/navigation_home"
+         style="@style/AppNavigationItem"
+         android:contentDescription="@string/navigation_home_description"
++        android:drawableTop="@drawable/ic_nav_watch"
+         android:text="@string/navigation_home" />
+ 
+     <TextView
+         android:id="@+id/navigation_offline"
+         style="@style/AppNavigationItem"
+         android:contentDescription="@string/navigation_offline_description"
++        android:drawableTop="@drawable/ic_nav_downloads"
+         android:text="@string/navigation_offline" />
+ 
+     <TextView
+         android:id="@+id/navigation_save"
+         style="@style/AppNavigationItem"
+         android:contentDescription="@string/navigation_save_description"
++        android:drawableTop="@drawable/ic_nav_save"
+         android:text="@string/navigation_save" />
+ 
+     <TextView
+         android:id="@+id/navigation_logs"
+         style="@style/AppNavigationItem"
+         android:contentDescription="@string/navigation_logs_description"
++        android:drawableTop="@drawable/ic_nav_activity"
+         android:text="@string/navigation_logs" />
+ </LinearLayout>
+\ No newline at end of file
+diff -ruN cleantube-m21/app/src/main/res/values/strings.xml cleantube-ui01/app/src/main/res/values/strings.xml
+--- cleantube-m21/app/src/main/res/values/strings.xml	2026-12-13 06:46:41.000000000 +0000
++++ cleantube-ui01/app/src/main/res/values/strings.xml	2026-12-14 03:35:44.122926181 +0000
+@@ -32,14 +32,14 @@
+     <string name="download_queued">Waiting to download</string>
+     <string name="download_added">Download added to your offline library</string>
+     <string name="web_stopped_repeatedly">The web page stopped again and again. Close CleanTube and open it again.</string>
+-    <string name="navigation_home">Home</string>
+-    <string name="navigation_home_description">Open the video browser</string>
+-    <string name="navigation_offline">Offline</string>
+-    <string name="navigation_offline_description">Open your offline library</string>
++    <string name="navigation_home">Watch</string>
++    <string name="navigation_home_description">Watch: open the video browser</string>
++    <string name="navigation_offline">Downloads</string>
++    <string name="navigation_offline_description">Downloads: open your offline library</string>
+     <string name="navigation_save">Save</string>
+     <string name="navigation_save_description">Save the current video offline</string>
+-    <string name="navigation_logs">Logs</string>
+-    <string name="navigation_logs_description">Open diagnostics</string>
++    <string name="navigation_logs">Activity</string>
++    <string name="navigation_logs_description">Activity: open diagnostics</string>
+     <string name="player_back">Back</string>
+     <string name="player_back_description">Return to offline library</string>
+     <string name="player_fullscreen">Full screen</string>
+diff -ruN cleantube-m21/app/src/main/res/values/styles.xml cleantube-ui01/app/src/main/res/values/styles.xml
+--- cleantube-m21/app/src/main/res/values/styles.xml	2026-12-13 06:46:41.000000000 +0000
++++ cleantube-ui01/app/src/main/res/values/styles.xml	2026-12-14 11:20:20.074789041 +0000
+@@ -58,11 +58,13 @@
+         <item name="android:layout_width">0dp</item>
+         <item name="android:layout_height">match_parent</item>
+         <item name="android:layout_weight">1</item>
+-        <item name="android:background">@drawable/app_navigation_item_background</item>
++        <item name="android:background">@drawable/app_navigation_pill</item>
+         <item name="android:gravity">center</item>
+         <item name="android:minHeight">48dp</item>
+         <item name="android:paddingStart">2dp</item>
+         <item name="android:paddingEnd">2dp</item>
++        <item name="android:drawablePadding">2dp</item>
++        <item name="android:drawableTint">@color/app_navigation_icon</item>
+         <item name="android:textColor">@color/library_muted</item>
+         <item name="android:textSize">12sp</item>
+         <item name="android:textStyle">bold</item>
+diff -ruN cleantube-m21/app/src/test/java/com/example/cleantube/diag/ContrastTest.kt cleantube-ui01/app/src/test/java/com/example/cleantube/diag/ContrastTest.kt
+--- cleantube-m21/app/src/test/java/com/example/cleantube/diag/ContrastTest.kt	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui01/app/src/test/java/com/example/cleantube/diag/ContrastTest.kt	2026-12-14 03:36:52.772930309 +0000
+@@ -0,0 +1,38 @@
++package com.example.cleantube.diag
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class ContrastTest {
++    private val white = 0xFFFFFFFF.toInt()
++    private val black = 0xFF000000.toInt()
++
++    @Test
++    fun blackOnWhiteIsTwentyOne() {
++        assertEquals(21.0, Contrast.ratio(black, white), 0.001)
++    }
++
++    @Test
++    fun aColourAgainstItselfIsOne() {
++        assertEquals(1.0, Contrast.ratio(0xFF336699.toInt(), 0xFF336699.toInt()), 0.0001)
++    }
++
++    @Test
++    fun theOrderOfTheTwoColoursDoesNotMatter() {
++        val text = 0xFF171A21.toInt()
++        val page = 0xFFF5F6F8.toInt()
++        assertEquals(Contrast.ratio(text, page), Contrast.ratio(page, text), 0.0)
++    }
++
++    @Test
++    fun theLightestGreyThatPassesOnWhiteIsJustAboveFourAndAHalf() {
++        assertTrue(Contrast.ratio(0xFF767676.toInt(), white) >= 4.5)
++        assertTrue(Contrast.ratio(0xFF777777.toInt(), white) < 4.5)
++    }
++
++    @Test
++    fun transparencyIsIgnored() {
++        assertEquals(Contrast.ratio(black, white), Contrast.ratio(0x00000000, 0x00FFFFFF), 0.0001)
++    }
++}
+diff -ruN cleantube-m21/docs/milestones/UI01.md cleantube-ui01/docs/milestones/UI01.md
+--- cleantube-m21/docs/milestones/UI01.md	1970-01-01 00:00:00.000000000 +0000
++++ cleantube-ui01/docs/milestones/UI01.md	2026-12-14 11:21:05.959590843 +0000
+@@ -0,0 +1,108 @@
++# UI01 nav-bar
++
++The first UI zip. It is built on **m21**, the zip you sent me, and nothing else: the session that is working through the milestone
++plan never sees it. It installs as its own app, **CleanTube UI** (`com.example.cleantube.debug.ui`), beside your original
++CleanTube and your milestone debug builds. Its sign-in and downloads are separate from theirs. When the milestone plan is finished
++you send me its final zip and I re-base the UI zips onto it, one concern per zip.
++
++## What you asked for
++
++1. The tabs are **Watch**, **Downloads** and **Activity**.
++2. The download function (its buttons and screens) should match Netflix's. The design is on the canvas, cards *Download function*
++   and *Downloads*. It is built in ui02 (the download button, its menus and the quality sheet) and ui03 (the Downloads screen).
++3. In-app debug tools for the areas I handle, in the same Logs, Run checks and Debug tools places as the rest.
++
++## What changed
++
++1. **Tab names.** Home is now Watch, Offline is Downloads, Logs is Activity. Each spoken description starts with the visible word
++   (`Watch: open the video browser`). Activity opens the same Logs screen as before, and that screen keeps its own title.
++2. **The bar.** Each item has an icon above its label, tinted with the label colour: red for the selected tab, grey for the others.
++   The selected tab is a rounded pill inside its item. View ids, item order, the 64 dp height and every click handler are
++   unchanged, so `MainActivity.kt` is untouched. On a video page the Save item still appears between Downloads and Activity, as
++   before; ui02 replaces it with a round Download button.
++3. **Its own app.** `gradle.properties` has `cleantube.uiPreview=true`. With it the debug build gets the application ID
++   `com.example.cleantube.debug.ui` and the label *CleanTube UI*. The version name is `1.9.0-m21-ui01-debug`.
++4. **Debug aids**, below. They are one new file (`diag/UiDebug.kt`), the contrast maths (`diag/Contrast.kt`) and one start-up
++   line in `DiagRuntime.kt`.
++
++Colours are not touched. They belong to M22 in the milestone plan.
++
++## Debug aids this adds
++
++**Log lines**, always on, each written only when it changes:
++
++- `ui layout theme=… fontScale=… density=… widthDp=… heightDp=… bar=…`
++- `ui nav selected=watch|downloads|none save=shown|hidden`
++
++**Checks**, in Logs, Run checks (they exist in release builds too):
++
++- *Navigation bar and layout*: the items on the bar, the smallest touch target (should be 48 dp or more), the bar's height, whether
++  each spoken description starts with the visible label, and whether the system navigation bar covers the bottom of the bar.
++- *Colour contrast of the palette*: nine text and background pairs, computed from the real colour resources in the theme that is
++  active now. Below 4.5 is a warning, below 3.0 a failure.
++
++**Debug tools**, in Logs, Debug tools (debug build only):
++
++- *Show or hide touch-target boxes*: a box and a size around every tappable part of the screen, green at 48 dp or more, red below.
++  It replaces Android's Show layout bounds, which needs Developer options. Close Logs to see the boxes.
++- *Dark theme for this app*, *Light theme for this app*, *Follow the phone's theme*: switch the app's colours without changing the
++  phone's setting. This resets when the app restarts.
++
++## What I ran here
++
++- 32 XML files parse, and all 169 resource references in them resolve (the manifest's library theme aside, which AppCompat
++  supplies). Every `R.` name in the new Kotlin exists.
++- Both themes' contrast numbers, worked out with the same formula in Python: see the next section.
++- Brackets, imports and names in the new Kotlin files, checked by a script and by reading each line twice.
++- 5 JUnit tests for the contrast maths (`ContrastTest.kt`), added to the 111 already there. **I could not run them or the old ones:**
++  this workspace has no Kotlin compiler, no Android SDK and no network. Their expected values are checked by hand: black on white
++  21.00, #767676 on white 4.54 (passes 4.5), #777777 on white 4.48 (fails).
++- Nothing was compiled. Nothing was run on a phone.
++
++## What only your laptop and phone can confirm
++
++- That it compiles. New calls: `ViewCompat.getRootWindowInsets`, `WindowInsetsCompat.Type.systemBars`,
++  `AppCompatDelegate.setDefaultNightMode`, `ViewTreeObserver.OnGlobalLayoutListener`, `View.getLocationOnScreen`,
++  `View.isAttachedToWindow`, and a custom view that draws the boxes.
++- That the icons and the pill look right on your phone at your font and display size.
++- That the checks and the four tools work.
++
++## Test on the phone
++
++1. In the unzipped `cleantube-ui01` folder run `./gradlew testDebugUnitTest assembleDebug`. Copy
++   `app/build/outputs/apk/debug/app-debug.apk` to the phone, rename it `cleantube-ui01.apk` and open it. It installs as
++   **CleanTube UI**. Sign in again; its downloads are separate.
++2. On the start page the bar shows Watch, Downloads and Activity with icons, and Watch is the selected one.
++3. Tap Downloads, then Watch. The pill moves each time.
++4. Open a video. Save appears between Downloads and Activity, and works as before.
++5. Tap Activity. It opens the Logs screen as before.
++6. In Logs, tap Run checks. Then Debug tools: run *Show or hide touch-target boxes*, close Logs and look at the bar; run it again.
++   Run *Dark theme for this app*, look at the bar, then *Follow the phone's theme*.
++7. Tap Share report and attach it here with a note on anything that looks wrong.
++
++## What the report should show
++
++- `ui layout` once after start-up and again after a theme or font-size change. `ui nav` each time you change tab or open a video.
++- *Navigation bar and layout*: OK, with 3 items (4 on a video page) and a smallest target of 48 dp or more. A WARN that part of the
++  bar sits under the system navigation bar is a finding for the insets work in ui03, not a fault in this zip.
++- *Colour contrast of the palette*: **a WARN in both themes is expected.** In the light theme, accent on selected tab is 3.97. In the
++  dark theme, button label on accent is 3.02. Both are findings M22 plans to fix, and this zip does not change colours. All other
++  pairs pass: the lowest in the light theme is 4.60, in the dark theme 4.74.
++
++## If it fails
++
++- A build failure: send me "ui01 build" and the first error line (`./gradlew assembleDebug 2>&1 | head -40`).
++- A failure on the phone: send the report from Logs. I fix it in `ui01a`.
++
++## Revert
++
++Uninstall **CleanTube UI**. It is a separate app, so nothing else is touched. To go back to the previous look inside this tree, set
++`cleantube.uiPreview` to false and restore the six lines in `strings.xml` from m21.
++
++## Where this meets the milestone plan (for the re-base)
++
++Existing files changed: `gradle.properties` (3 lines), `app/build.gradle.kts` (7 lines), `strings.xml` (6 lines),
++`app_navigation_bar.xml` (4 lines), `styles.xml` (3 lines), `DiagRuntime.kt` (1 line), `README.md` (1 line). New files:
++`UiDebug.kt`, `Contrast.kt`, `ContrastTest.kt`, `app_navigation_pill.xml`, `res/color/app_navigation_icon.xml` and four
++`ic_nav_*.xml` icons. M22 (bottom-bar buttons, colours) and M31 (Logs moves into Settings) are the milestones that touch the
++same bar.
+diff -ruN cleantube-m21/gradle.properties cleantube-ui01/gradle.properties
+--- cleantube-m21/gradle.properties	2026-12-13 06:46:41.000000000 +0000
++++ cleantube-ui01/gradle.properties	2026-12-14 03:35:44.121223656 +0000
+@@ -2,4 +2,7 @@
+ kotlin.code.style=official
+ org.gradle.jvmargs=-Xmx2048m
+ # Changes with every milestone zip; part of the version name
+-cleantube.milestone=m21
++cleantube.milestone=m21-ui01
++# UI preview zips (cleantube-uiNN) install as their own app, "CleanTube UI", so they never replace a milestone test build.
++# Remove this line when the UI work is merged into the milestone line.
++cleantube.uiPreview=true

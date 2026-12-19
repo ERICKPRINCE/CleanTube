@@ -1,0 +1,460 @@
+diff --git a/README.md b/README.md
+index ce87695..9e63155 100644
+--- a/README.md
++++ b/README.md
+@@ -27,7 +27,7 @@ folder, wait for the sync, and press Run.
+ 
+ The debug build installs as **CleanTube debug** (`com.example.cleantube.debug`). It sits beside a release build or any
+ older installed copy and has its own sign-in, library and downloads. Its version name carries the milestone, for example
+-`1.9.0-m03a-debug`; Settings > Apps shows it, and so does the title of the Diagnostics screen.
++`1.9.0-m03b-debug`; Settings > Apps shows it, and so does the title of the Diagnostics screen.
+ 
+ **Install the debug build while testing milestones.** In Android Studio choose Build > Select Build Variant > `debug`
+ before Build > Build APK(s). The release build has the same app ID as an original CleanTube (so it cannot sit beside it),
+@@ -42,7 +42,8 @@ Every build records what happens inside the app and can export it as one text fi
+ - **Add a note** writes a sentence of yours into the report at that moment, for example "tapped Save, nothing happened".
+ - **Run checks** shows storage, network, battery limits, notifications, WebView, the log store and the download engine
+   (which yt-dlp is installed and which JavaScript engine it found; this one takes a few seconds), and logs the result.
+-- **Debug tools** (debug build only) are a test crash, a six second freeze and a log flood, to prove the report catches them.
++- **Debug tools** (debug build only) are a test crash, a six second freeze, a burst of 1,000 log lines and a process kill that
++  imitates Android's low-memory kill, to prove the report catches them.
+ - The text area shows the newest events; **Copy text** copies what it shows.
+ 
+ The report has the build and device, crashes, freezes of the main thread, why earlier runs of the app ended (Android's
+diff --git a/app/src/main/java/com/example/cleantube/AudioKeepAliveService.kt b/app/src/main/java/com/example/cleantube/AudioKeepAliveService.kt
+index fddabf4..0806ba9 100644
+--- a/app/src/main/java/com/example/cleantube/AudioKeepAliveService.kt
++++ b/app/src/main/java/com/example/cleantube/AudioKeepAliveService.kt
+@@ -37,18 +37,35 @@ class AudioKeepAliveService : Service() {
+             return START_NOT_STICKY
+         }
+ 
+-        acquireWakeLock()
++        if (intent == null) {
++            // Android starts a sticky service again after its process was killed, with no intent. Nothing is playing any more,
++            // and an app in the background may not go foreground (the phone's first reports show that crash), so stop.
++            Diag.w("service", "audio service restarted by the system with no intent: stopping")
++            stopSelf(startId)
++            return START_NOT_STICKY
++        }
++
+         val notification = buildNotification()
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+-            startForeground(
+-                NOTIFICATION_ID,
+-                notification,
+-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+-            )
+-        } else {
+-            startForeground(NOTIFICATION_ID, notification)
++        try {
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++                startForeground(
++                    NOTIFICATION_ID,
++                    notification,
++                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
++                )
++            } else {
++                startForeground(NOTIFICATION_ID, notification)
++            }
++        } catch (e: RuntimeException) {
++            // Android 12 and later refuse this while the app is in the background (ForegroundServiceStartNotAllowedException).
++            // A service that cannot go foreground has no job, so it stops instead of taking the app down.
++            Diag.e("service", "Android refused startForeground; stopping the audio service", e)
++            stopSelf(startId)
++            return START_NOT_STICKY
+         }
+-        return START_STICKY
++        acquireWakeLock()
++        // Not sticky: after a kill the player in the web page is gone, so a restarted service would only hold a wake lock.
++        return START_NOT_STICKY
+     }
+ 
+     override fun onBind(intent: Intent?): IBinder? = null
+diff --git a/app/src/main/java/com/example/cleantube/MainActivity.kt b/app/src/main/java/com/example/cleantube/MainActivity.kt
+index 3609ce3..f579229 100644
+--- a/app/src/main/java/com/example/cleantube/MainActivity.kt
++++ b/app/src/main/java/com/example/cleantube/MainActivity.kt
+@@ -48,6 +48,7 @@ import androidx.lifecycle.lifecycleScope
+ import androidx.lifecycle.Lifecycle
+ import androidx.lifecycle.repeatOnLifecycle
+ import androidx.media3.common.Player
++import com.example.cleantube.diag.Diag
+ import com.example.cleantube.diag.DiagnosticsDialog
+ import com.example.cleantube.diag.WebDiag
+ import kotlinx.coroutines.launch
+@@ -299,10 +300,16 @@ class MainActivity : AppCompatActivity() {
+ 
+     override fun onStart() {
+         super.onStart()
+-        ContextCompat.startForegroundService(
+-            this,
+-            Intent(this, AudioKeepAliveService::class.java)
+-        )
++        startAudioKeepAlive("onStart")
++    }
++
++    /** Starts the keep-alive service. Android 12 and later can refuse that from the background; a refusal must not crash the app. */
++    private fun startAudioKeepAlive(reason: String) {
++        try {
++            ContextCompat.startForegroundService(this, Intent(this, AudioKeepAliveService::class.java))
++        } catch (e: RuntimeException) {
++            Diag.e("service", "could not start the audio service ($reason)", e)
++        }
+     }
+ 
+     override fun onStop() {
+@@ -313,10 +320,7 @@ class MainActivity : AppCompatActivity() {
+             setPipPresentation(false)
+         }
+         if (!isFinishing) {
+-            ContextCompat.startForegroundService(
+-                this,
+-                Intent(this, AudioKeepAliveService::class.java)
+-            )
++            startAudioKeepAlive("onStop")
+         } else {
+             stopService(Intent(this, AudioKeepAliveService::class.java))
+         }
+@@ -728,7 +732,7 @@ class MainActivity : AppCompatActivity() {
+         }
+         contentContainer.addView(offlinePlayerScreen, FrameLayout.LayoutParams(-1, -1))
+         showDestination(AppDestination.OFFLINE_PLAYER)
+-        ContextCompat.startForegroundService(this, Intent(this, AudioKeepAliveService::class.java))
++        startAudioKeepAlive("offline player")
+     }
+ 
+     private fun releaseOfflinePlayer() {
+diff --git a/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt b/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt
+index 56dea2e..0f46e27 100644
+--- a/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt
++++ b/app/src/main/java/com/example/cleantube/diag/DiagBuiltins.kt
+@@ -3,6 +3,7 @@ package com.example.cleantube.diag
+ import android.os.Build
+ import android.os.Handler
+ import android.os.Looper
++import android.os.Process
+ import android.util.Log
+ import java.util.UUID
+ 
+@@ -45,10 +46,18 @@ object DiagBuiltins {
+             DiagRegistry.addTool(
+                 DiagTool(
+                     "flood",
+-                    "Write 5,000 log lines",
+-                    "Fills the event log past its cap to prove it rotates instead of growing."
++                    "Write 1,000 log lines",
++                    "Writes a burst of short lines to prove the log keeps up. It uses about a fifth of the log's space, so older lines stay."
+                 ) { flood() }
+             )
++            DiagRegistry.addTool(
++                DiagTool(
++                    "kill",
++                    "Kill the app like a low-memory kill",
++                    "Ends the app's process at once, with no crash file, the way Android does when memory runs short. " +
++                        "Reopen it later; the report's exit records then show a kill by signal."
++                ) { kill() }
++            )
+         }
+     }
+ 
+@@ -155,11 +164,21 @@ object DiagBuiltins {
+     }
+ 
+     private fun flood(): String {
+-        val padding = "x".repeat(80)
+-        for (i in 1..5000) Diag.d("flood", "line $i $padding")
++        val padding = "x".repeat(40)
++        for (i in 1..1000) Diag.d("flood", "line $i $padding")
+         Diag.flush(5000)
+-        val s = Diag.stats() ?: return "Wrote 5,000 lines."
+-        return "Wrote 5,000 lines. The log on disk is ${Sizes.human(s.bytesOnDisk)} in ${s.filesOnDisk} file(s); " +
++        val s = Diag.stats() ?: return "Wrote 1,000 lines."
++        return "Wrote 1,000 lines. The log on disk is ${Sizes.human(s.bytesOnDisk)} in ${s.filesOnDisk} file(s); " +
+             "its cap is 512 KB. Dropped lines: ${s.linesDropped}."
+     }
++
++    private fun kill(): String {
++        Diag.w("tool", "Process kill requested from Logs")
++        // A short delay lets the screen show what is about to happen; the log is written out before the process goes.
++        Handler(Looper.getMainLooper()).postDelayed({
++            Diag.flush(500)
++            Process.killProcess(Process.myPid())
++        }, 400)
++        return "The app will vanish in a moment, like a low-memory kill. Reopen it later, then open Logs and share the report."
++    }
+ }
+diff --git a/app/src/main/java/com/example/cleantube/diag/Probes.kt b/app/src/main/java/com/example/cleantube/diag/Probes.kt
+index 8e76607..36acd6c 100644
+--- a/app/src/main/java/com/example/cleantube/diag/Probes.kt
++++ b/app/src/main/java/com/example/cleantube/diag/Probes.kt
+@@ -253,6 +253,12 @@ class ViolationAggregator(private val appPrefix: String = "com.example.cleantube
+ object LogcatTail {
+     private const val KEEP_FIRST = 2
+ 
++    /** A kind of line has to repeat more often than this before any of it is dropped. */
++    private const val COLLAPSE_ABOVE = 8
++
++    /** Lines with these tags are never dropped: a crash trace with lines missing is worse than none. */
++    private val NEVER_COLLAPSED = setOf("AndroidRuntime", "DEBUG", "libc", "System.err", "StrictMode")
++
+     private val THREADTIME = Regex("""^\d\d-\d\d \d\d:\d\d:\d\d\.\d+\s+\d+\s+\d+\s+([VDIWEF])\s+(.*?)\s*:\s(.*)$""")
+     private val INSTANCE = Regex("@[0-9a-fA-F]+")
+     private val HEX = Regex("0x[0-9a-fA-F]+")
+@@ -278,27 +284,48 @@ object LogcatTail {
+         return "${p.level} ${p.tag}"
+     }
+ 
++    /**
++     * The same system log line can come twice, once from each log buffer it was written to (a crash goes to the main and the
++     * crash buffer). Identical neighbouring lines that carry a time stamp are kept once.
++     */
++    private fun dropRepeatedCopies(lines: List<String>): List<String> {
++        val out = ArrayList<String>(lines.size)
++        for (line in lines) {
++            if (out.isNotEmpty() && out.last() == line && parse(line) != null) continue
++            out.add(line)
++        }
++        return out
++    }
++
+     /**
+      * Keeps the first [KEEP_FIRST] lines of each kind and the last one, drops the ones between, and puts a marker line before
+-     * the last one that says how many were left out. A kind that occurs only a few times is kept whole.
++     * the last one that says how many were left out. Only a kind that repeats more than [COLLAPSE_ABOVE] times is touched,
++     * and lines of the [NEVER_COLLAPSED] tags (crash traces) are not touched at all.
+      */
+     fun collapse(lines: List<String>): List<String> {
+-        if (lines.size <= KEEP_FIRST + 1) return lines
+-        val keys = lines.map { key(it) }
++        val unique = dropRepeatedCopies(lines)
++        if (unique.size <= KEEP_FIRST + 1) return unique
++        val parsed = unique.map { parse(it) }
++        val keys = unique.map { key(it) }
++        val exempt = parsed.map { it != null && it.tag in NEVER_COLLAPSED }
+         val total = HashMap<String, Int>()
+-        for (k in keys) total[k] = (total[k] ?: 0) + 1
++        for (i in unique.indices) if (!exempt[i]) total[keys[i]] = (total[keys[i]] ?: 0) + 1
+         val seen = HashMap<String, Int>()
+-        val out = ArrayList<String>(lines.size)
+-        for (i in lines.indices) {
++        val out = ArrayList<String>(unique.size)
++        for (i in unique.indices) {
++            if (exempt[i]) {
++                out.add(unique[i])
++                continue
++            }
+             val k = keys[i]
+             val n = (seen[k] ?: 0) + 1
+             seen[k] = n
+             val all = total.getValue(k)
+-            if (all <= KEEP_FIRST + 1 || n <= KEEP_FIRST) {
+-                out.add(lines[i])
++            if (all <= COLLAPSE_ABOVE || n <= KEEP_FIRST) {
++                out.add(unique[i])
+             } else if (n == all) {
+-                out.add("    [${all - KEEP_FIRST - 1} similar lines left out: ${label(lines[i])}]")
+-                out.add(lines[i])
++                out.add("    [${all - KEEP_FIRST - 1} similar lines left out: ${label(unique[i])}]")
++                out.add(unique[i])
+             }
+         }
+         return out
+diff --git a/app/src/main/java/com/example/cleantube/diag/SystemProbes.kt b/app/src/main/java/com/example/cleantube/diag/SystemProbes.kt
+index c173ceb..ea4101b 100644
+--- a/app/src/main/java/com/example/cleantube/diag/SystemProbes.kt
++++ b/app/src/main/java/com/example/cleantube/diag/SystemProbes.kt
+@@ -82,7 +82,7 @@ object ExitInfoReader {
+ 
+     fun describeAll(context: Context): String {
+         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return "(needs Android 11 or newer; this phone has API ${Build.VERSION.SDK_INT})"
+-        val records = read(context, 10)
++        val records = read(context, 20)
+         if (records.isEmpty()) return "(Android has no exit records for this app yet)"
+         return Redactor.redact(records.joinToString("\n\n") { ExitReasons.format(it) { ms -> DiagRuntime.formatter.time(ms) } })
+     }
+diff --git a/app/src/test/java/com/example/cleantube/diag/ProbesTest.kt b/app/src/test/java/com/example/cleantube/diag/ProbesTest.kt
+index 77975f0..ba7e9da 100644
+--- a/app/src/test/java/com/example/cleantube/diag/ProbesTest.kt
++++ b/app/src/test/java/com/example/cleantube/diag/ProbesTest.kt
+@@ -216,17 +216,46 @@ class ProbesTest {
+ 
+     @Test
+     fun aFewRepeatsAndUnparsedLinesAreLeftAlone() {
+-        val three = (1..3).map { logLine(it, "I", "tag", "same message $it") }
+-        assertEquals(three, LogcatTail.collapse(three))
+-        // a line that is not in the log format is its own kind and is collapsed like any other repeat
+-        val odd = List(4) { "--------- beginning of main" }
+-        val collapsed = LogcatTail.collapse(odd)
++        val eight = (1..8).map { logLine(it, "I", "tag", "same message $it") }
++        assertEquals(eight, LogcatTail.collapse(eight))
++        // a line that is not in the log format is its own kind: a few of them stay, many are collapsed like any other repeat
++        val few = List(4) { "--------- beginning of main" }
++        assertEquals(few, LogcatTail.collapse(few))
++        val many = List(12) { "--------- beginning of main" }
++        val collapsed = LogcatTail.collapse(many)
+         assertEquals(4, collapsed.size)
+         assertEquals(3, collapsed.count { it.startsWith("---------") })
+-        assertTrue(collapsed.toString(), collapsed.any { it.contains("[1 similar lines left out") })
++        assertTrue(collapsed.toString(), collapsed.any { it.contains("[9 similar lines left out") })
+         assertEquals(emptyList<String>(), LogcatTail.collapse(emptyList()))
+     }
+ 
++    @Test
++    fun crashTracesAreNeverShortenedHoweverOftenTheirFramesRepeat() {
++        val frames = listOf(
++            "FATAL EXCEPTION: main",
++            "Process: com.example.cleantube.debug, PID: 100",
++            "java.lang.RuntimeException: Unable to start service",
++            "\tat com.example.Thread.handleServiceArgs(Thread.java:6566)",
++            "\tat com.example.Looper.loop(Looper.java:422)",
++            "Caused by: com.example.StartNotAllowedException: not allowed"
++        )
++        val traces = (1..12).flatMap { n -> frames.map { logLine(n, "E", "AndroidRuntime", it) } }
++        assertEquals(traces, LogcatTail.collapse(traces))
++        assertTrue(LogcatTail.collapse(traces).none { it.contains("similar lines left out") })
++    }
++
++    @Test
++    fun theSameLineFromTwoLogBuffersIsKeptOnceAndNoisyOnesAreStillCollapsed() {
++        val a = logLine(1, "E", "AndroidRuntime", "FATAL EXCEPTION: main")
++        val b = logLine(1, "E", "AndroidRuntime", "\tat a.B.c(B.kt:1)")
++        assertEquals(listOf(a, b), LogcatTail.collapse(listOf(a, a, b, b)))
++        // the same text at different times is not a copy
++        val later = logLine(2, "E", "AndroidRuntime", "FATAL EXCEPTION: main")
++        assertEquals(listOf(a, later), LogcatTail.collapse(listOf(a, later)))
++        // unparsed lines are never treated as copies of each other
++        assertEquals(listOf("--------- beginning of main", "--------- beginning of main"), LogcatTail.collapse(List(2) { "--------- beginning of main" }))
++    }
++
+     @Test
+     fun theKeyIgnoresNumbersAddressesAndInstanceIds() {
+         val a = logLine(1, "I", "VRI[MainActivity]@991e21e", "call setFrame 0x7f12ab 1080x1925 at 12345")
+diff --git a/docs/milestones/M03b.md b/docs/milestones/M03b.md
+new file mode 100644
+index 0000000..165180b
+--- /dev/null
++++ b/docs/milestones/M03b.md
+@@ -0,0 +1,112 @@
++# M03b audio-service-fix
++
++Follow-up to M03a, built from the report you sent on 11 Dec (13:05, debug build `1.9.0-m03a-debug`). It is the whole M03a
++app and diagnostics kit plus a fix for the crash that report showed and corrections to two defects in my own kit.
++Downloads and everything else behave as in M03a. The next milestone (M04) waits for your report on this build.
++
++## What the report showed
++
++1. **Downloads work.** Your note says "Download succeeded." and the Download engine check passed: yt-dlp nightly
++   2026.12.10.232943, Python 3.12.11, JavaScript engine `quickjs-2025-04-26`, solver scripts `yt_dlp_ejs-0.9.0`, ffmpeg
++   7.1.1. M03a's fix is confirmed on your phone, and library 0.18.1 compiled on your laptop.
++2. **The app crashed three times in the background (12:40:24, 12:40:55, 12:40:59).** About five minutes after your Test
++   crash, Android restarted the audio keep-alive service in a new background process, with no intent (that is what it does
++   with a "sticky" service). The service then called `startForeground`, which Android 12 and later refuse from the
++   background (`ForegroundServiceStartNotAllowedException`, `AudioKeepAliveService.kt` line 43), and the app crashed. It is the
++   restart seen in the first reports, this time ending in a crash. The three records say "importance SERVICE": nothing was
++   on screen.
++3. **Android ended the app twice while its audio service was running** (12:47:47 and 12:55:09, signal 9, 311 MB and 224 MB
++   in memory), each about 0.3 seconds after the WebView helper process was ended for low memory, and once more at 12:42:41
++   while the app was cached. The phone had about 770 MB free of 3.6 GB. This is not fixed here. The memory lines are meant
++   to show the trend before such an end, and my Flood tool wiped most of them (next point).
++4. **A defect in my kit: the 5,000-line flood wiped the event log.** The log keeps 512 KB and 5,000 lines are more than
++   that, so the download session and the earlier memory lines were pushed out; the report's log starts at 13:03. The tool
++   now writes 1,000 short lines, about a fifth of the log, so older lines stay.
++5. **A defect in my kit: the system log tail damaged stack traces.** M03a's line collapsing counted repeated stack frames
++   as noise and cut lines out of the crash traces in that section. Lines from crashes (`AndroidRuntime`, `DEBUG`,
++   `libc`, `System.err`, `StrictMode`) are now never collapsed, an identical line from two log buffers counts once, and
++   only a line that repeats more than eight times is collapsed.
++6. **The Debug tools work.** Write log lines: 5,042 lines written, none dropped. Freeze: the watchdog logged 2,003 ms and
++   4,027 ms, then "answered again after 5,552 ms", with the freeze function as the first app frame. Test crash: crash file
++   with "Last events before the crash", plus the system's exit record.
++7. **StrictMode (debug build) found two things for later milestones**: a disk read on the main thread when the offline
++   repository is created (`OfflineRepository.kt` line 57, twice), and a network socket without a traffic tag in the yt-dlp
++   update (`OfflineRepository.kt` line 81). Nothing is changed for them here; they belong to M10 and M07.
++8. **Checks**: Power saver was on (it limits background work; switch it off while testing), Data Saver is on but allows the
++   app, the app is exempt from battery optimisation, the standby bucket is EXEMPTED, background use is not restricted.
++9. **One thing I cannot explain**: the report held one crash file, the 13:04 Test crash. The 12:35 Test crash and the
++   three 12:40 crashes should have been there as well. Nothing in the app deletes crash files until there are more than
++   five. Clearing the app's storage in Android settings between 12:40 and 12:53 would explain it. If you did not, tell me.
++
++## What changed
++
++- **`AudioKeepAliveService`** no longer returns "sticky": after a kill the web page's player is gone, so a restarted
++  service would only hold a wake lock. A start with no intent (the system's restart) logs a line and stops the service.
++  `startForeground` is wrapped, so if Android refuses it the service logs the reason and stops instead of crashing the
++  app. The wake lock is taken only after `startForeground` has worked.
++- **`MainActivity`** starts that service through one function that catches a refusal and logs it, in the three places it
++  did so before (screen start, screen stop, opening the offline player).
++- **Debug tools**: *Write 1,000 log lines* replaces the 5,000-line tool; new tool *Kill the app like a low-memory kill*
++  ends the process at once with no crash file, the way Android does when memory runs short (the log is written out first).
++- **Report**: Android's exit records show 20 entries instead of 10 (the last report cut off everything before 12:40). The
++  system log tail keeps crash traces whole, as described above.
++- Version name `1.9.0-m03b` (debug: `1.9.0-m03b-debug`); the version code stays 8.
++
++Not changed on purpose: the audio service still starts whenever the screen starts and holds a wake lock while it runs,
++even when nothing plays (M12); the low-memory kills (the memory lines will show more); the two StrictMode findings.
++
++Files: `gradle.properties`, `AudioKeepAliveService.kt`, `MainActivity.kt`, `diag/DiagBuiltins.kt`, `diag/Probes.kt` (log tail),
++`diag/SystemProbes.kt` (exit records), `README.md`, and the test `ProbesTest.kt`.
++
++## What I ran here
++
++- **90 unit tests** pass with the real Kotlin compiler (88 in M03a). New or rewritten ones cover the log tail: a few repeats
++  and unparsed lines are left alone, crash traces are never shortened however often their frames repeat, and the same line
++  from two log buffers counts once while a noisy kind is still collapsed.
++- Static checks over the tree (26 XML files, 303 resource references, manifest classes) and the missing-import check:
++  clean apart from the same false alarms as before (`RegexOption`, `CustomViewCallback`).
++- The before/after compile without the Android SDK, against M03a: no syntax errors; the only new messages are unresolved
++  Android names (`Handler`, `Looper`, `Process`, `stopSelf`, `START_NOT_STICKY`). As with M02 and M03a, this cannot prove
++  that the Android-bound files compile.
++- I read every Android-bound change line by line.
++
++## What only your laptop and phone can confirm
++
++- That the build compiles. The new calls are `stopSelf(startId)`, `Process.killProcess`, and a `try` around
++  `startForeground` and `startForegroundService`; if a line is rejected, send me the first lines of the error.
++- That the kill tool ends the app and Android records it as a signal (status 9).
++- That no service restart or crash follows a kill any more.
++
++## Test on the phone
++
++1. Build the **debug** variant as before and install it. Android replaces your M03a debug build and keeps its data; if it
++   refuses, uninstall **CleanTube debug** first.
++2. Open it, tap **Logs**. The title reads `Diagnostics 1.9.0-m03b-debug`.
++3. Switch Power saving off (Settings > Battery) for this test. Tap **Run checks** and read the *Download engine* line.
++4. Play a video in the app, press Home, and listen for about a minute: the sound should carry on and the notification
++   "CleanTube Background Audio" should show (a small floating video window is fine). Come back to the app.
++5. Logs > **Debug tools** > *Kill the app like a low-memory kill*. The app vanishes, like a crash without a message.
++6. Do **not** open the app for about 7 minutes. (M03a crashed about five minutes after its Test crash.) Then open it, tap
++   **Logs**, **Add a note** with what you saw and heard, and **Share report** (or **Save to Downloads**). Send me the file.
++
++You do not need the log-lines tool or the Test crash again; both worked in M03a.
++
++## What the report should show
++
++- Under "Why earlier processes ended": one `SIGNALED(2)` record with status 9 at the time of the kill, and **no new
++  `CRASH` record**.
++- In the event log: the line `Process kill requested from Logs`, and after it no `audio service created` until you open
++  the app again.
++- The system log tail with crash traces in full, if any appear.
++
++## If it fails
++
++- **A compile error**: send me the first lines. To carry on meanwhile, build M03a again.
++- **The app does not close on the kill tool**: send a note; the report shows whether the request reached the log.
++- **Sound stops when you press Home**: send the report; the event log shows the service lines.
++- The Diagnostics screen or its buttons misbehave: send a screenshot.
++
++## Revert
++
++Install the M03a build (same version code, so it replaces this one), or uninstall "CleanTube debug". Nothing outside this
++folder was touched.
+diff --git a/gradle.properties b/gradle.properties
+index 171cea2..d102228 100644
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -2,4 +2,4 @@ android.useAndroidX=true
+ kotlin.code.style=official
+ org.gradle.jvmargs=-Xmx2048m
+ # Changes with every milestone zip; part of the version name
+-cleantube.milestone=m03a
++cleantube.milestone=m03b
